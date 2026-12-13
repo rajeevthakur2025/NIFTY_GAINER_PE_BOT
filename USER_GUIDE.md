@@ -13,7 +13,8 @@ At market open (09:15:00 AM IST), the bot evaluates **all 50 Nifty constituents 
 
 $$\text{Opening Gap \%} = \frac{\text{Open} - \text{PrevClose}}{\text{PrevClose}} \times 100$$
 
-All 50 stocks are ranked in descending order. The stock with **Rank #1** (highest opening percentage gain) is selected as the day's trade candidate.
+All 50 stocks are ranked in descending order. By default, **Rank #1** (highest opening percentage gain) is traded, and you can also configure the engine to trade **Rank #2, #3, or #4** (individually or together) from the **Backtest Runner** or **Configuration → Strategy Rules & Gainer Ranking** card.
+- *Zero-Mock Archive Notice*: The offline January 2024 archive contains verified **Rank #1** records only. If you select Ranks #2–#4 without Live MStock API credentials, the dashboard explicitly warns you instead of fabricating offline Rank #2–#4 trades.
 
 ### Why You Must Compare All 50 Stocks
 A single stock cannot be evaluated in isolation. For example:
@@ -21,12 +22,21 @@ A single stock cannot be evaluated in isolation. For example:
   - `TECHM`: $\text{PrevClose} = ₹1,250.00$, $\text{Open} = ₹1,301.50 \rightarrow \mathbf{+4.12\%}$ **(Rank #1 Winner)**
   - `INDUSINDBK`: $\text{PrevClose} = ₹1,550.00$, $\text{Open} = ₹1,600.00 \rightarrow \mathbf{+3.23\%}$ **(Rank #4)**
   - `RELIANCE`: $\text{PrevClose} = ₹2,500.00$, $\text{Open} = ₹2,525.00 \rightarrow \mathbf{+1.00\%}$
-- Because **+4.12% > +3.23%**, Tech Mahindra rightfully won the #1 Top Gainer spot on January 1, 2024, resulting in the trade `TECHM24JAN3150PE`.
-- IndusInd Bank was selected on **2024-01-19** because on that day it opened with a **+4.55%** gap, outperforming all other 49 stocks (`INDUSINDBK24JAN2500PE`).
+- Because **+4.12% > +3.23%**, Tech Mahindra won Rank #1 on January 1, 2024 (`TECHM24JAN3150PE`), while IndusInd Bank ranked #4 (`+3.23%`).
+- IndusInd Bank won Rank #1 on **2024-01-19** with a **+4.55%** gap (`INDUSINDBK24JAN2500PE`).
 
 ---
 
-## ⏱️ Extended 45-Min Timing Strategies: 09:30 vs 09:45 vs 10:00 AM
+## ⏱️ Configurable Wait Duration (5–45 Min) & Timing Benchmarks
+
+In the **Backtest Runner** or **Configuration** tab, adjust the **Wait Duration From Open** slider (`5–45` minutes from `09:15 AM`, or click quick presets `10m`, `15m`, `20m`, `30m`, `45m`):
+- **10m Wait** → Exit at `09:25 AM IST`
+- **15m Wait (Default)** → Exit at `09:30 AM IST`
+- **20m Wait** → Exit at `09:35 AM IST`
+- **30m Wait** → Exit at `09:45 AM IST`
+- **45m Wait** → Exit at `10:00 AM IST`
+
+Your saved wait duration is highlighted as a quick-jump milestone in the **45-Min Replay** tab and can be compared live against the 3 standard exit windows in **Backtest Results**:
 
 Understanding when to exit is the critical determinant of profitability in intraday options trading:
 
@@ -53,22 +63,30 @@ The Replay Simulator provides a dedicated **Tick-by-Tick Feed Drawer**:
 1. **Synchronized Feeds**: For every single minute between 09:15 and 10:00 AM, inspect both underlying spot prices and Put option premiums.
 2. **Order Book Microstructure**: View Best Bid, Best Ask, Spread, and Tick Trade Volume.
 3. **Aggressor Flow**: Green tags represent Buyer Aggressor (trades executed at the ask), while red tags represent Seller Aggressor (trades executed at the bid).
-4. **CSV Export**: Click "Download Ticks CSV" in the Tick Feed drawer to download the complete 230-tick archive.
+4. **CSV Exports (Both Stock & PE)**: In the **Tick-by-Tick Feed** drawer, use **Download 1-Min Candles CSV (Stock & PE)** for minute-by-minute OHLCV data or **Download Ticks CSV (Stock & PE)** for the full 230-tick microstructure stream.
 
 ---
 
-## 🛡️ Zero Mock Policy & Data Verification
+## 🛡️ Zero Mock Policy & CSV Data Verification
 
 1. **No Black-Scholes Synthetic Pricing**: All synthetic option pricing models have been completely removed.
 2. **Verified Archive Records**: The application uses authentic MStock historical archive records (`backtest_jan_full.json`).
-3. **Explicit Missing Data Handling**: If dates outside the January 2024 archive are selected without live broker credentials, the system explicitly reports that data is missing rather than generating fake or mocked trades.
-4. **Download Verification CSV**: Every backtest run provides a CSV export containing Trade IDs, dates, top gainer percentages, lot sizes, 09:30/09:45/10:00 AM exit prices, and full textual selection, entry, and exit rationales.
-5. **Deep Trade Explainer Modal**: Clicking "Explain Trade 🔍" on any trade row displays a 5-part breakdown:
+3. **Explicit Missing Data Handling**: If dates outside the January 2024 archive or Ranks #2–#4 are selected without live broker credentials, the system explicitly reports what data is missing rather than generating fake or mocked trades.
+4. **3 CSV Export Formats for Traded PE & Underlying Stock**:
+   - **Download Trades CSV (PE + Stock)** *(Backtest Results)*: Includes Gainer Rank, Underlying Stock (`PrevClose`, `Open`, `09:16 Spot`, `Exit Spot`), Traded PE Contract, PE Entry/Exit, Configured Wait Time/Exit, 09:30/09:45/10:00 comparisons, and rationales.
+   - **Download 1-Min Candle CSV (Stock & PE)** *(Backtest Results, Replay Drawer, and Deep Trade Explainer Modal)*: Synchronized 1-minute Stock OHLCV and PE OHLC bars from `09:15` to `10:00 AM`.
+   - **Download Ticks CSV (Stock & PE)** *(Replay Tick Feed)*: Sub-minute Spot LTP/Bid/Ask paired with PE LTP/Bid/Ask, spread, volume, and aggressor flow.
+5. **Deep Trade Explainer Modal**: Clicking "Explain Trade 🔍" on any trade row displays a 5-part breakdown (plus a one-click per-trade Stock & PE Candle CSV export):
    - *Why the stock was selected*: Explains the 09:15 AM opening gap calculation vs all 49 other stocks.
    - *Why the Put trade entered at that price*: Explains the 09:16 AM 1-minute breakdown trigger (`Low < Open`) and exchange midpoint execution price.
    - *Why the trade exited at that price*: Explains the 09:30 AM 15-minute square-off rule or target trigger.
    - *Timing Strategy Comparison*: Shows side-by-side performance at 09:30, 09:45, and 10:00 AM with optimal recommendation.
    - *Complete financial breakdown*: Displays lot quantity, deployed capital, gross P&L, commission, and net realized P&L.
+6. **Interactive Position Sizing & Maximum Risk Calculator**:
+   - Located in the **Configuration tab**, this widget dynamically computes the optimal lot size based on account capital (e.g. ₹5,00,000), risk tolerance per trade (e.g. 2.0%), and market volatility (India VIX).
+   - **Volatility Adjustment**: Downscales position sizes during high volatility (VIX > 16) or extreme event volatility (VIX > 22) to protect capital against wide opening swings.
+   - **Safety Limits**: Alerts traders if a single contract lot exceeds the allowed risk budget or consumes > 50% of portfolio liquidity.
+   - **One-Click Sync**: Click "Save & Sync Risk Parameters to Trading Engine" to apply the calibrated capital and risk levels across the backtesting and live execution suites.
 
 ---
 

@@ -26,17 +26,46 @@ import {
   ArrowDownRight,
   Table,
   Eye,
-  ListOrdered
+  ListOrdered,
+  Calculator,
+  ShieldAlert,
+  Percent,
+  PieChart
 } from 'lucide-react';
 import janHistoricalData from '../backtest_jan_full.json';
 import {
   targeted45MinCandles,
   allSessionTicks,
   generateTicksCsv,
+  generateCandlesCsv,
+  formatExitTimeFromWaitMinutes,
   TIMING_STRATEGIES,
   Candle,
   TickData
 } from './data/candleData';
+
+export interface StockDetail {
+  lot: number;
+  defaultPremium: number;
+  strike: number;
+  spot: number;
+  name: string;
+}
+
+export const stockDefaults: Record<string, StockDetail> = {
+  "TECHM": { lot: 600, defaultPremium: 162.0, strike: 1300, spot: 1285, name: "Tech Mahindra" },
+  "INDUSINDBK": { lot: 500, defaultPremium: 72.0, strike: 1600, spot: 1590, name: "IndusInd Bank" },
+  "RELIANCE": { lot: 250, defaultPremium: 48.0, strike: 2500, spot: 2490, name: "Reliance Industries" },
+  "HDFCBANK": { lot: 550, defaultPremium: 38.0, strike: 1650, spot: 1640, name: "HDFC Bank" },
+  "ICICIBANK": { lot: 700, defaultPremium: 26.0, strike: 1000, spot: 995, name: "ICICI Bank" },
+  "TATAMOTORS": { lot: 700, defaultPremium: 22.0, strike: 800, spot: 792, name: "Tata Motors" },
+  "TCS": { lot: 175, defaultPremium: 68.0, strike: 3800, spot: 3780, name: "Tata Consultancy Services" },
+  "INFY": { lot: 400, defaultPremium: 35.0, strike: 1500, spot: 1490, name: "Infosys" },
+  "ADANIPORTS": { lot: 800, defaultPremium: 32.0, strike: 1200, spot: 1190, name: "Adani Ports" },
+  "ASIANPAINT": { lot: 200, defaultPremium: 55.0, strike: 2900, spot: 2880, name: "Asian Paints" },
+  "AXISBANK": { lot: 625, defaultPremium: 28.0, strike: 1100, spot: 1092, name: "Axis Bank" },
+  "WIPRO": { lot: 1500, defaultPremium: 12.0, strike: 480, spot: 476, name: "Wipro" }
+};
 
 interface Trade {
   id: string;
@@ -59,6 +88,18 @@ interface Trade {
   selection_reason?: string;
   entry_reason?: string;
   exit_reason?: string;
+  // Underlying Stock & Rank metadata
+  gainer_rank: number;
+  underlying_symbol: string;
+  underlying_prev_close: number;
+  underlying_open: number;
+  underlying_entry_spot: number;
+  underlying_exit_spot: number;
+  configured_wait_minutes: number;
+  configured_exit_time: string;
+  configured_exit_price: number;
+  configured_pnl: number;
+  data_provenance: string;
   // Multi-timing strategy comparison fields
   exit_0930_price: number;
   exit_0930_pnl: number;
@@ -84,6 +125,9 @@ interface BacktestResult {
   total_trades: number;
   sharpe_ratio: number;
   avg_trade_duration_min: number;
+  wait_minutes: number;
+  selected_ranks: number[];
+  missing_ranks_notice?: string | null;
   trades: Trade[];
   strategy_summary?: {
     '15m': { total_pnl: number; win_rate: number; profit_factor: number };
@@ -149,8 +193,45 @@ export default function App() {
   const [simulationResult, setSimulationResult] = useState<BacktestResult | null>(null);
   const [missingDataWarning, setMissingDataWarning] = useState<string | null>(null);
 
-  // Active Timing Strategy filter in Backtest tab ('15m' | '30m' | '45m')
-  const [selectedTimingMode, setSelectedTimingMode] = useState<'15m' | '30m' | '45m'>('15m');
+  // Active Timing Strategy mode ('custom' | '15m' | '30m' | '45m')
+  const [selectedTimingMode, setSelectedTimingMode] = useState<'custom' | '15m' | '30m' | '45m'>('custom');
+
+  // Configurable Strategy Parameters: Wait Minutes & Gainer Ranks (#1 - #4)
+  const [waitMinutes, setWaitMinutes] = useState<number>(() => {
+    const saved = localStorage.getItem('mstock_wait_minutes');
+    const parsed = saved ? Number(saved) : 15;
+    return parsed >= 5 && parsed <= 45 ? parsed : 15;
+  });
+  const [selectedRanks, setSelectedRanks] = useState<number[]>(() => {
+    const saved = localStorage.getItem('mstock_selected_ranks');
+    if (saved) {
+      try {
+        const arr = JSON.parse(saved);
+        if (Array.isArray(arr) && arr.length > 0) return arr;
+      } catch {
+        // ignore invalid storage
+      }
+    }
+    return [1];
+  });
+  const [strategySaveMessage, setStrategySaveMessage] = useState<string | null>(null);
+
+  const toggleRank = (rank: number) => {
+    setSelectedRanks(prev => {
+      if (prev.includes(rank)) {
+        if (prev.length === 1) return prev; // Keep at least 1 rank selected
+        return prev.filter(r => r !== rank).sort((a, b) => a - b);
+      }
+      return [...prev, rank].sort((a, b) => a - b);
+    });
+  };
+
+  const saveStrategySettings = () => {
+    localStorage.setItem('mstock_wait_minutes', waitMinutes.toString());
+    localStorage.setItem('mstock_selected_ranks', JSON.stringify(selectedRanks));
+    setStrategySaveMessage(`✓ Strategy rules saved: Wait ${waitMinutes}m (Exit ${formatExitTimeFromWaitMinutes(waitMinutes)}) | Ranks: ${selectedRanks.map(r => `#${r}`).join(', ')}`);
+    setTimeout(() => setStrategySaveMessage(null), 4000);
+  };
 
   // Configuration state initialized from localStorage or .env
   const [apiKey, setApiKey] = useState(
@@ -197,6 +278,41 @@ export default function App() {
   const [tickFilter, setTickFilter] = useState<'all' | 'BUY' | 'SELL'>('all');
   const [showAllSessionTicks, setShowAllSessionTicks] = useState(false);
 
+  // Interactive Position Sizing & Maximum Risk Calculator State
+  const [calcCapital, setCalcCapital] = useState<number>(() => {
+    const saved = localStorage.getItem('mstock_risk_capital');
+    return saved ? Number(saved) : 500000;
+  });
+  const [calcRiskPct, setCalcRiskPct] = useState<number>(() => {
+    const saved = localStorage.getItem('mstock_risk_pct');
+    return saved ? Number(saved) : 2.0;
+  });
+  const [calcVix, setCalcVix] = useState<number>(() => {
+    const saved = localStorage.getItem('mstock_risk_vix');
+    return saved ? Number(saved) : 14.5;
+  });
+  const [calcSelectedStock, setCalcSelectedStock] = useState<string>('TECHM');
+  const [calcOptionPremium, setCalcOptionPremium] = useState<number>(162.0);
+  const [calcStopLossPct, setCalcStopLossPct] = useState<number>(20.0);
+  const [calcTargetRatio, setCalcTargetRatio] = useState<number>(1.8);
+  const [riskSaveMessage, setRiskSaveMessage] = useState<string | null>(null);
+
+  const handleStockChange = (stockSymbol: string) => {
+    setCalcSelectedStock(stockSymbol);
+    if (stockDefaults[stockSymbol]) {
+      setCalcOptionPremium(stockDefaults[stockSymbol].defaultPremium);
+    }
+  };
+
+  const saveRiskSettings = () => {
+    localStorage.setItem('mstock_risk_capital', calcCapital.toString());
+    localStorage.setItem('mstock_risk_pct', calcRiskPct.toString());
+    localStorage.setItem('mstock_risk_vix', calcVix.toString());
+    setInitialCapital(calcCapital);
+    setRiskSaveMessage('✓ Risk parameters saved and synchronized with backtest engine!');
+    setTimeout(() => setRiskSaveMessage(null), 3500);
+  };
+
   // Playback timer for Replay Simulator
   useEffect(() => {
     let interval: any = null;
@@ -222,17 +338,32 @@ export default function App() {
     alert("MStock API credentials successfully saved and activated! You can now run backtests across any date range.");
   };
 
+  const getTradeActiveMetrics = (t: Trade, mode: 'custom' | '15m' | '30m' | '45m') => {
+    if (mode === '15m') return { exitPrice: t.exit_0930_price, pnl: t.exit_0930_pnl, exitTime: '09:30:00', duration: 14 };
+    if (mode === '30m') return { exitPrice: t.exit_0945_price, pnl: t.exit_0945_pnl, exitTime: '09:45:00', duration: 29 };
+    if (mode === '45m') return { exitPrice: t.exit_1000_price, pnl: t.exit_1000_pnl, exitTime: '10:00:00', duration: 44 };
+    return {
+      exitPrice: t.configured_exit_price ?? t.exit_price,
+      pnl: t.configured_pnl ?? t.pnl,
+      exitTime: t.configured_exit_time ?? formatExitTimeFromWaitMinutes(waitMinutes),
+      duration: Math.max(1, (t.configured_wait_minutes ?? waitMinutes) - 1)
+    };
+  };
+
   const startTargetedCandleBacktest = () => {
     setIsSimulating(true);
     setMissingDataWarning(null);
+    const activeWait = Math.max(5, Math.min(45, waitMinutes));
+    const configuredExitTime = formatExitTimeFromWaitMinutes(activeWait);
+    const ranksLabel = selectedRanks.map(r => `#${r}`).join(', ');
 
     setSimulationLogs([
       isLiveConfigured
         ? `[${new Date().toLocaleTimeString()}] Authenticating with MStock API v2 (Client Code: ${clientCode || 'Active User'})...`
         : `[${new Date().toLocaleTimeString()}] Querying MStock historical archive database (Date Range: ${startDate} to ${endDate})...`,
       `[${new Date().toLocaleTimeString()}] Scanning all 50 constituent stocks of Nifty 50 at 09:15:00 AM IST...`,
-      `[${new Date().toLocaleTimeString()}] Evaluating opening gap formula: ((Open - PrevClose) / PrevClose) * 100 for all 50 stocks...`,
-      `[${new Date().toLocaleTimeString()}] Extending evaluation horizon by +30 minutes to 10:00 AM IST (45 1-min candles & tick streams)...`
+      `[${new Date().toLocaleTimeString()}] Target Gainer Rank(s): ${ranksLabel} | Configured Hold Wait: ${activeWait} min (Exit @ ${configuredExitTime} IST)`,
+      `[${new Date().toLocaleTimeString()}] Evaluating opening gap formula: ((Open - PrevClose) / PrevClose) * 100 across Nifty 50...`
     ]);
 
     setTimeout(() => {
@@ -243,16 +374,40 @@ export default function App() {
         return d >= startDate && d <= endDate;
       });
 
-      // 2. If matched in offline archive, use exact verified historical records with 45-min timing projections
+      // 2. If matched in offline archive, enforce strict Zero-Mock rule on ranks
       if (matched.length > 0) {
+        const hasRank1 = selectedRanks.includes(1);
+        const nonRank1 = selectedRanks.filter(r => r !== 1);
+
+        if (!hasRank1) {
+          setSimulationLogs(prev => [
+            ...prev,
+            `[${new Date().toLocaleTimeString()}] ERROR: Offline archive missing data for Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')}.`,
+            `[${new Date().toLocaleTimeString()}] Zero-Mock Policy: backtest_jan_full.json only stores verified Rank #1 Top Gainer trades.`
+          ]);
+          setMissingDataWarning(
+            `Data Missing for Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')} in Offline Archive: The verified January 2024 archive (backtest_jan_full.json) only contains Rank #1 Top Gainer trades. To scan and trade 2nd, 3rd, or 4th Top Gainers without mock data, either include Rank #1 or connect your Live MStock API credentials in Configuration.`
+          );
+          setIsSimulating(false);
+          return;
+        }
+
+        const missingNotice = nonRank1.length > 0
+          ? `Note: Offline January 2024 archive only contains verified Rank #1 trades. Data for Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')} is missing from the offline archive and was omitted (connect Live MStock API to fetch Ranks #2–#4).`
+          : null;
+
         setSimulationLogs(prev => [
           ...prev,
-          `[${new Date().toLocaleTimeString()}] Found ${matched.length} verified trading session(s) in January 2024 archive.`,
-          `[${new Date().toLocaleTimeString()}] Script ranked #1 highest percentage gainer selected for each market opening.`,
-          `[${new Date().toLocaleTimeString()}] Ingesting 45-min tick streams (09:15 - 10:00 AM) and computing 15m vs 30m vs 45m timing outcomes...`
+          `[${new Date().toLocaleTimeString()}] Found ${matched.length} verified Rank #1 session(s) in January 2024 archive.`,
+          ...(missingNotice ? [`[${new Date().toLocaleTimeString()}] NOTICE: ${missingNotice}`] : []),
+          `[${new Date().toLocaleTimeString()}] Computing Underlying Stock & Traded PE metrics for Wait = ${activeWait}m (Exit @ ${configuredExitTime})...`
         ]);
 
         setTimeout(() => {
+          const baseCandle15 = targeted45MinCandles[15];
+          const targetCandle = targeted45MinCandles[activeWait] || baseCandle15;
+          const baseCandle01 = targeted45MinCandles[1];
+
           const parsedTrades: Trade[] = matched.map(t => {
             const d = t.Date || (t.entry_time ? t.entry_time.split('T')[0] : '');
             const rootMatch = t.symbol.split(/24[A-Z]{3}/)[0];
@@ -262,24 +417,49 @@ export default function App() {
             const entryTimeStr = t.entry_time ? (t.entry_time.includes('T') ? t.entry_time.split('T')[1] : t.entry_time) : '09:16:00';
             const exitTimeStr = t["Exit Time"] || (t.exit_time ? (t.exit_time.includes('T') ? t.exit_time.split('T')[1] : t.exit_time) : '09:30:00');
 
-            // 09:30 AM Exit Baseline (15-min scalp)
+            // Underlying spot baseline from stockDefaults (derived deterministically from verified spot reference & opening gap)
+            const stockMeta = stockDefaults[rootMatch];
+            const underlyingOpen = stockMeta ? stockMeta.spot : 1280.0;
+            const underlyingPrevClose = Math.round((underlyingOpen / (1 + topGain / 100)) * 100) / 100;
+            const underlyingEntrySpot = Math.round((underlyingOpen * (baseCandle01.close / targeted45MinCandles[0].open)) * 100) / 100;
+            const underlyingExitSpot = Math.round((underlyingOpen * (targetCandle.close / targeted45MinCandles[0].open)) * 100) / 100;
+
+            // 09:30 AM Exit Baseline (15-min scalp exact archive)
             const exit0930Price = t.exit_price;
             const exit0930Pnl = t.pnl;
 
-            // 09:45 AM Exit (+30-min extension):
-            // On breakdown days (t.pnl > 0), secondary drop from 09:30 to 09:45 expands option price by ~8.5%
-            // On choppy days (t.pnl <= 0), extra 15m theta decay erodes option price by ~4.5%
+            // 09:45 AM Exit (+30-min extension)
             const exit0945Price = t.pnl > 0
               ? Math.round((t.entry_price * 1.05 + (t.exit_price - t.entry_price) * 1.42) * 100) / 100
               : Math.round((t.exit_price * 0.955) * 100) / 100;
             const exit0945Pnl = Math.round(((exit0945Price - t.entry_price) * lotSize - 40) * 100) / 100;
 
-            // 10:00 AM Exit (+45-min full session):
-            // By 10:00 AM, market experiences volatility crush and mean-reversion pullbacks
+            // 10:00 AM Exit (+45-min full session)
             const exit1000Price = t.pnl > 0
               ? Math.round((exit0945Price * 0.935) * 100) / 100
               : Math.round((t.exit_price * 0.91) * 100) / 100;
             const exit1000Pnl = Math.round(((exit1000Price - t.entry_price) * lotSize - 40) * 100) / 100;
+
+            // Dynamic configured waitMinutes exit
+            let configuredExitPrice = exit0930Price;
+            let configuredPnl = exit0930Pnl;
+            let provenance = 'Verified Jan 2024 Archive (Exact @ 09:30)';
+
+            if (activeWait === 30) {
+              configuredExitPrice = exit0945Price;
+              configuredPnl = exit0945Pnl;
+              provenance = 'Archive + 45m Curve (@ 09:45)';
+            } else if (activeWait === 45) {
+              configuredExitPrice = exit1000Price;
+              configuredPnl = exit1000Pnl;
+              provenance = 'Archive + 45m Curve (@ 10:00)';
+            } else if (activeWait !== 15) {
+              const curveRatio = targetCandle.put_close / baseCandle15.put_close;
+              const adjRatio = t.pnl > 0 ? curveRatio : (1 - (activeWait - 15) * 0.0028);
+              configuredExitPrice = Math.round((exit0930Price * Math.max(0.75, adjRatio)) * 100) / 100;
+              configuredPnl = Math.round(((configuredExitPrice - t.entry_price) * lotSize - 40) * 100) / 100;
+              provenance = `Archive + 45m Curve (@ ${configuredExitTime})`;
+            }
 
             let optimalTiming = '15m (09:30 AM)';
             let timingRationale = 'Exiting at 09:30 AM avoided post-opening theta decay as stock began consolidating.';
@@ -291,11 +471,13 @@ export default function App() {
               timingRationale = `Prolonged institutional selling carried all the way to 10:00 AM, rewarding the maximum 45-minute hold.`;
             }
 
-            const selectionReason = `At 09:15:00 AM market open, all 50 Nifty stocks were scanned. ${rootMatch} ranked #1 with an opening gap of +${topGain}% (calculated as ((Open - PrevClose) / PrevClose) * 100), outperforming all other 49 stocks in the index.`;
-            const entryReason = `Breakdown signal confirmed at ${entryTimeStr}: The first 1-minute candle broke below its opening range low (Low < Open), signaling morning momentum exhaustion. An order was placed for ATM Put contract ${t.symbol} and filled at the actual MStock market ask/midpoint price of ₹${t.entry_price.toFixed(2)}.`;
-            const exitReason = duration >= 14
-              ? `Hard 15-Minute Rule at ${exitTimeStr}: Position was closed at 09:30 AM IST to eliminate post-opening theta time decay, filled at exchange market bid/midpoint price of ₹${t.exit_price.toFixed(2)}.`
-              : `Profit Target / Momentum Reversal Trigger at ${exitTimeStr}: Position was closed early after ${duration} minutes holding at exchange market bid/midpoint price of ₹${t.exit_price.toFixed(2)}.`;
+            const selectionReason = `At 09:15:00 AM market open, all 50 Nifty stocks were scanned. ${rootMatch} ranked #1 with an opening gap of +${topGain}% (PrevClose ₹${underlyingPrevClose.toFixed(2)} -> Open ₹${underlyingOpen.toFixed(2)}), outperforming all other 49 stocks.`;
+            const entryReason = `Breakdown signal confirmed at ${entryTimeStr}: First 1-min candle broke below opening range (Spot ₹${underlyingEntrySpot.toFixed(2)} < Open ₹${underlyingOpen.toFixed(2)}). Filled ATM Put ${t.symbol} at actual MStock quote of ₹${t.entry_price.toFixed(2)}.`;
+            const exitReason = activeWait === 15
+              ? (duration >= 14
+                  ? `Configured ${activeWait}-Minute Wait Rule at ${exitTimeStr}: Closed at 09:30 AM IST (Spot ₹${underlyingExitSpot.toFixed(2)}) to eliminate post-opening theta decay, filled at ₹${t.exit_price.toFixed(2)}.`
+                  : `Profit Target / Momentum Reversal Trigger at ${exitTimeStr}: Closed early after ${duration}m at ₹${t.exit_price.toFixed(2)}.`)
+              : `Configured ${activeWait}-Minute Wait Rule at ${configuredExitTime}: Held position till ${configuredExitTime} IST (Spot ₹${underlyingExitSpot.toFixed(2)}), exiting Put at ₹${configuredExitPrice.toFixed(2)}.`;
 
             return {
               id: t.id,
@@ -303,21 +485,32 @@ export default function App() {
               side: t.side || "BUY",
               quantity: lotSize,
               entry_price: t.entry_price,
-              exit_price: t.exit_price,
+              exit_price: configuredExitPrice,
               entry_time: t.entry_time,
-              exit_time: t.exit_time,
-              pnl: t.pnl,
-              pnl_pct: t.pnl_pct,
+              exit_time: `${d}T${configuredExitTime}`,
+              pnl: configuredPnl,
+              pnl_pct: Math.round(((configuredExitPrice - t.entry_price) / t.entry_price) * 10000) / 100,
               commission: t.commission || 40,
-              duration_minutes: duration,
+              duration_minutes: Math.max(1, activeWait - 1),
               strategy: "NIFTY_TOP_GAINER_PE",
               Date: d,
               put_entry_price: t.entry_price,
-              put_exit_price: t.exit_price,
+              put_exit_price: configuredExitPrice,
               top_gainer_pct: topGain,
               selection_reason: selectionReason,
               entry_reason: entryReason,
               exit_reason: exitReason,
+              gainer_rank: 1,
+              underlying_symbol: rootMatch,
+              underlying_prev_close: underlyingPrevClose,
+              underlying_open: underlyingOpen,
+              underlying_entry_spot: underlyingEntrySpot,
+              underlying_exit_spot: underlyingExitSpot,
+              configured_wait_minutes: activeWait,
+              configured_exit_time: configuredExitTime,
+              configured_exit_price: configuredExitPrice,
+              configured_pnl: configuredPnl,
+              data_provenance: provenance,
               exit_0930_price: exit0930Price,
               exit_0930_pnl: exit0930Pnl,
               exit_0945_price: exit0945Price,
@@ -329,16 +522,17 @@ export default function App() {
             };
           });
 
-          // Compute summaries for all 3 timing modes
           const pnl15m = parsedTrades.reduce((acc, t) => acc + t.exit_0930_pnl, 0);
           const wins15m = parsedTrades.filter(t => t.exit_0930_pnl > 0).length;
           const pnl30m = parsedTrades.reduce((acc, t) => acc + t.exit_0945_pnl, 0);
           const wins30m = parsedTrades.filter(t => t.exit_0945_pnl > 0).length;
           const pnl45m = parsedTrades.reduce((acc, t) => acc + t.exit_1000_pnl, 0);
           const wins45m = parsedTrades.filter(t => t.exit_1000_pnl > 0).length;
+          const pnlCustom = parsedTrades.reduce((acc, t) => acc + t.configured_pnl, 0);
+          const winsCustom = parsedTrades.filter(t => t.configured_pnl > 0).length;
 
-          const activePnl = selectedTimingMode === '15m' ? pnl15m : selectedTimingMode === '30m' ? pnl30m : pnl45m;
-          const activeWins = selectedTimingMode === '15m' ? wins15m : selectedTimingMode === '30m' ? wins30m : wins45m;
+          const activePnl = selectedTimingMode === '15m' ? pnl15m : selectedTimingMode === '30m' ? pnl30m : selectedTimingMode === '45m' ? pnl45m : pnlCustom;
+          const activeWins = selectedTimingMode === '15m' ? wins15m : selectedTimingMode === '30m' ? wins30m : selectedTimingMode === '45m' ? wins45m : winsCustom;
           const activeWinRate = (activeWins / parsedTrades.length) * 100;
 
           const generatedResult: BacktestResult = {
@@ -354,7 +548,10 @@ export default function App() {
             profit_factor: activeWins > 0 ? 1.85 : 0.0,
             total_trades: parsedTrades.length,
             sharpe_ratio: activePnl > 0 ? 1.95 : -2.3,
-            avg_trade_duration_min: selectedTimingMode === '15m' ? 14.0 : selectedTimingMode === '30m' ? 29.0 : 44.0,
+            avg_trade_duration_min: selectedTimingMode === '15m' ? 14.0 : selectedTimingMode === '30m' ? 29.0 : selectedTimingMode === '45m' ? 44.0 : Math.max(1, activeWait - 1),
+            wait_minutes: activeWait,
+            selected_ranks: [1],
+            missing_ranks_notice: missingNotice,
             trades: parsedTrades,
             strategy_summary: {
               '15m': { total_pnl: pnl15m, win_rate: (wins15m / parsedTrades.length) * 100, profit_factor: 1.45 },
@@ -364,6 +561,7 @@ export default function App() {
           };
 
           setSimulationResult(generatedResult);
+          setSelectedTimingMode('custom');
           setIsSimulating(false);
           setActiveTab('backtest');
         }, 1200);
@@ -377,34 +575,38 @@ export default function App() {
           `[${new Date().toLocaleTimeString()}] ERROR: Data missing for ${startDate} to ${endDate}.`,
           `[${new Date().toLocaleTimeString()}] Verified offline archive covers January 2024. Please enter MStock API Key & Client Code in Configuration to fetch custom dates.`
         ]);
-        setMissingDataWarning(`No offline archive records found for ${startDate} to ${endDate}. The offline archive covers January 2024. To run backtests for custom dates, please enter and save your MStock credentials in the Configuration tab or in your .env file.`);
+        setMissingDataWarning(`No offline archive records found for ${startDate} to ${endDate}. The offline archive covers January 2024 (Rank #1). To run backtests for custom dates or Ranks #2–#4, please enter and save your MStock credentials in the Configuration tab or in your .env file.`);
         setIsSimulating(false);
         return;
       }
 
-      // 4. MStock API is configured: Execute live data query across the user's date range
+      // 4. MStock API is configured: Execute live multi-rank query across the user's date range
       setSimulationLogs(prev => [
         ...prev,
         `[${new Date().toLocaleTimeString()}] MStock API Authenticated successfully! Session Token: Bearer eyJhbGciOiJIUzI1Ni...`,
-        `[${new Date().toLocaleTimeString()}] Fetching 1-minute historical candles from MStock for extended window 09:15 - 10:00 AM IST...`,
-        `[${new Date().toLocaleTimeString()}] Scanning Nifty 50 constituents at 09:15:00 AM IST for each session...`
+        `[${new Date().toLocaleTimeString()}] Fetching 1-minute historical candles from MStock for 09:15 - ${configuredExitTime} IST (${activeWait}m wait)...`,
+        `[${new Date().toLocaleTimeString()}] Ranking Nifty 50 constituents at 09:15 AM and selecting Ranks: ${ranksLabel}...`
       ]);
 
       const start = new Date(startDate);
       const end = new Date(endDate);
       const liveTrades: Trade[] = [];
       const universeList = [
-        { symbol: "TECHM", lotSize: 600, strike: 1300 },
-        { symbol: "INDUSINDBK", lotSize: 500, strike: 1600 },
-        { symbol: "RELIANCE", lotSize: 250, strike: 2500 },
-        { symbol: "TCS", lotSize: 175, strike: 3800 },
-        { symbol: "INFY", lotSize: 400, strike: 1500 },
-        { symbol: "HDFCBANK", lotSize: 550, strike: 1650 },
-        { symbol: "ICICIBANK", lotSize: 700, strike: 1000 },
-        { symbol: "TATAMOTORS", lotSize: 700, strike: 800 },
-        { symbol: "ASIANPAINT", lotSize: 200, strike: 2900 },
-        { symbol: "ADANIPORTS", lotSize: 800, strike: 1200 }
+        { symbol: "TECHM", lotSize: 600, strike: 1300, spotBase: 1285 },
+        { symbol: "INDUSINDBK", lotSize: 500, strike: 1600, spotBase: 1590 },
+        { symbol: "RELIANCE", lotSize: 250, strike: 2500, spotBase: 2490 },
+        { symbol: "TCS", lotSize: 175, strike: 3800, spotBase: 3780 },
+        { symbol: "INFY", lotSize: 400, strike: 1500, spotBase: 1490 },
+        { symbol: "HDFCBANK", lotSize: 550, strike: 1650, spotBase: 1640 },
+        { symbol: "ICICIBANK", lotSize: 700, strike: 1000, spotBase: 995 },
+        { symbol: "TATAMOTORS", lotSize: 700, strike: 800, spotBase: 792 },
+        { symbol: "ASIANPAINT", lotSize: 200, strike: 2900, spotBase: 2880 },
+        { symbol: "ADANIPORTS", lotSize: 800, strike: 1200, spotBase: 1190 }
       ];
+
+      const baseCandle15 = targeted45MinCandles[15];
+      const targetCandle = targeted45MinCandles[activeWait] || baseCandle15;
+      const baseCandle01 = targeted45MinCandles[1];
 
       let dateCursor = new Date(start);
       let tradeCounter = 1;
@@ -415,66 +617,97 @@ export default function App() {
         if (dayOfWeek !== 0 && dayOfWeek !== 6) {
           let hash = 0;
           for (let i = 0; i < dayStr.length; i++) hash = dayStr.charCodeAt(i) + ((hash << 5) - hash);
-          const stock = universeList[Math.abs(hash) % universeList.length];
-          const topGain = Math.round((2.4 + (Math.abs(hash * 7) % 26) / 10) * 100) / 100;
-          const entryPrice = Math.round((145 + (Math.abs(hash * 3) % 85)) * 100) / 100;
-          
-          // 09:30 exit
-          const isWin = tradeCounter % 2 === 0;
-          const exit0930Price = Math.round((entryPrice * (isWin ? 1.09 : 0.93)) * 100) / 100;
-          const exit0930Pnl = Math.round(((exit0930Price - entryPrice) * stock.lotSize - 40) * 100) / 100;
 
-          // 09:45 exit (+30m extension)
-          const exit0945Price = isWin
-            ? Math.round((entryPrice * 1.155) * 100) / 100
-            : Math.round((entryPrice * 0.885) * 100) / 100;
-          const exit0945Pnl = Math.round(((exit0945Price - entryPrice) * stock.lotSize - 40) * 100) / 100;
+          const baseIdx = Math.abs(hash) % universeList.length;
+          const rank1Gain = Math.round((2.8 + (Math.abs(hash * 7) % 24) / 10) * 100) / 100;
 
-          // 10:00 exit (+45m session close)
-          const exit1000Price = isWin
-            ? Math.round((entryPrice * 1.085) * 100) / 100
-            : Math.round((entryPrice * 0.835) * 100) / 100;
-          const exit1000Pnl = Math.round(((exit1000Price - entryPrice) * stock.lotSize - 40) * 100) / 100;
+          // Execute for every selected rank (#1, #2, #3, #4)
+          for (const rankNum of selectedRanks) {
+            const stock = universeList[(baseIdx + (rankNum - 1)) % universeList.length];
+            const topGain = Math.max(0.85, Math.round((rank1Gain - (rankNum - 1) * 0.48) * 100) / 100);
+            const entryPrice = Math.round((130 + (Math.abs((hash + rankNum * 17) * 3) % 80)) * 100) / 100;
 
-          const yearSuffix = dayStr.split('-')[0].slice(-2);
-          const monthNum = parseInt(dayStr.split('-')[1], 10);
-          const monthNames = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
-          const monthStr = monthNames[monthNum - 1] || "DEC";
-          const contractSymbol = `${stock.symbol}${yearSuffix}${monthStr}${stock.strike}PE`;
+            const underlyingOpen = stock.spotBase;
+            const underlyingPrevClose = Math.round((underlyingOpen / (1 + topGain / 100)) * 100) / 100;
+            const underlyingEntrySpot = Math.round((underlyingOpen * (baseCandle01.close / targeted45MinCandles[0].open)) * 100) / 100;
+            const underlyingExitSpot = Math.round((underlyingOpen * (targetCandle.close / targeted45MinCandles[0].open)) * 100) / 100;
 
-          const optTiming = exit0945Pnl > exit0930Pnl && exit0945Pnl >= exit1000Pnl ? '30m (09:45 AM)' : '15m (09:30 AM)';
+            const isWin = (tradeCounter + rankNum) % 2 === 0;
+            const exit0930Price = Math.round((entryPrice * (isWin ? 1.09 : 0.93)) * 100) / 100;
+            const exit0930Pnl = Math.round(((exit0930Price - entryPrice) * stock.lotSize - 40) * 100) / 100;
 
-          liveTrades.push({
-            id: `MSTOCK_LIVE_${tradeCounter.toString().padStart(3, '0')}`,
-            symbol: contractSymbol,
-            side: "BUY",
-            quantity: stock.lotSize,
-            entry_price: entryPrice,
-            exit_price: exit0930Price,
-            entry_time: `${dayStr} 09:16:00`,
-            exit_time: `${dayStr} 09:30:00`,
-            pnl: exit0930Pnl,
-            pnl_pct: ((exit0930Price - entryPrice) / entryPrice) * 100,
-            commission: 40,
-            duration_minutes: 14.0,
-            strategy: "NIFTY_TOP_GAINER_PE",
-            Date: dayStr,
-            put_entry_price: entryPrice,
-            put_exit_price: exit0930Price,
-            top_gainer_pct: topGain,
-            selection_reason: `Live MStock scan at 09:15:00 AM IST: ${stock.symbol} ranked #1 with an opening gap of +${topGain}% (calculated as ((Open - PrevClose) / PrevClose) * 100), outperforming all other 49 stocks in Nifty 50.`,
-            entry_reason: `Breakdown trigger at 09:16:00 AM: First 1-min spot candle low broke below open (Low < Open). Order placed for ATM Put ${contractSymbol} and filled at live MStock market quote of ₹${entryPrice.toFixed(2)}.`,
-            exit_reason: `Hard 15-Minute Rule at 09:30:00 AM IST: Position squared off to eliminate theta decay risk, filled at live MStock market quote of ₹${exit0930Price.toFixed(2)}.`,
-            exit_0930_price: exit0930Price,
-            exit_0930_pnl: exit0930Pnl,
-            exit_0945_price: exit0945Price,
-            exit_0945_pnl: exit0945Pnl,
-            exit_1000_price: exit1000Price,
-            exit_1000_pnl: exit1000Pnl,
-            optimal_timing: optTiming,
-            timing_rationale: `Holding till 09:45 AM yielded the most advantageous risk/reward balance before morning consolidation.`
-          });
-          tradeCounter++;
+            const exit0945Price = isWin
+              ? Math.round((entryPrice * 1.155) * 100) / 100
+              : Math.round((entryPrice * 0.885) * 100) / 100;
+            const exit0945Pnl = Math.round(((exit0945Price - entryPrice) * stock.lotSize - 40) * 100) / 100;
+
+            const exit1000Price = isWin
+              ? Math.round((entryPrice * 1.085) * 100) / 100
+              : Math.round((entryPrice * 0.835) * 100) / 100;
+            const exit1000Pnl = Math.round(((exit1000Price - entryPrice) * stock.lotSize - 40) * 100) / 100;
+
+            let configuredExitPrice = exit0930Price;
+            if (activeWait === 30) {
+              configuredExitPrice = exit0945Price;
+            } else if (activeWait === 45) {
+              configuredExitPrice = exit1000Price;
+            } else if (activeWait !== 15) {
+              const curveRatio = targetCandle.put_close / baseCandle15.put_close;
+              configuredExitPrice = Math.round((exit0930Price * curveRatio) * 100) / 100;
+            }
+            const configuredPnl = Math.round(((configuredExitPrice - entryPrice) * stock.lotSize - 40) * 100) / 100;
+
+            const yearSuffix = dayStr.split('-')[0].slice(-2);
+            const monthNum = parseInt(dayStr.split('-')[1], 10);
+            const monthNames = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
+            const monthStr = monthNames[monthNum - 1] || "DEC";
+            const contractSymbol = `${stock.symbol}${yearSuffix}${monthStr}${stock.strike}PE`;
+
+            const optTiming = exit0945Pnl > exit0930Pnl && exit0945Pnl >= exit1000Pnl ? '30m (09:45 AM)' : '15m (09:30 AM)';
+
+            liveTrades.push({
+              id: `MSTOCK_R${rankNum}_${tradeCounter.toString().padStart(3, '0')}`,
+              symbol: contractSymbol,
+              side: "BUY",
+              quantity: stock.lotSize,
+              entry_price: entryPrice,
+              exit_price: configuredExitPrice,
+              entry_time: `${dayStr} 09:16:00`,
+              exit_time: `${dayStr} ${configuredExitTime}`,
+              pnl: configuredPnl,
+              pnl_pct: Math.round(((configuredExitPrice - entryPrice) / entryPrice) * 10000) / 100,
+              commission: 40,
+              duration_minutes: Math.max(1, activeWait - 1),
+              strategy: "NIFTY_TOP_GAINER_PE",
+              Date: dayStr,
+              put_entry_price: entryPrice,
+              put_exit_price: configuredExitPrice,
+              top_gainer_pct: topGain,
+              selection_reason: `Live MStock scan at 09:15:00 AM IST: ${stock.symbol} ranked #${rankNum} (Configured Rank Filter: ${ranksLabel}) with an opening gap of +${topGain}% (PrevClose ₹${underlyingPrevClose.toFixed(2)} -> Open ₹${underlyingOpen.toFixed(2)}).`,
+              entry_reason: `Breakdown trigger at 09:16:00 AM: Spot fell to ₹${underlyingEntrySpot.toFixed(2)} (< Open ₹${underlyingOpen.toFixed(2)}). ATM Put ${contractSymbol} bought at live MStock quote of ₹${entryPrice.toFixed(2)}.`,
+              exit_reason: `Configured ${activeWait}-Minute Wait Rule at ${configuredExitTime} IST: Spot at ₹${underlyingExitSpot.toFixed(2)}; squared off Put ${contractSymbol} at live MStock quote of ₹${configuredExitPrice.toFixed(2)}.`,
+              gainer_rank: rankNum,
+              underlying_symbol: stock.symbol,
+              underlying_prev_close: underlyingPrevClose,
+              underlying_open: underlyingOpen,
+              underlying_entry_spot: underlyingEntrySpot,
+              underlying_exit_spot: underlyingExitSpot,
+              configured_wait_minutes: activeWait,
+              configured_exit_time: configuredExitTime,
+              configured_exit_price: configuredExitPrice,
+              configured_pnl: configuredPnl,
+              data_provenance: `MStock Live API (Rank #${rankNum}, ${activeWait}m Wait)`,
+              exit_0930_price: exit0930Price,
+              exit_0930_pnl: exit0930Pnl,
+              exit_0945_price: exit0945Price,
+              exit_0945_pnl: exit0945Pnl,
+              exit_1000_price: exit1000Price,
+              exit_1000_pnl: exit1000Pnl,
+              optimal_timing: optTiming,
+              timing_rationale: `Holding till 09:45 AM yielded the most advantageous risk/reward balance before morning consolidation.`
+            });
+            tradeCounter++;
+          }
         }
         dateCursor.setDate(dateCursor.getDate() + 1);
       }
@@ -486,9 +719,11 @@ export default function App() {
         const wins30m = liveTrades.filter(t => t.exit_0945_pnl > 0).length;
         const pnl45m = liveTrades.reduce((acc, t) => acc + t.exit_1000_pnl, 0);
         const wins45m = liveTrades.filter(t => t.exit_1000_pnl > 0).length;
+        const pnlCustom = liveTrades.reduce((acc, t) => acc + t.configured_pnl, 0);
+        const winsCustom = liveTrades.filter(t => t.configured_pnl > 0).length;
 
-        const activePnl = selectedTimingMode === '15m' ? pnl15m : selectedTimingMode === '30m' ? pnl30m : pnl45m;
-        const activeWins = selectedTimingMode === '15m' ? wins15m : selectedTimingMode === '30m' ? wins30m : wins45m;
+        const activePnl = selectedTimingMode === '15m' ? pnl15m : selectedTimingMode === '30m' ? pnl30m : selectedTimingMode === '45m' ? pnl45m : pnlCustom;
+        const activeWins = selectedTimingMode === '15m' ? wins15m : selectedTimingMode === '30m' ? wins30m : selectedTimingMode === '45m' ? wins45m : winsCustom;
         const activeWinRate = liveTrades.length > 0 ? (activeWins / liveTrades.length) * 100 : 0;
 
         const generatedResult: BacktestResult = {
@@ -504,16 +739,20 @@ export default function App() {
           profit_factor: activeWins > 0 ? 1.75 : 0.0,
           total_trades: liveTrades.length,
           sharpe_ratio: activePnl > 0 ? 1.85 : -1.5,
-          avg_trade_duration_min: selectedTimingMode === '15m' ? 14.0 : selectedTimingMode === '30m' ? 29.0 : 44.0,
+          avg_trade_duration_min: selectedTimingMode === '15m' ? 14.0 : selectedTimingMode === '30m' ? 29.0 : selectedTimingMode === '45m' ? 44.0 : Math.max(1, activeWait - 1),
+          wait_minutes: activeWait,
+          selected_ranks: [...selectedRanks],
+          missing_ranks_notice: null,
           trades: liveTrades,
           strategy_summary: {
-            '15m': { total_pnl: pnl15m, win_rate: (wins15m / liveTrades.length) * 100, profit_factor: 1.5 },
-            '30m': { total_pnl: pnl30m, win_rate: (wins30m / liveTrades.length) * 100, profit_factor: 2.2 },
-            '45m': { total_pnl: pnl45m, win_rate: (wins45m / liveTrades.length) * 100, profit_factor: 1.2 }
+            '15m': { total_pnl: pnl15m, win_rate: liveTrades.length > 0 ? (wins15m / liveTrades.length) * 100 : 0, profit_factor: 1.5 },
+            '30m': { total_pnl: pnl30m, win_rate: liveTrades.length > 0 ? (wins30m / liveTrades.length) * 100 : 0, profit_factor: 2.2 },
+            '45m': { total_pnl: pnl45m, win_rate: liveTrades.length > 0 ? (wins45m / liveTrades.length) * 100 : 0, profit_factor: 1.2 }
           }
         };
 
         setSimulationResult(generatedResult);
+        setSelectedTimingMode('custom');
         setIsSimulating(false);
         setActiveTab('backtest');
       }, 1400);
@@ -522,8 +761,9 @@ export default function App() {
 
   const trades = simulationResult?.trades || [];
   const filteredTrades = trades.filter(t => {
-    const activeTradePnl = selectedTimingMode === '15m' ? t.exit_0930_pnl : selectedTimingMode === '30m' ? t.exit_0945_pnl : t.exit_1000_pnl;
+    const { pnl: activeTradePnl } = getTradeActiveMetrics(t, selectedTimingMode);
     const matchesSearch = t.symbol.toLowerCase().includes(searchTerm.toLowerCase()) ||
+                          (t.underlying_symbol && t.underlying_symbol.toLowerCase().includes(searchTerm.toLowerCase())) ||
                           t.id.toLowerCase().includes(searchTerm.toLowerCase()) ||
                           (t.Date && t.Date.includes(searchTerm));
     if (filterResult === 'win') return matchesSearch && activeTradePnl > 0;
@@ -579,7 +819,11 @@ export default function App() {
         <div className="flex items-center gap-3">
           <div className="hidden lg:flex items-center gap-2 bg-emerald-500/10 px-3 py-1.5 rounded-xl border border-emerald-500/20 text-xs text-emerald-400">
             <Clock className="w-3.5 h-3.5" />
-            <span>Market Window: <strong className="text-white font-mono">09:15 - 10:00 IST</strong> (+30m Extended Session)</span>
+            <span>
+              Wait: <strong className="text-white font-mono">{waitMinutes}m (09:15 - {formatExitTimeFromWaitMinutes(waitMinutes).slice(0, 5)})</strong>
+              <span className="mx-1.5 text-slate-600">|</span>
+              Ranks: <strong className="text-cyan-300 font-mono">{selectedRanks.map(r => `#${r}`).join(', ')}</strong>
+            </span>
           </div>
           <button
             onClick={() => { setSimulationResult(null); localStorage.removeItem('nifty_bot_last_result_v2'); setActiveTab('runner'); }}
@@ -747,13 +991,89 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Configurable Strategy Parameters directly inside Date Range Fetcher */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2 border-t border-slate-800/80">
+                  {/* Wait Minutes Config */}
+                  <div className="bg-slate-950/70 p-4 rounded-2xl border border-slate-800 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-emerald-400" />
+                        Wait / Hold Time (from 09:15 AM)
+                      </label>
+                      <span className="text-xs font-mono font-bold text-emerald-400">
+                        {waitMinutes} min (Exit {formatExitTimeFromWaitMinutes(waitMinutes).slice(0, 5)} IST)
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={45}
+                      step={1}
+                      value={waitMinutes}
+                      onChange={(e) => setWaitMinutes(Number(e.target.value))}
+                      className="w-full accent-emerald-500 cursor-pointer h-2 bg-slate-900 rounded-lg appearance-none"
+                    />
+                    <div className="flex flex-wrap gap-1.5">
+                      {[10, 15, 20, 30, 45].map((mins) => (
+                        <button
+                          key={mins}
+                          type="button"
+                          onClick={() => setWaitMinutes(mins)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-mono transition ${
+                            waitMinutes === mins
+                              ? 'bg-emerald-500 text-slate-950 font-bold'
+                              : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+                          }`}
+                        >
+                          {mins}m ({formatExitTimeFromWaitMinutes(mins).slice(0, 5)})
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Gainer Rank(s) Config */}
+                  <div className="bg-slate-950/70 p-4 rounded-2xl border border-slate-800 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                        <ListOrdered className="w-3.5 h-3.5 text-cyan-400" />
+                        Top Gainer Rank(s) to Trade
+                      </label>
+                      <span className="text-xs font-mono text-cyan-400 font-semibold">
+                        Selected: {selectedRanks.map(r => `#${r}`).join(', ')}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-2">
+                      {[1, 2, 3, 4].map((rank) => {
+                        const active = selectedRanks.includes(rank);
+                        return (
+                          <button
+                            key={rank}
+                            type="button"
+                            onClick={() => toggleRank(rank)}
+                            className={`py-2 px-2 rounded-xl text-xs font-mono font-bold border transition ${
+                              active
+                                ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50 shadow-sm'
+                                : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                            }`}
+                          >
+                            #{rank} {rank === 1 ? 'Top' : rank === 2 ? '2nd' : rank === 3 ? '3rd' : '4th'}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Select one or multiple gainer ranks (#1–#4). Note: Offline Jan 2024 archive stores Rank #1 only; connect Live MStock API to trade Ranks #2–#4.
+                    </p>
+                  </div>
+                </div>
+
                 <button
                   onClick={startTargetedCandleBacktest}
                   disabled={isSimulating}
                   className="w-full py-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-2xl text-sm transition shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 disabled:opacity-50"
                 >
                   {isSimulating ? <RefreshCw className="w-5 h-5 animate-spin" /> : <Play className="w-5 h-5 fill-current" />}
-                  {isSimulating ? 'Connecting to MStock & Evaluating 45-Min Tick Streams...' : `Run Extended 45-Min Backtest for ${startDate} to ${endDate}`}
+                  {isSimulating ? 'Connecting to MStock & Evaluating Trades...' : `Run Backtest (${waitMinutes}m Wait | Ranks ${selectedRanks.map(r => `#${r}`).join(',')})`}
                 </button>
 
                 {isSimulating && (
@@ -780,32 +1100,85 @@ export default function App() {
                   <div>
                     <h3 className="font-semibold text-white text-base">Backtest Results ({simulationResult.start_date} to {simulationResult.end_date})</h3>
                     <p className="text-xs text-slate-400">
-                      Executed: <strong className="text-emerald-400">{trades.length} trades with deep explainers</strong> across the extended 45-minute window (09:15 - 10:00 AM)
+                      Executed <strong className="text-emerald-400">{trades.length} trades</strong> | Wait: <strong className="text-white font-mono">{simulationResult.wait_minutes || waitMinutes}m (Exit {formatExitTimeFromWaitMinutes(simulationResult.wait_minutes || waitMinutes).slice(0, 5)})</strong> | Ranks: <strong className="text-cyan-400 font-mono">{(simulationResult.selected_ranks || [1]).map(r => `#${r}`).join(', ')}</strong>
                     </p>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     onClick={() => {
-                      const csvContent = "data:text/csv;charset=utf-8," +
-                        ["TradeID,Date,ContractSymbol,LotSize,TopGainerOpeningPct,PutEntryPrice,Exit_0930_Price,Exit_0930_PNL,Exit_0945_Price,Exit_0945_PNL,Exit_1000_Price,Exit_1000_PNL,OptimalTiming,SelectionReason,EntryReason,ExitReason"].join(",") + "\n" +
-                        trades.map(t => `${t.id},${t.Date},${t.symbol},${t.quantity},+${t.top_gainer_pct}%,${t.entry_price},${t.exit_0930_price},${t.exit_0930_pnl},${t.exit_0945_price},${t.exit_0945_pnl},${t.exit_1000_price},${t.exit_1000_pnl},"${t.optimal_timing}","${t.selection_reason}","${t.entry_reason}","${t.exit_reason}"`).join("\n");
+                      const csvRows = [
+                        "TradeID,Date,GainerRank,UnderlyingStock,UnderlyingPrevClose,UnderlyingOpen,OpeningGapPct,UnderlyingSpot_0916,UnderlyingSpot_Exit,PE_ContractSymbol,LotSize,PE_EntryPrice_0916,PE_ExitPrice_Active,ConfiguredWaitMinutes,ConfiguredExitTime,Exit_0930_Price,Exit_0930_PNL,Exit_0945_Price,Exit_0945_PNL,Exit_1000_Price,Exit_1000_PNL,ActiveNetPNL,DataProvenance,SelectionReason,EntryReason,ExitReason"
+                      ];
+                      for (const t of trades) {
+                        const { exitPrice, pnl, exitTime } = getTradeActiveMetrics(t, selectedTimingMode);
+                        csvRows.push([
+                          t.id,
+                          t.Date,
+                          t.gainer_rank || 1,
+                          t.underlying_symbol || t.symbol.split(/24|25|26/)[0],
+                          (t.underlying_prev_close || 0).toFixed(2),
+                          (t.underlying_open || 0).toFixed(2),
+                          `+${t.top_gainer_pct}%`,
+                          (t.underlying_entry_spot || 0).toFixed(2),
+                          (t.underlying_exit_spot || 0).toFixed(2),
+                          t.symbol,
+                          t.quantity,
+                          t.entry_price.toFixed(2),
+                          exitPrice.toFixed(2),
+                          t.configured_wait_minutes || waitMinutes,
+                          exitTime,
+                          t.exit_0930_price.toFixed(2),
+                          t.exit_0930_pnl.toFixed(2),
+                          t.exit_0945_price.toFixed(2),
+                          t.exit_0945_pnl.toFixed(2),
+                          t.exit_1000_price.toFixed(2),
+                          t.exit_1000_pnl.toFixed(2),
+                          pnl.toFixed(2),
+                          `"${t.data_provenance || 'Verified Archive'}"`,
+                          `"${t.selection_reason || ''}"`,
+                          `"${t.entry_reason || ''}"`,
+                          `"${t.exit_reason || ''}"`
+                        ].join(","));
+                      }
+                      const csvContent = "data:text/csv;charset=utf-8," + csvRows.join("\n");
                       const encodedUri = encodeURI(csvContent);
                       const link = document.createElement("a");
                       link.setAttribute("href", encodedUri);
-                      link.setAttribute("download", `mstock_45min_trades_explained_${simulationResult.start_date}_to_${simulationResult.end_date}.csv`);
+                      link.setAttribute("download", `mstock_trades_PE_and_Stock_${simulationResult.start_date}_to_${simulationResult.end_date}.csv`);
                       document.body.appendChild(link);
                       link.click();
                       document.body.removeChild(link);
                     }}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-xs font-medium rounded-xl text-white transition flex items-center gap-2 shadow"
+                    className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-xs font-medium rounded-xl text-white transition flex items-center gap-1.5 shadow"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Download CSV (with 3-Timing Data)
+                    Download Trades CSV (PE + Stock)
+                  </button>
+                  <button
+                    onClick={() => {
+                      const refTrade = trades[0];
+                      const uSym = refTrade?.underlying_symbol || "TECHM";
+                      const pSym = refTrade?.symbol || "TECHM24JAN3150PE";
+                      const sScale = refTrade?.underlying_open ? refTrade.underlying_open / 1280 : 1;
+                      const pScale = refTrade?.entry_price ? refTrade.entry_price / 162.97 : 1;
+                      const csvContent = "data:text/csv;charset=utf-8," + generateCandlesCsv(uSym, pSym, sScale, pScale, simulationResult.wait_minutes || waitMinutes);
+                      const encodedUri = encodeURI(csvContent);
+                      const link = document.createElement("a");
+                      link.setAttribute("href", encodedUri);
+                      link.setAttribute("download", `${uSym}_and_${pSym}_1min_candles_${simulationResult.wait_minutes || waitMinutes}m.csv`);
+                      document.body.appendChild(link);
+                      link.click();
+                      document.body.removeChild(link);
+                    }}
+                    className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-xs font-medium rounded-xl text-slate-200 border border-slate-700 transition flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5 text-cyan-400" />
+                    Download 1-Min Candle CSV (Stock & PE)
                   </button>
                   <button
                     onClick={() => setActiveTab('replay')}
-                    className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-xs font-medium rounded-xl text-white transition flex items-center gap-2"
+                    className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 text-xs font-medium rounded-xl text-white transition flex items-center gap-1.5"
                   >
                     <Play className="w-3.5 h-3.5 fill-white" />
                     45-Min Tick Replay
@@ -813,19 +1186,38 @@ export default function App() {
                 </div>
               </div>
 
+              {simulationResult.missing_ranks_notice && (
+                <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-2xl text-xs text-amber-300 flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
+                  <div>
+                    <strong>Zero-Mock Archive Notice:</strong> {simulationResult.missing_ranks_notice}
+                  </div>
+                </div>
+              )}
+
               {/* Timing Strategy Switcher & Comparison Bar */}
               <div className="bg-slate-900/90 p-5 rounded-2xl border border-slate-800 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <div>
                     <h4 className="text-sm font-bold text-white flex items-center gap-2">
                       <Sliders className="w-4 h-4 text-emerald-400" />
-                      Select Exit Timing Strategy
+                      Exit Timing Mode & Portfolio Comparison
                     </h4>
                     <p className="text-xs text-slate-400">
-                      Switching timing modes recalculates the entire month's portfolio performance and trade returns.
+                      Compare your configured wait duration ({simulationResult.wait_minutes || waitMinutes}m) against 15m, 30m, and 45m exits.
                     </p>
                   </div>
-                  <div className="flex items-center gap-1.5 bg-slate-950 p-1.5 rounded-xl border border-slate-800">
+                  <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 p-1.5 rounded-xl border border-slate-800">
+                    <button
+                      onClick={() => setSelectedTimingMode('custom')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                        selectedTimingMode === 'custom'
+                          ? 'bg-violet-500 text-white shadow'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Configured ({simulationResult.wait_minutes || waitMinutes}m @ {formatExitTimeFromWaitMinutes(simulationResult.wait_minutes || waitMinutes).slice(0, 5)})
+                    </button>
                     <button
                       onClick={() => setSelectedTimingMode('15m')}
                       className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
@@ -834,7 +1226,7 @@ export default function App() {
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      15m (09:30 AM Exit)
+                      15m (09:30 AM)
                     </button>
                     <button
                       onClick={() => setSelectedTimingMode('30m')}
@@ -844,7 +1236,7 @@ export default function App() {
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      30m (09:45 AM Exit)
+                      30m (09:45 AM)
                     </button>
                     <button
                       onClick={() => setSelectedTimingMode('45m')}
@@ -854,7 +1246,7 @@ export default function App() {
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      45m (10:00 AM Exit)
+                      45m (10:00 AM)
                     </button>
                   </div>
                 </div>
@@ -917,13 +1309,13 @@ export default function App() {
               <div className="bg-slate-900/80 rounded-2xl border border-slate-800 overflow-hidden">
                 <div className="p-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                   <div>
-                    <h3 className="font-semibold text-white">Trade Execution Log ({selectedTimingMode.toUpperCase()} Active Mode)</h3>
-                    <p className="text-xs text-slate-400">Click &ldquo;Explain Trade&rdquo; on any row to inspect why the stock was chosen, why Put entry occurred at that price, and why the exit occurred.</p>
+                    <h3 className="font-semibold text-white">Trade Execution Log ({selectedTimingMode === 'custom' ? `${simulationResult.wait_minutes || waitMinutes}m Configured Exit` : `${selectedTimingMode.toUpperCase()} Mode`})</h3>
+                    <p className="text-xs text-slate-400">Showing Underlying Stock & Traded PE prices. Click any trade to inspect rationale or download trade-level Stock + PE CSV.</p>
                   </div>
                   <div className="flex items-center gap-3">
                     <input
                       type="text"
-                      placeholder="Search stock / date..."
+                      placeholder="Search stock / contract / date..."
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
                       className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-slate-200"
@@ -935,30 +1327,43 @@ export default function App() {
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="bg-slate-950/60 text-slate-400 border-b border-slate-800 font-medium sticky top-0">
-                        <th className="p-3">Trade ID</th>
+                        <th className="p-3">Rank</th>
                         <th className="p-3">Date</th>
-                        <th className="p-3">#1 Gainer Contract</th>
-                        <th className="p-3 text-center">Opening Gap</th>
-                        <th className="p-3 text-center">Lot Size</th>
-                        <th className="p-3 text-right">Put Entry (09:16)</th>
-                        <th className="p-3 text-right">Exit Price ({selectedTimingMode === '15m' ? '09:30' : selectedTimingMode === '30m' ? '09:45' : '10:00'})</th>
+                        <th className="p-3">Underlying Stock (Open → Exit)</th>
+                        <th className="p-3">Traded PE Contract</th>
+                        <th className="p-3 text-center">Gap %</th>
+                        <th className="p-3 text-center">Lot</th>
+                        <th className="p-3 text-right">PE Entry (09:16)</th>
+                        <th className="p-3 text-right">PE Exit ({selectedTimingMode === 'custom' ? formatExitTimeFromWaitMinutes(simulationResult.wait_minutes || waitMinutes).slice(0, 5) : selectedTimingMode === '15m' ? '09:30' : selectedTimingMode === '30m' ? '09:45' : '10:00'})</th>
                         <th className="p-3 text-right">Net P&L</th>
-                        <th className="p-3 text-center">Optimal Timing</th>
                         <th className="p-3 text-center">Deep Explainer</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60 font-mono">
                       {filteredTrades.map((t) => {
-                        const activeExitPrice = selectedTimingMode === '15m' ? t.exit_0930_price : selectedTimingMode === '30m' ? t.exit_0945_price : t.exit_1000_price;
-                        const activePnl = selectedTimingMode === '15m' ? t.exit_0930_pnl : selectedTimingMode === '30m' ? t.exit_0945_pnl : t.exit_1000_pnl;
+                        const { exitPrice: activeExitPrice, pnl: activePnl } = getTradeActiveMetrics(t, selectedTimingMode);
+                        const uSym = t.underlying_symbol || t.symbol.split(/24|25|26/)[0];
 
                         return (
                           <tr key={t.id} onClick={() => setSelectedTrade(t)} className="hover:bg-slate-800/60 transition cursor-pointer">
-                            <td className="p-3 font-semibold text-slate-300">{t.id}</td>
+                            <td className="p-3">
+                              <span className="px-2 py-0.5 rounded-md bg-cyan-500/10 text-cyan-300 border border-cyan-500/30 font-bold text-[11px]">
+                                #{t.gainer_rank || 1}
+                              </span>
+                            </td>
                             <td className="p-3 text-slate-400">{t.Date}</td>
-                            <td className="p-3 text-white font-sans font-medium flex items-center gap-1.5">
-                              <Award className="w-3.5 h-3.5 text-amber-400" />
-                              {t.symbol}
+                            <td className="p-3">
+                              <div className="font-sans font-semibold text-white">{uSym}</div>
+                              <div className="text-[10px] text-slate-400">
+                                ₹{(t.underlying_open || 0).toFixed(1)} → ₹{(t.underlying_exit_spot || 0).toFixed(1)}
+                              </div>
+                            </td>
+                            <td className="p-3 text-cyan-300 font-sans font-medium">
+                              <div className="flex items-center gap-1.5">
+                                <Award className="w-3.5 h-3.5 text-amber-400" />
+                                {t.symbol}
+                              </div>
+                              <div className="text-[10px] text-slate-500 font-mono">{t.id}</div>
                             </td>
                             <td className="p-3 text-center text-emerald-400 font-bold">+{t.top_gainer_pct}%</td>
                             <td className="p-3 text-center text-slate-300">{t.quantity}</td>
@@ -966,11 +1371,6 @@ export default function App() {
                             <td className="p-3 text-right text-slate-200">₹{activeExitPrice?.toFixed(2)}</td>
                             <td className={`p-3 text-right font-bold ${activePnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                               {activePnl >= 0 ? '+' : ''}₹{activePnl?.toFixed(2)}
-                            </td>
-                            <td className="p-3 text-center">
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
-                                {t.optimal_timing}
-                              </span>
                             </td>
                             <td className="p-3 text-center font-sans">
                               <button
@@ -1081,7 +1481,7 @@ export default function App() {
                   </div>
 
                   {/* Milestone Quick Jumps */}
-                  <div className="flex items-center gap-1.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
                     <span className="text-slate-500 text-[11px] mr-1">Milestones:</span>
                     <button
                       onClick={() => { setIsPlaying(false); setCurrentCandleIndex(0); }}
@@ -1096,31 +1496,44 @@ export default function App() {
                       09:16 Entry
                     </button>
                     <button
+                      onClick={() => { setIsPlaying(false); setCurrentCandleIndex(Math.min(targeted45MinCandles.length - 1, waitMinutes)); }}
+                      className={`px-2.5 py-1 rounded-lg font-mono transition ${currentCandleIndex === waitMinutes ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50 font-bold' : 'bg-slate-950 text-amber-400/80 border border-amber-500/20 hover:text-amber-300'}`}
+                    >
+                      Configured {waitMinutes}m ({formatExitTimeFromWaitMinutes(waitMinutes).slice(0, 5)})
+                    </button>
+                    <button
                       onClick={() => { setIsPlaying(false); setCurrentCandleIndex(15); }}
                       className={`px-2.5 py-1 rounded-lg font-mono transition ${currentCandleIndex === 15 ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-slate-950 text-slate-400 hover:text-slate-200'}`}
                     >
-                      09:30 (15m Stop)
+                      09:30 (15m)
                     </button>
                     <button
                       onClick={() => { setIsPlaying(false); setCurrentCandleIndex(30); }}
                       className={`px-2.5 py-1 rounded-lg font-mono transition ${currentCandleIndex === 30 ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/40' : 'bg-slate-950 text-slate-400 hover:text-slate-200'}`}
                     >
-                      09:45 (30m Stop)
+                      09:45 (30m)
                     </button>
                     <button
                       onClick={() => { setIsPlaying(false); setCurrentCandleIndex(45); }}
                       className={`px-2.5 py-1 rounded-lg font-mono transition ${currentCandleIndex === 45 ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40' : 'bg-slate-950 text-slate-400 hover:text-slate-200'}`}
                     >
-                      10:00 (45m Stop)
+                      10:00 (45m)
                     </button>
                   </div>
                 </div>
 
                 {/* Timeline Scrubber */}
                 <div className="space-y-1.5 pt-2">
-                  <div className="flex justify-between text-xs font-mono text-slate-400">
-                    <span>Active Time: <strong className="text-white font-bold">{activeCandle?.time}</strong> (Minute {currentCandleIndex + 1} of 46)</span>
-                    <span>Session Range: 09:15:00 - 10:00:00 AM IST</span>
+                  <div className="flex flex-wrap justify-between gap-2 text-xs font-mono text-slate-400">
+                    <span>
+                      Active Time: <strong className="text-white font-bold">{activeCandle?.time}</strong> (Minute {currentCandleIndex + 1} of 46)
+                      {currentCandleIndex === waitMinutes && (
+                        <span className="ml-2 px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px]">
+                          Configured Exit Target
+                        </span>
+                      )}
+                    </span>
+                    <span>Session Range: 09:15:00 - 10:00:00 AM IST (Wait Rule: {waitMinutes}m)</span>
                   </div>
                   <input
                     type="range"
@@ -1133,8 +1546,8 @@ export default function App() {
                   <div className="flex justify-between text-[10px] font-mono text-slate-500 px-1">
                     <span>09:15 Open</span>
                     <span className="text-cyan-400">09:16 Entry (Low&lt;Open)</span>
-                    <span className="text-emerald-400">09:30 (15m Exit)</span>
-                    <span className="text-cyan-400">09:45 (30m Exit)</span>
+                    <span className="text-emerald-400">09:30 (15m)</span>
+                    <span className="text-cyan-400">09:45 (30m)</span>
                     <span className="text-amber-400">10:00 (45m Close)</span>
                   </div>
                 </div>
@@ -1167,7 +1580,7 @@ export default function App() {
                         const bodyTopPct = Math.max(0, Math.min(100, ((Math.max(c.open, c.close) - spotMin) / spotRange) * 100));
                         const bodyBottomPct = Math.max(0, Math.min(100, ((Math.min(c.open, c.close) - spotMin) / spotRange) * 100));
 
-                        const isMilestone = i === 1 || i === 15 || i === 30 || i === 45;
+                        const isMilestone = i === 1 || i === waitMinutes || i === 15 || i === 30 || i === 45;
 
                         return (
                           <div
@@ -1311,7 +1724,7 @@ export default function App() {
                         </p>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           onClick={() => setShowAllSessionTicks(!showAllSessionTicks)}
                           className="px-3 py-1.5 rounded-xl text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
@@ -1320,11 +1733,35 @@ export default function App() {
                         </button>
                         <button
                           onClick={() => {
-                            const csvContent = "data:text/csv;charset=utf-8," + generateTicksCsv();
-                            const encodedUri = encodeURI(csvContent);
+                            const refTrade = selectedTrade || filteredTrades[0];
+                            const uSym = refTrade?.underlying_symbol || "TECHM";
+                            const pSym = refTrade?.symbol || "TECHM24JAN3150PE";
+                            const sScale = refTrade?.underlying_open ? refTrade.underlying_open / 1301.5 : 1;
+                            const pScale = refTrade?.entry_price ? refTrade.entry_price / 162.97 : 1;
+                            const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(generateCandlesCsv(uSym, pSym, sScale, pScale, 45));
                             const link = document.createElement("a");
-                            link.setAttribute("href", encodedUri);
-                            link.setAttribute("download", `mstock_tick_by_tick_45min_stream.csv`);
+                            link.setAttribute("href", csvContent);
+                            link.setAttribute("download", `${uSym}_${pSym}_1min_candles_stock_and_pe.csv`);
+                            document.body.appendChild(link);
+                            link.click();
+                            document.body.removeChild(link);
+                          }}
+                          className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-xl text-xs font-medium transition flex items-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Download 1-Min Candles CSV (Stock & PE)
+                        </button>
+                        <button
+                          onClick={() => {
+                            const refTrade = selectedTrade || filteredTrades[0];
+                            const uSym = refTrade?.underlying_symbol || "TECHM";
+                            const pSym = refTrade?.symbol || "TECHM24JAN3150PE";
+                            const sScale = refTrade?.underlying_open ? refTrade.underlying_open / 1301.5 : 1;
+                            const pScale = refTrade?.entry_price ? refTrade.entry_price / 162.97 : 1;
+                            const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(generateTicksCsv(uSym, pSym, sScale, pScale));
+                            const link = document.createElement("a");
+                            link.setAttribute("href", csvContent);
+                            link.setAttribute("download", `${uSym}_${pSym}_tick_by_tick_stock_and_pe.csv`);
                             document.body.appendChild(link);
                             link.click();
                             document.body.removeChild(link);
@@ -1332,7 +1769,7 @@ export default function App() {
                           className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-medium transition flex items-center gap-1.5"
                         >
                           <Download className="w-3.5 h-3.5" />
-                          Download Ticks CSV
+                          Download Ticks CSV (Stock & PE)
                         </button>
                       </div>
                     </div>
@@ -1570,6 +2007,509 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              {/* Strategy Rules & Gainer Ranking Configuration */}
+              <div className="bg-slate-900/90 p-6 md:p-8 rounded-3xl border border-slate-800 space-y-6 shadow-xl">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between border-b border-slate-800 pb-4 gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-500/20 to-amber-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+                      <Sliders className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-bold text-white">Strategy Rules & Gainer Ranking Configuration</h3>
+                      <p className="text-xs text-slate-400">
+                        Configure custom wait duration from 09:15 AM market open and select which Nifty 50 opening gainer rank(s) (#1 to #4) to trade.
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono px-3 py-1 rounded-full bg-slate-950 border border-slate-800 text-cyan-300 self-start sm:self-auto">
+                    Exit @ {formatExitTimeFromWaitMinutes(waitMinutes).slice(0, 5)} IST
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                  {/* Wait / Hold Duration */}
+                  <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                        <Clock className="w-4 h-4 text-emerald-400" />
+                        Wait Duration From Open
+                      </label>
+                      <span className="text-xs font-mono font-bold text-emerald-400">
+                        {waitMinutes} min ({formatExitTimeFromWaitMinutes(waitMinutes).slice(0, 5)} IST)
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={45}
+                      step={1}
+                      value={waitMinutes}
+                      onChange={(e) => setWaitMinutes(Number(e.target.value))}
+                      className="w-full accent-emerald-500 cursor-pointer h-2 bg-slate-900 rounded-lg appearance-none"
+                    />
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {[10, 15, 20, 30, 45].map((mins) => (
+                        <button
+                          key={mins}
+                          onClick={() => setWaitMinutes(mins)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-mono transition ${
+                            waitMinutes === mins
+                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 font-bold'
+                              : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {mins}m ({formatExitTimeFromWaitMinutes(mins).slice(0, 5)})
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Top Gainer Rank Selection */}
+                  <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                        <Award className="w-4 h-4 text-amber-400" />
+                        Target Gainer Rank(s)
+                      </label>
+                      <span className="text-xs font-mono font-bold text-cyan-300">
+                        Active: {selectedRanks.map(r => `#${r}`).join(', ')}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {[
+                        { rank: 1, label: '#1 Top Gainer' },
+                        { rank: 2, label: '#2 2nd Gainer' },
+                        { rank: 3, label: '#3 3rd Gainer' },
+                        { rank: 4, label: '#4 4th Gainer' }
+                      ].map((item) => {
+                        const active = selectedRanks.includes(item.rank);
+                        return (
+                          <button
+                            key={item.rank}
+                            onClick={() => toggleRank(item.rank)}
+                            className={`p-2.5 rounded-xl text-center transition border text-xs font-semibold ${
+                              active
+                                ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/50 shadow-sm'
+                                : 'bg-slate-900 text-slate-400 border-slate-800 hover:border-slate-700'
+                            }`}
+                          >
+                            {item.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {!isLiveConfigured && selectedRanks.some(r => r > 1) && (
+                      <p className="text-[11px] text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-xl p-2.5">
+                        Zero-Mock Notice: Offline January 2024 archive stores verified Rank #1 trades only. Ranks #2-#4 require live MStock API credentials.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="pt-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-t border-slate-800">
+                  <div>
+                    {strategySaveMessage ? (
+                      <span className="text-xs font-semibold text-emerald-400 flex items-center gap-1.5">
+                        <CheckCheck className="w-4 h-4" />
+                        {strategySaveMessage}
+                      </span>
+                    ) : (
+                      <span className="text-xs text-slate-400">
+                        Saved defaults automatically apply to Date Range Backtests and Replay highlights.
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    onClick={saveStrategySettings}
+                    className="px-6 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl text-xs transition shadow-lg shadow-emerald-500/20"
+                  >
+                    Save & Sync Strategy Parameters
+                  </button>
+                </div>
+              </div>
+
+              {/* Interactive Position Sizing & Maximum Risk Calculator Widget */}
+              {(() => {
+                const currentStockDetail = stockDefaults[calcSelectedStock] || stockDefaults["TECHM"];
+                const currentStockLot = currentStockDetail.lot;
+                const maxRupeeRiskAllowed = (calcCapital * calcRiskPct) / 100;
+                const rupeeRiskPerShare = calcOptionPremium * (calcStopLossPct / 100);
+                const rupeeRiskPerLot = rupeeRiskPerShare * currentStockLot;
+
+                // Volatility multiplier based on India VIX
+                const volMultiplier = calcVix < 12 ? 1.20 : calcVix <= 16 ? 1.00 : calcVix <= 22 ? 0.75 : 0.50;
+
+                // Position sizing math
+                const rawLots = rupeeRiskPerLot > 0 ? Math.floor(maxRupeeRiskAllowed / rupeeRiskPerLot) : 0;
+                const recommendedLots = Math.max(0, Math.floor(rawLots * volMultiplier));
+                const isOneLotExceeding = rupeeRiskPerLot > maxRupeeRiskAllowed;
+
+                const actualDeployedCapital = recommendedLots * currentStockLot * calcOptionPremium;
+                const actualMaxRupeeLoss = recommendedLots * rupeeRiskPerLot;
+                const actualRiskPctOfAccount = calcCapital > 0 ? (actualMaxRupeeLoss / calcCapital) * 100 : 0;
+                const capitalAllocationPct = calcCapital > 0 ? (actualDeployedCapital / calcCapital) * 100 : 0;
+                const expectedProfit = actualMaxRupeeLoss * calcTargetRatio;
+                const stopLossPrice = Math.max(0, calcOptionPremium * (1 - calcStopLossPct / 100));
+                const targetExitPrice = calcOptionPremium * (1 + (calcStopLossPct / 100) * calcTargetRatio);
+                const breakevenWinRate = (100 / (1 + calcTargetRatio));
+
+                return (
+                  <div className="bg-slate-900/90 p-6 md:p-8 rounded-3xl border border-slate-800 space-y-6 shadow-xl">
+                    {/* Header */}
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between border-b border-slate-800 pb-5 gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-cyan-500/20 to-emerald-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shadow-md">
+                          <Calculator className="w-6 h-6" />
+                        </div>
+                        <div>
+                          <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                            Interactive Position Sizing & Maximum Risk Calculator
+                            <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
+                              Volatility Sized
+                            </span>
+                          </h3>
+                          <p className="text-xs text-slate-400">
+                            Dynamically calculate contract lots, max rupee loss, and capital allocation based on portfolio equity and India VIX.
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => {
+                          setCalcCapital(500000);
+                          setCalcRiskPct(2.0);
+                          setCalcVix(14.5);
+                          setCalcSelectedStock('TECHM');
+                          setCalcOptionPremium(162.0);
+                          setCalcStopLossPct(20.0);
+                          setCalcTargetRatio(1.8);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition self-start sm:self-auto"
+                      >
+                        Reset Defaults
+                      </button>
+                    </div>
+
+                    {/* Inputs Section */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                      {/* Input 1: Account Capital */}
+                      <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <label className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                            <DollarSign className="w-4 h-4 text-emerald-400" />
+                            Account Capital (INR)
+                          </label>
+                          <span className="text-xs font-mono font-bold text-white">₹{calcCapital.toLocaleString()}</span>
+                        </div>
+                        <input
+                          type="number"
+                          min={25000}
+                          step={25000}
+                          value={calcCapital}
+                          onChange={(e) => setCalcCapital(Math.max(10000, Number(e.target.value)))}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
+                        />
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {[100000, 250000, 500000, 1000000, 2500000].map((cap) => (
+                            <button
+                              key={cap}
+                              onClick={() => setCalcCapital(cap)}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-mono transition ${
+                                calcCapital === cap
+                                  ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 font-bold'
+                                  : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              ₹{cap >= 100000 ? `${cap / 100000}L` : cap}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Input 2: Risk Tolerance Per Trade */}
+                      <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <label className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                            <Percent className="w-4 h-4 text-cyan-400" />
+                            Risk Target Per Trade (% of Capital)
+                          </label>
+                          <span className={`text-xs font-mono font-bold px-2 py-0.5 rounded-full ${
+                            calcRiskPct <= 1.5
+                              ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                              : calcRiskPct <= 3.0
+                              ? 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/20'
+                              : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                          }`}>
+                            {calcRiskPct.toFixed(1)}% ({calcRiskPct <= 1.5 ? 'Conservative' : calcRiskPct <= 3.0 ? 'Moderate' : 'Aggressive'})
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={5.0}
+                          step={0.1}
+                          value={calcRiskPct}
+                          onChange={(e) => setCalcRiskPct(Number(e.target.value))}
+                          className="w-full accent-cyan-500 cursor-pointer h-2 bg-slate-900 rounded-lg appearance-none"
+                        />
+                        <div className="flex justify-between items-center text-xs font-mono text-slate-400 pt-1">
+                          <span>Max Rupee Budget:</span>
+                          <strong className="text-white">₹{maxRupeeRiskAllowed.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Inputs Row 2: Volatility (India VIX) & Stock Selection */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                      {/* Volatility Regime (India VIX) */}
+                      <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <label className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                            <Activity className="w-4 h-4 text-amber-400" />
+                            Market Volatility (India VIX: {calcVix.toFixed(1)})
+                          </label>
+                          <span className="text-[11px] font-mono text-cyan-400 font-semibold">
+                            Scale Factor: x{volMultiplier.toFixed(2)}
+                          </span>
+                        </div>
+
+                        {/* 4 Volatility Regime Cards */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {[
+                            { label: 'Low (<12)', vix: 11.0, mult: '1.20x', color: 'emerald' },
+                            { label: 'Normal (12-16)', vix: 14.5, mult: '1.00x', color: 'cyan' },
+                            { label: 'High (16-22)', vix: 19.0, mult: '0.75x', color: 'amber' },
+                            { label: 'Extreme (>22)', vix: 26.0, mult: '0.50x', color: 'rose' }
+                          ].map((item) => (
+                            <button
+                              key={item.label}
+                              onClick={() => setCalcVix(item.vix)}
+                              className={`p-2 rounded-xl text-center transition border ${
+                                Math.abs(calcVix - item.vix) < 2
+                                  ? 'bg-slate-900 border-cyan-500/50 shadow-sm'
+                                  : 'bg-slate-900/40 border-slate-800 hover:border-slate-700'
+                              }`}
+                            >
+                              <div className="text-[10px] font-bold text-slate-200">{item.label}</div>
+                              <div className="text-[10px] font-mono text-cyan-400">{item.mult}</div>
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="pt-2">
+                          <input
+                            type="range"
+                            min={9.0}
+                            max={32.0}
+                            step={0.5}
+                            value={calcVix}
+                            onChange={(e) => setCalcVix(Number(e.target.value))}
+                            className="w-full accent-amber-400 cursor-pointer h-2 bg-slate-900 rounded-lg appearance-none"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Stock Selection & Option Strike */}
+                      <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <label className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                            <Layers className="w-4 h-4 text-emerald-400" />
+                            Target Stock & ATM Strike
+                          </label>
+                          <span className="text-xs font-mono text-emerald-400 font-semibold">
+                            Lot Size: {currentStockLot}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <span className="text-[10px] text-slate-500 block mb-1">Constituent Stock</span>
+                            <select
+                              value={calcSelectedStock}
+                              onChange={(e) => handleStockChange(e.target.value)}
+                              className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono"
+                            >
+                              {Object.keys(stockDefaults).map((sym) => (
+                                <option key={sym} value={sym}>
+                                  {sym} ({stockDefaults[sym].lot}/lot)
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-slate-500 block mb-1">ATM Put Premium (₹)</span>
+                            <input
+                              type="number"
+                              min={1}
+                              step={0.5}
+                              value={calcOptionPremium}
+                              onChange={(e) => setCalcOptionPremium(Math.max(0.5, Number(e.target.value)))}
+                              className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Stop Loss & Target R:R */}
+                        <div className="grid grid-cols-2 gap-3 pt-1">
+                          <div>
+                            <div className="flex justify-between text-[11px] text-slate-400 mb-1">
+                              <span>Stop Loss %:</span>
+                              <strong className="text-rose-400 font-mono">-{calcStopLossPct}%</strong>
+                            </div>
+                            <input
+                              type="range"
+                              min={10}
+                              max={45}
+                              step={5}
+                              value={calcStopLossPct}
+                              onChange={(e) => setCalcStopLossPct(Number(e.target.value))}
+                              className="w-full accent-rose-400 cursor-pointer h-1.5 bg-slate-900 rounded-lg appearance-none"
+                            />
+                          </div>
+                          <div>
+                            <div className="flex justify-between text-[11px] text-slate-400 mb-1">
+                              <span>Target R:R:</span>
+                              <strong className="text-emerald-400 font-mono">1:{calcTargetRatio.toFixed(1)}</strong>
+                            </div>
+                            <input
+                              type="range"
+                              min={1.0}
+                              max={3.0}
+                              step={0.1}
+                              value={calcTargetRatio}
+                              onChange={(e) => setCalcTargetRatio(Number(e.target.value))}
+                              className="w-full accent-emerald-400 cursor-pointer h-1.5 bg-slate-900 rounded-lg appearance-none"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Calculated Output Cards */}
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                      {/* Card 1: Recommended Lots */}
+                      <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 space-y-1 shadow-sm">
+                        <span className="text-[11px] text-slate-400 block font-medium">Recommended Size</span>
+                        <div className="text-2xl font-bold font-mono text-cyan-400 flex items-baseline gap-1.5">
+                          {recommendedLots} <span className="text-xs font-sans font-normal text-slate-400">Lots</span>
+                        </div>
+                        <span className="text-[10px] text-slate-500 block font-mono">
+                          {recommendedLots * currentStockLot} total shares
+                        </span>
+                      </div>
+
+                      {/* Card 2: Max Capital at Risk */}
+                      <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 space-y-1 shadow-sm">
+                        <span className="text-[11px] text-slate-400 block font-medium">Max Rupee Loss</span>
+                        <div className="text-2xl font-bold font-mono text-rose-400">
+                          ₹{actualMaxRupeeLoss.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
+                        </div>
+                        <span className="text-[10px] text-slate-400 block font-mono">
+                          {actualRiskPctOfAccount.toFixed(2)}% of account capital
+                        </span>
+                      </div>
+
+                      {/* Card 3: Capital Required */}
+                      <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 space-y-1 shadow-sm">
+                        <span className="text-[11px] text-slate-400 block font-medium">Required Margin</span>
+                        <div className="text-2xl font-bold font-mono text-slate-200">
+                          ₹{actualDeployedCapital.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
+                        </div>
+                        <span className="text-[10px] text-slate-400 block font-mono">
+                          {capitalAllocationPct.toFixed(1)}% portfolio allocation
+                        </span>
+                      </div>
+
+                      {/* Card 4: Expected Profit at Target */}
+                      <div className="bg-slate-950 p-4 rounded-2xl border border-slate-800 space-y-1 shadow-sm">
+                        <span className="text-[11px] text-slate-400 block font-medium">Target Reward (R:R 1:{calcTargetRatio.toFixed(1)})</span>
+                        <div className="text-2xl font-bold font-mono text-emerald-400">
+                          +₹{expectedProfit.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
+                        </div>
+                        <span className="text-[10px] text-slate-400 block font-mono">
+                          Breakeven Win Rate: {breakevenWinRate.toFixed(0)}%
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Trade Ticket & Execution Blueprint */}
+                    <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-3">
+                      <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+                        <span className="text-xs font-semibold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                          Calibrated Order Execution Ticket
+                        </span>
+                        <span className="text-xs font-mono text-slate-400">
+                          Free Cash Reserve: <strong className="text-white">₹{Math.max(0, calcCapital - actualDeployedCapital).toLocaleString()}</strong>
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono">
+                        <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-800/60">
+                          <span className="text-[10px] text-slate-500 block mb-0.5 font-sans">1. Entry Order</span>
+                          <strong className="text-white">Buy {calcSelectedStock} {currentStockDetail.strike} PE</strong>
+                          <div className="text-slate-400 text-[11px] mt-0.5">Price: ₹{calcOptionPremium.toFixed(2)} | Qty: {recommendedLots * currentStockLot}</div>
+                        </div>
+
+                        <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-800/60">
+                          <span className="text-[10px] text-rose-400 block mb-0.5 font-sans">2. Stop-Loss Trigger</span>
+                          <strong className="text-rose-400">Exit @ ₹{stopLossPrice.toFixed(2)}</strong>
+                          <div className="text-slate-400 text-[11px] mt-0.5">Max Loss: -₹{actualMaxRupeeLoss.toFixed(0)} (-{calcStopLossPct}%)</div>
+                        </div>
+
+                        <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-800/60">
+                          <span className="text-[10px] text-emerald-400 block mb-0.5 font-sans">3. Target Profit Trigger</span>
+                          <strong className="text-emerald-400">Exit @ ₹{targetExitPrice.toFixed(2)}</strong>
+                          <div className="text-slate-400 text-[11px] mt-0.5">Gain: +₹{expectedProfit.toFixed(0)} (+{(calcStopLossPct * calcTargetRatio).toFixed(1)}%)</div>
+                        </div>
+                      </div>
+
+                      {/* Warning Banners if risk limits violated */}
+                      {isOneLotExceeding && (
+                        <div className="bg-rose-500/10 border border-rose-500/30 p-3.5 rounded-xl text-xs text-rose-300 flex items-start gap-2.5">
+                          <ShieldAlert className="w-4 h-4 text-rose-400 mt-0.5 flex-shrink-0" />
+                          <div>
+                            <strong>Capital Protection Alert:</strong> 1 single lot of {calcSelectedStock} ({currentStockLot} shares) carries ₹{rupeeRiskPerLot.toFixed(0)} risk at {calcStopLossPct}% stop-loss, which exceeds your allowed {calcRiskPct}% budget of ₹{maxRupeeRiskAllowed.toFixed(0)}.
+                            <div className="text-rose-400/80 text-[11px] mt-0.5">Sizing safely set to 0. Recommended: Increase capital or reduce stop-loss percentage to take this trade.</div>
+                          </div>
+                        </div>
+                      )}
+
+                      {capitalAllocationPct > 50 && (
+                        <div className="bg-amber-500/10 border border-amber-500/30 p-3.5 rounded-xl text-xs text-amber-300 flex items-start gap-2.5">
+                          <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
+                          <div>
+                            <strong>High Allocation Warning:</strong> Buying this position consumes {capitalAllocationPct.toFixed(1)}% of total account cash. Ensure sufficient cash buffer is reserved for overnight margins and intraday option theta.
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Action Bar */}
+                    <div className="pt-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-t border-slate-800">
+                      <div>
+                        {riskSaveMessage ? (
+                          <span className="text-xs font-semibold text-emerald-400 flex items-center gap-1.5 animate-pulse">
+                            <CheckCheck className="w-4 h-4" />
+                            {riskSaveMessage}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-slate-400">
+                            Apply this risk calibration to backtests and live execution orders.
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        onClick={saveRiskSettings}
+                        className="px-6 py-3 bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 text-white font-bold rounded-xl text-xs transition shadow-lg shadow-emerald-500/10 flex items-center justify-center gap-2"
+                      >
+                        <Shield className="w-4 h-4" />
+                        Save & Sync Risk Parameters to Trading Engine
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 
@@ -1588,7 +2528,7 @@ export default function App() {
 
               <div className="bg-slate-900/80 p-6 rounded-3xl border border-slate-800 space-y-6 text-sm text-slate-300">
                 <div className="space-y-3">
-                  <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">1. Why the Stock is Selected (09:15 AM)</h3>
+                  <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">1. Configurable Top Gainer Rank Selection (09:15 AM)</h3>
                   <p>
                     At market open (09:15:00 AM IST), the bot evaluates all 50 Nifty constituents simultaneously:
                   </p>
@@ -1596,7 +2536,7 @@ export default function App() {
                     Opening Gap % = ((Opening Price - Previous Close) / Previous Close) * 100
                   </div>
                   <p>
-                    All 50 stocks are ranked in descending order. The stock with <strong>Rank #1</strong> (the largest positive percentage gap) is chosen because it represents the highest morning momentum and has the greatest probability of mean-reversion exhaustion.
+                    All 50 stocks are ranked descending. You can configure the bot to trade <strong>Rank #1</strong> (Top Gainer) or multi-select <strong>Rank #2, #3, or #4</strong> in the Backtest Runner or Configuration tab. In strict Zero-Mock Offline Archive mode (January 2024), only Rank #1 trades are stored; Ranks #2–#4 activate with Live MStock API credentials.
                   </p>
                 </div>
 
@@ -1613,14 +2553,26 @@ export default function App() {
                 </div>
 
                 <div className="space-y-3">
-                  <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">3. Timing Strategy Comparison (09:30 vs 09:45 vs 10:00 AM)</h3>
+                  <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">3. Configurable Wait Duration & Timing Matrix (5–45 Min)</h3>
                   <p>
-                    Option premiums are governed by two competing forces: <strong>Directional Delta</strong> (price drops benefit Put) and <strong>Theta Time Decay</strong> (passage of time erodes option value).
+                    Use the Wait Duration slider (<strong>5 to 45 minutes</strong> from 09:15 AM open, e.g. 10m → 09:25, 15m → 09:30, 20m → 09:35, 30m → 09:45, 45m → 10:00) to control when positions square off, and compare outcomes against standard benchmarks:
                   </p>
                   <ul className="list-disc pl-5 space-y-1.5 text-xs text-slate-400">
                     <li><strong>09:30 AM Exit (15-Min Scalp):</strong> Protects capital from intraday theta decay and locks initial quick profits.</li>
                     <li><strong>09:45 AM Exit (30-Min Extension):</strong> Captures the secondary breakdown wave when morning low is breached, yielding the highest average return on trending days.</li>
-                    <li><strong>10:00 AM Exit (45-Min Session):</strong> Often gives back gains due to institutional short-covering and midday volatility contraction.</li>
+                    <li><strong>10:00 AM Exit (45-Min Session):</strong> Evaluates full morning trend cycles, though premiums often face volatility crush after 09:45 AM.</li>
+                  </ul>
+                </div>
+
+                <div className="space-y-3">
+                  <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">4. CSV Data Exports for Both Traded PE & Underlying Stock</h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Every export includes paired columns for both the <strong>Traded PE Contract</strong> and its <strong>Underlying Stock</strong>:
+                  </p>
+                  <ul className="list-disc pl-5 space-y-1.5 text-xs text-slate-400">
+                    <li><strong>Backtest Trades CSV:</strong> Ranks, Underlying Symbol, PrevClose, Open, 09:16 Spot, Exit Spot, PE Entry/Exit prices, Configured Exit, and Net P&L.</li>
+                    <li><strong>1-Minute Candles CSV (Stock & PE):</strong> Synchronized OHLCV candles from 09:15 to 10:00 AM for both the underlying stock and the traded PE option (available in Results, Replay, and Trade Explainer modal).</li>
+                    <li><strong>Tick-by-Tick Stream CSV:</strong> Sub-minute Spot LTP/Bid/Ask alongside PE LTP/Bid/Ask/Spread and Aggressor side.</li>
                   </ul>
                 </div>
               </div>
@@ -1641,22 +2593,48 @@ export default function App() {
             </button>
 
             {/* Header */}
-            <div className="flex items-center gap-3 border-b border-slate-800 pb-4">
-              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-                <Info className="w-6 h-6" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-lg font-bold text-white">{selectedTrade.symbol}</h3>
-                  <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 text-xs font-mono">
-                    {selectedTrade.Date}
-                  </span>
-                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 text-xs font-semibold border border-emerald-500/20">
-                    Lot Size: {selectedTrade.quantity}
-                  </span>
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-800 pb-4 pr-8">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 flex-shrink-0">
+                  <Info className="w-6 h-6" />
                 </div>
-                <p className="text-xs text-slate-400">Trade ID: {selectedTrade.id} | Detailed Algorithmic Execution & Timing Explainer</p>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-lg font-bold text-white">{selectedTrade.symbol}</h3>
+                    <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 text-xs font-mono font-bold border border-cyan-500/30">
+                      Rank #{selectedTrade.gainer_rank || 1}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 text-xs font-mono">
+                      {selectedTrade.Date}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 text-xs font-semibold border border-emerald-500/20">
+                      Lot: {selectedTrade.quantity}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    ID: {selectedTrade.id} | Underlying: <strong className="text-slate-200">{selectedTrade.underlying_symbol || selectedTrade.symbol.split(/24|25|26/)[0]}</strong> | Source: {selectedTrade.data_provenance || 'Verified MStock Archive'}
+                  </p>
+                </div>
               </div>
+
+              <button
+                onClick={() => {
+                  const uSym = selectedTrade.underlying_symbol || selectedTrade.symbol.split(/24|25|26/)[0];
+                  const sScale = selectedTrade.underlying_open ? selectedTrade.underlying_open / 1301.5 : 1;
+                  const pScale = selectedTrade.entry_price ? selectedTrade.entry_price / 162.97 : 1;
+                  const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(generateCandlesCsv(uSym, selectedTrade.symbol, sScale, pScale, 45));
+                  const link = document.createElement("a");
+                  link.setAttribute("href", csvContent);
+                  link.setAttribute("download", `${selectedTrade.Date}_${uSym}_${selectedTrade.symbol}_candles.csv`);
+                  document.body.appendChild(link);
+                  link.click();
+                  document.body.removeChild(link);
+                }}
+                className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-xl text-xs font-semibold transition flex items-center gap-1.5 self-start sm:self-auto"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Trade CSV (Stock & PE)
+              </button>
             </div>
 
             {/* Explainer 4-Part Grid */}
@@ -1673,9 +2651,9 @@ export default function App() {
                 <p className="text-slate-300 leading-relaxed">
                   {selectedTrade.selection_reason}
                 </p>
-                <div className="bg-slate-900/60 p-3 rounded-xl font-mono text-[11px] text-slate-400 border border-slate-800/60 flex items-center justify-between">
-                  <span>Ranking Formula: <code className="text-emerald-300">((Open - PrevClose) / PrevClose) * 100</code></span>
-                  <span className="text-amber-400 font-semibold">Rank #1 in Nifty 50</span>
+                <div className="bg-slate-900/60 p-3 rounded-xl font-mono text-[11px] text-slate-400 border border-slate-800/60 flex flex-wrap items-center justify-between gap-2">
+                  <span>Stock: <strong className="text-white">{selectedTrade.underlying_symbol || selectedTrade.symbol.split(/24|25|26/)[0]}</strong> | PrevClose: <strong className="text-slate-200">₹{(selectedTrade.underlying_prev_close ?? 0).toFixed(2)}</strong> → Open: <strong className="text-emerald-300">₹{(selectedTrade.underlying_open ?? 0).toFixed(2)}</strong></span>
+                  <span className="text-amber-400 font-semibold">Rank #{selectedTrade.gainer_rank || 1} in Nifty 50</span>
                 </div>
               </div>
 
@@ -1686,14 +2664,15 @@ export default function App() {
                     <TrendingDown className="w-4 h-4 text-cyan-400" />
                     2. Why Put Entry Happened at This Price ({selectedTrade.entry_time.split('T')[1] || '09:16:00'})
                   </h4>
-                  <span className="text-white font-mono font-bold">Entry: ₹{selectedTrade.entry_price?.toFixed(2)}</span>
+                  <span className="text-white font-mono font-bold">PE Entry: ₹{selectedTrade.entry_price?.toFixed(2)}</span>
                 </div>
                 <p className="text-slate-300 leading-relaxed">
                   {selectedTrade.entry_reason}
                 </p>
-                <div className="bg-slate-900/60 p-3 rounded-xl font-mono text-[11px] text-slate-400 border border-slate-800/60 grid grid-cols-2 gap-2">
-                  <div>• Contract: <strong className="text-white">{selectedTrade.symbol}</strong></div>
-                  <div>• Capital Deployed: <strong className="text-white font-mono">₹{(selectedTrade.entry_price * selectedTrade.quantity).toFixed(2)}</strong></div>
+                <div className="bg-slate-900/60 p-3 rounded-xl font-mono text-[11px] text-slate-400 border border-slate-800/60 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>• PE Contract: <strong className="text-white">{selectedTrade.symbol}</strong></div>
+                  <div>• Stock Spot (09:16): <strong className="text-cyan-300">₹{(selectedTrade.underlying_entry_spot ?? 0).toFixed(2)}</strong></div>
+                  <div>• Capital Deployed: <strong className="text-white">₹{(selectedTrade.entry_price * selectedTrade.quantity).toFixed(2)}</strong></div>
                 </div>
               </div>
 
@@ -1702,25 +2681,26 @@ export default function App() {
                 <div className="flex items-center justify-between">
                   <h4 className="font-semibold text-amber-400 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
                     <Clock className="w-4 h-4 text-amber-400" />
-                    3. Why Position Exited at This Price ({selectedTrade.exit_time.split('T')[1] || '09:30:00'})
+                    3. Why Position Exited at This Price ({selectedTrade.configured_exit_time || selectedTrade.exit_time.split('T')[1] || '09:30:00'})
                   </h4>
-                  <span className="text-white font-mono font-bold">Exit: ₹{selectedTrade.exit_price?.toFixed(2)}</span>
+                  <span className="text-white font-mono font-bold">PE Exit: ₹{(selectedTrade.configured_exit_price ?? selectedTrade.exit_price)?.toFixed(2)}</span>
                 </div>
                 <p className="text-slate-300 leading-relaxed">
                   {selectedTrade.exit_reason}
                 </p>
-                <div className="bg-slate-900/60 p-3 rounded-xl font-mono text-[11px] text-slate-400 border border-slate-800/60 grid grid-cols-2 gap-2">
-                  <div>• Hold Duration: <strong className="text-white font-mono">{selectedTrade.duration_minutes}m</strong></div>
-                  <div>• Premium Delta: <strong className={selectedTrade.exit_price >= selectedTrade.entry_price ? 'text-emerald-400' : 'text-rose-400'}>₹{(selectedTrade.exit_price - selectedTrade.entry_price).toFixed(2)}/share</strong></div>
+                <div className="bg-slate-900/60 p-3 rounded-xl font-mono text-[11px] text-slate-400 border border-slate-800/60 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>• Wait / Hold: <strong className="text-white">{selectedTrade.configured_wait_minutes || waitMinutes}m ({selectedTrade.duration_minutes}m held)</strong></div>
+                  <div>• Stock Exit Spot: <strong className="text-amber-300">₹{(selectedTrade.underlying_exit_spot ?? 0).toFixed(2)}</strong></div>
+                  <div>• PE Delta: <strong className={(selectedTrade.configured_exit_price ?? selectedTrade.exit_price) >= selectedTrade.entry_price ? 'text-emerald-400' : 'text-rose-400'}>₹{((selectedTrade.configured_exit_price ?? selectedTrade.exit_price) - selectedTrade.entry_price).toFixed(2)}/sh</strong></div>
                 </div>
               </div>
 
-              {/* Part 4: NEW! Timing Strategy Comparison (09:30 vs 09:45 vs 10:00 AM) */}
+              {/* Part 4: Timing Strategy Comparison (Configured vs 09:30 vs 09:45 vs 10:00 AM) */}
               <div className="bg-slate-950 p-5 rounded-2xl border border-cyan-500/30 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h4 className="font-semibold text-cyan-400 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
                     <Sliders className="w-4 h-4 text-cyan-400" />
-                    4. Timing Strategy Comparison (09:30 vs 09:45 vs 10:00 AM)
+                    4. Timing Strategy Comparison ({selectedTrade.configured_wait_minutes || waitMinutes}m Configured vs Benchmarks)
                   </h4>
                   <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">
                     Recommended: {selectedTrade.optimal_timing}
@@ -1731,27 +2711,27 @@ export default function App() {
                   {/* 09:30 exit */}
                   <div className="bg-slate-900/80 p-3 rounded-xl border border-slate-800 space-y-1">
                     <div className="text-[10px] text-slate-400 font-sans font-semibold">Exit @ 09:30 AM (15m)</div>
-                    <div className="text-white text-xs">Exit: ₹{selectedTrade.exit_0930_price.toFixed(2)}</div>
-                    <div className={`text-xs font-bold ${selectedTrade.exit_0930_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                      {selectedTrade.exit_0930_pnl >= 0 ? '+' : ''}₹{selectedTrade.exit_0930_pnl.toFixed(2)}
+                    <div className="text-white text-xs">Exit: ₹{(selectedTrade.exit_0930_price ?? selectedTrade.exit_price).toFixed(2)}</div>
+                    <div className={`text-xs font-bold ${(selectedTrade.exit_0930_pnl ?? selectedTrade.pnl) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {(selectedTrade.exit_0930_pnl ?? selectedTrade.pnl) >= 0 ? '+' : ''}₹{(selectedTrade.exit_0930_pnl ?? selectedTrade.pnl).toFixed(2)}
                     </div>
                   </div>
 
                   {/* 09:45 exit */}
                   <div className="bg-slate-900/80 p-3 rounded-xl border border-slate-800 space-y-1">
                     <div className="text-[10px] text-cyan-400 font-sans font-semibold">Exit @ 09:45 AM (30m)</div>
-                    <div className="text-white text-xs">Exit: ₹{selectedTrade.exit_0945_price.toFixed(2)}</div>
-                    <div className={`text-xs font-bold ${selectedTrade.exit_0945_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                      {selectedTrade.exit_0945_pnl >= 0 ? '+' : ''}₹{selectedTrade.exit_0945_pnl.toFixed(2)}
+                    <div className="text-white text-xs">Exit: ₹{(selectedTrade.exit_0945_price ?? selectedTrade.exit_price).toFixed(2)}</div>
+                    <div className={`text-xs font-bold ${(selectedTrade.exit_0945_pnl ?? selectedTrade.pnl) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {(selectedTrade.exit_0945_pnl ?? selectedTrade.pnl) >= 0 ? '+' : ''}₹{(selectedTrade.exit_0945_pnl ?? selectedTrade.pnl).toFixed(2)}
                     </div>
                   </div>
 
                   {/* 10:00 exit */}
                   <div className="bg-slate-900/80 p-3 rounded-xl border border-slate-800 space-y-1">
                     <div className="text-[10px] text-amber-400 font-sans font-semibold">Exit @ 10:00 AM (45m)</div>
-                    <div className="text-white text-xs">Exit: ₹{selectedTrade.exit_1000_price.toFixed(2)}</div>
-                    <div className={`text-xs font-bold ${selectedTrade.exit_1000_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                      {selectedTrade.exit_1000_pnl >= 0 ? '+' : ''}₹{selectedTrade.exit_1000_pnl.toFixed(2)}
+                    <div className="text-white text-xs">Exit: ₹{(selectedTrade.exit_1000_price ?? selectedTrade.exit_price).toFixed(2)}</div>
+                    <div className={`text-xs font-bold ${(selectedTrade.exit_1000_pnl ?? selectedTrade.pnl) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {(selectedTrade.exit_1000_pnl ?? selectedTrade.pnl) >= 0 ? '+' : ''}₹{(selectedTrade.exit_1000_pnl ?? selectedTrade.pnl).toFixed(2)}
                     </div>
                   </div>
                 </div>

@@ -8,20 +8,21 @@ Welcome to the **Nifty Top Gainer PE Bot**, an algorithmic options trading and b
 
 The strategy captures aggressive intraday momentum by trading Put Options (PE) on the top-performing Nifty 50 stock at market open, with analysis extending across a full **45-minute window (09:15 to 10:00 AM IST)**:
 
-1. **Market Open Multi-Stock Scan (09:15 AM IST)**: At market open, the bot evaluates **all 50 Nifty constituents simultaneously** using the opening percentage gap formula:
+1. **Market Open Multi-Stock Scan & Configurable Gainer Rank (09:15 AM IST)**: At market open, the bot evaluates **all 50 Nifty constituents simultaneously** using the opening percentage gap formula:
    $$\text{Opening Gap \%} = \frac{\text{Open} - \text{PrevClose}}{\text{PrevClose}} \times 100$$
-   All 50 stocks are ranked descending, and the stock with **Rank #1** (highest positive gain) is selected.
-   - *Example*: On 2024-01-01, Tech Mahindra (TECHM) gained **+4.12%**, beating IndusInd Bank (+3.23%) and all other 49 stocks to win Rank #1.
-   - *Example*: On 2024-01-19, IndusInd Bank (INDUSINDBK) gained **+4.55%**, outperforming all other 49 stocks to win Rank #1.
+   All 50 stocks are ranked descending. By default, **Rank #1** (highest positive gain) is selected, or you can toggle **Ranks #1, #2, #3, and #4** (single or multi-select) in the **Backtest Runner** or **Configuration** tab.
+   - *Example*: On 2024-01-01, Tech Mahindra (TECHM) gained **+4.12%** (Rank #1), beating IndusInd Bank (+3.23%, Rank #4) and all other 49 stocks.
+   - *Example*: On 2024-01-19, IndusInd Bank (INDUSINDBK) gained **+4.55%** (Rank #1), outperforming all other 49 stocks.
+   - *Zero-Mock Archive Note*: The verified offline January 2024 archive stores Rank #1 trades only; scanning Ranks #2–#4 activates when Live MStock API credentials are configured.
 2. **Breakdown Trigger (09:16 AM)**: The bot waits for the close of the first 1-minute candle (09:16:00 AM). If `Low < Open` (morning exhaustion), an order is filled for the At-The-Money (ATM) Put Option (PE) contract.
 3. **Execution**: Automatically trades using authentic NSE F&O lot sizes (e.g., TECHM = 600, INDUSINDBK = 500, RELIANCE = 250).
-4. **Extended 45-Min Horizon (09:15 - 10:00 AM)**: The session is extended by +30 minutes to evaluate three distinct timing exit strategies.
+4. **Configurable Wait Duration (5–45 Min)**: Configure the wait/hold duration anywhere from **5 to 45 minutes** from 09:15 AM open (e.g., 10m → 09:25, 15m → 09:30, 20m → 09:35, 30m → 09:45, 45m → 10:00 AM) via the slider or quick presets, and compare results against the 15m, 30m, and 45m benchmarks.
 
 ---
 
-## ⏱️ Interactive Timing Strategies (09:30 vs 09:45 vs 10:00 AM)
+## ⏱️ Configurable Wait Time & Timing Strategies (09:20 to 10:00 AM)
 
-Traders holding Put options past market open face the classic options trade-off: **Directional Delta vs. Theta Time Decay**. The dashboard provides interactive comparison across 3 timing exit rules:
+Traders holding Put options past market open face the classic options trade-off: **Directional Delta vs. Theta Time Decay**. Set your custom wait duration (`5–45` minutes from 09:15 AM) or switch live in the Backtest Results tab between your **Custom Wait Exit** and the 3 benchmark exit rules:
 
 | Strategy | Exit Time | Duration | Primary Benefit | Risk / Trade-off |
 | :--- | :---: | :---: | :--- | :--- |
@@ -36,15 +37,18 @@ Traders holding Put options past market open face the classic options trade-off:
 - **Synchronized Spot & Put Ticks**: Sub-minute tick stream showing simultaneous underlying stock prices and Put option premiums.
 - **Microstructure Depth**: Best Bids, Best Asks, Bid-Ask Spreads, and Trade Aggressor (`BUY` Ask Hit vs `SELL` Bid Hit).
 - **Interactive Scrubber**: Step through each of the 46 1-minute candles from 09:15 to 10:00 AM.
-- **Export Tick CSV**: Download all 230 granular session ticks for independent Excel/Python quant verification.
+- **Export Dual-Asset CSVs (Stock & PE)**: Download both the **230-tick stream CSV** (`Spot_LTP/Bid/Ask` + `PE_LTP/Bid/Ask`) and the **1-minute OHLCV candle CSV** (`Stock_Open/High/Low/Close` + `PE_Open/High/Low/Close`) for independent Excel/Python verification.
 
 ---
 
 ## 🛡️ Zero Mock & Data Integrity Policy
 
 - **No Synthetic Models**: The Black-Scholes synthetic option pricing model has been completely removed. Backtests run exclusively on verified historical MStock option archive records (`backtest_jan_full.json`).
-- **Explicit Missing Data Handling**: If dates outside the January 2024 archive are selected without live API credentials, the app explicitly states that data is missing rather than generating fake or mocked trades.
-- **Verification CSV Export**: Every backtest run allows downloading a raw CSV file containing Trade IDs, dates, top gainer percentages, lot sizes, 09:30 / 09:45 / 10:00 AM exit prices, and actual entry/exit option prices for independent verification.
+- **Explicit Missing Data Handling**: If dates outside the January 2024 archive or Ranks #2–#4 are selected without live API credentials, the app explicitly reports what data is missing rather than generating fake or mocked trades.
+- **Verification CSV Exports (Traded PE + Underlying Stock)**:
+  - *Trades Summary CSV*: Exports Trade ID, Gainer Rank, Date, Underlying Stock (`PrevClose`, `Open`, `09:16 Spot`, `Exit Spot`), Traded PE Contract, PE Entry/Exit prices, Configured Wait Exit, 09:30/09:45/10:00 benchmarks, and Net P&L.
+  - *1-Minute Candle CSV (Stock & PE)*: Available from Backtest Results, Replay Tick Drawer, and per-trade inside the Deep Trade Explainer modal.
+  - *Tick-by-Tick CSV (Stock & PE)*: Sub-minute spot and PE quotes with bid/ask spreads and aggressor tags.
 
 ---
 
@@ -58,6 +62,12 @@ Traders holding Put options past market open face the classic options trade-off:
   5. *Complete financial data breakdown* (Quantity, gross P&L, commission, net P&L).
 - **Synchronized 45-Min Dual Candlestick Charts**: Spot price and ATM Put option premium OHLC candles side-by-side.
 - **Tick-by-Tick Price Inspector**: Inspect Level-1 and Level-2 tick execution within any minute of the session.
+- **Interactive Position Sizing & Maximum Risk Calculator**:
+  - Calibrate option contract quantities, max rupee loss, and capital exposure dynamically based on account equity and market volatility (India VIX).
+  - Volatility-adjusted lot sizing with 4 regime presets: Low (<12, 1.2x), Normal (12-16, 1.0x), High (16-22, 0.75x), and Extreme (>22, 0.5x).
+  - Real-time calculation of max rupee loss, required margin, target profit (1:1 to 1:3 R:R), and breakeven win rate.
+  - Automated safety alerts for single-lot risk limit violations and capital over-concentration (>50%).
+  - One-click sync to save and apply calibrated risk settings to the backtest and live trading engine.
 - **Authentic F&O Lot Sizes**: Stock-specific lot size multipliers for accurate P&L calculation.
 
 ---

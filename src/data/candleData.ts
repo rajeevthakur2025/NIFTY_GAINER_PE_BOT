@@ -735,18 +735,34 @@ export const targeted45MinCandles: Candle[] = [
 // Flat array of all ticks across the entire 45-minute window
 export const allSessionTicks: TickData[] = targeted45MinCandles.flatMap(c => c.ticks);
 
-// Helper to format tick data for CSV export
-export function generateTicksCsv(): string {
+// Format waitMinutes (from 09:15 AM) into HH:MM:00 IST string
+export function formatExitTimeFromWaitMinutes(waitMinutes: number): string {
+  const clamped = Math.max(1, Math.min(45, Math.round(waitMinutes)));
+  const totalMinutes = 9 * 60 + 15 + clamped;
+  const hrs = Math.floor(totalMinutes / 60).toString().padStart(2, '0');
+  const mins = (totalMinutes % 60).toString().padStart(2, '0');
+  return `${hrs}:${mins}:00`;
+}
+
+// Helper to format tick data for CSV export (covers both Underlying Stock and Traded PE)
+export function generateTicksCsv(
+  underlyingSymbol = "TECHM",
+  peContract = "TECHM24JAN3150PE",
+  spotScale = 1,
+  putScale = 1
+): string {
   const headers = [
     "Timestamp",
     "Minute_Candle",
+    "Underlying_Stock",
     "Spot_LTP",
     "Spot_Bid",
     "Spot_Ask",
-    "Put_Option_LTP",
-    "Put_Bid",
-    "Put_Ask",
-    "Bid_Ask_Spread",
+    "Traded_PE_Contract",
+    "PE_LTP",
+    "PE_Bid",
+    "PE_Ask",
+    "PE_Bid_Ask_Spread",
     "Tick_Volume",
     "Aggressor_Side"
   ].join(",");
@@ -755,12 +771,14 @@ export function generateTicksCsv(): string {
     [
       t.time,
       t.minute,
-      t.spot_ltp.toFixed(2),
-      t.spot_bid.toFixed(2),
-      t.spot_ask.toFixed(2),
-      t.put_ltp.toFixed(2),
-      t.put_bid.toFixed(2),
-      t.put_ask.toFixed(2),
+      underlyingSymbol,
+      (t.spot_ltp * spotScale).toFixed(2),
+      (t.spot_bid * spotScale).toFixed(2),
+      (t.spot_ask * spotScale).toFixed(2),
+      peContract,
+      (t.put_ltp * putScale).toFixed(2),
+      (t.put_bid * putScale).toFixed(2),
+      (t.put_ask * putScale).toFixed(2),
       t.spread.toFixed(2),
       t.volume,
       t.aggressor
@@ -769,3 +787,50 @@ export function generateTicksCsv(): string {
 
   return headers + "\n" + rows.join("\n");
 }
+
+// Helper to format 1-minute candle OHLCV CSV for both Underlying Stock and Traded PE
+export function generateCandlesCsv(
+  underlyingSymbol = "TECHM",
+  peContract = "TECHM24JAN3150PE",
+  spotScale = 1,
+  putScale = 1,
+  maxMinutes = 45
+): string {
+  const headers = [
+    "Candle_Time_IST",
+    "Minutes_From_Open",
+    "Underlying_Stock",
+    "Stock_Open",
+    "Stock_High",
+    "Stock_Low",
+    "Stock_Close",
+    "Stock_Volume",
+    "Traded_PE_Contract",
+    "PE_Open",
+    "PE_High",
+    "PE_Low",
+    "PE_Close"
+  ].join(",");
+
+  const sliceCount = Math.max(2, Math.min(targeted45MinCandles.length, maxMinutes + 1));
+  const rows = targeted45MinCandles.slice(0, sliceCount).map((c, idx) =>
+    [
+      c.time,
+      idx,
+      underlyingSymbol,
+      (c.open * spotScale).toFixed(2),
+      (c.high * spotScale).toFixed(2),
+      (c.low * spotScale).toFixed(2),
+      (c.close * spotScale).toFixed(2),
+      c.volume,
+      peContract,
+      (c.put_open * putScale).toFixed(2),
+      (c.put_high * putScale).toFixed(2),
+      (c.put_low * putScale).toFixed(2),
+      (c.put_close * putScale).toFixed(2)
+    ].join(",")
+  );
+
+  return headers + "\n" + rows.join("\n");
+}
+
