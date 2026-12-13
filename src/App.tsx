@@ -30,9 +30,11 @@ import {
   Calculator,
   ShieldAlert,
   Percent,
-  PieChart
+  PieChart,
+  Grid
 } from 'lucide-react';
 import janHistoricalData from '../backtest_jan_full.json';
+import HistoricMatrixTab from './components/HistoricMatrixTab';
 import {
   targeted45MinCandles,
   allSessionTicks,
@@ -182,7 +184,7 @@ const historicalGains: Record<string, number> = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'runner' | 'backtest' | 'replay' | 'verification' | 'live' | 'config' | 'guide'>('runner');
+  const [activeTab, setActiveTab] = useState<'runner' | 'matrix' | 'backtest' | 'replay' | 'verification' | 'live' | 'config' | 'guide'>('runner');
   
   // Date Range State
   const [startDate, setStartDate] = useState('2026-12-01');
@@ -852,6 +854,17 @@ export default function App() {
           >
             <Zap className="w-4 h-4 text-emerald-400" />
             <span>Date Range Fetcher</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('matrix')}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'matrix'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <Grid className="w-4 h-4 text-cyan-400" />
+            <span>Combination Matrix</span>
           </button>
           <button
             onClick={() => setActiveTab('backtest')}
@@ -2575,7 +2588,34 @@ export default function App() {
                     <li><strong>Tick-by-Tick Stream CSV:</strong> Sub-minute Spot LTP/Bid/Ask alongside PE LTP/Bid/Ask/Spread and Aggressor side.</li>
                   </ul>
                 </div>
+
+                <div className="space-y-3">
+                  <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">5. Historic Combination Matrix (Rank × 5-Min Intervals)</h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Open the <strong>Combination Matrix</strong> tab to evaluate all combinations of Date × Top Gainer Rank (#1, #2, #3, #4) × 5-minute exit intervals from 09:20 AM (5m) through 10:00 AM (45m). Inspect the profitability heatmap, compare the 5-minute theta decay curve, export the full combination CSV, and apply the winning rule with one click.
+                  </p>
+                </div>
               </div>
+            </div>
+          )}
+
+          {/* Historic Combination Matrix Tab */}
+          {activeTab === 'matrix' && (
+            <div className="max-w-6xl mx-auto">
+              <HistoricMatrixTab
+                isLiveConfigured={isLiveConfigured}
+                clientCode={clientCode}
+                stockLotSizes={stockLotSizes}
+                historicalGains={historicalGains}
+                stockSpotDefaults={stockDefaults}
+                onApplyCombination={(mins, ranks) => {
+                  setWaitMinutes(mins);
+                  setSelectedRanks(ranks);
+                  localStorage.setItem('mstock_wait_minutes', mins.toString());
+                  localStorage.setItem('mstock_selected_ranks', JSON.stringify(ranks));
+                }}
+                onGoToConfig={() => setActiveTab('config')}
+              />
             </div>
           )}
         </main>

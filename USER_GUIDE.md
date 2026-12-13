@@ -87,6 +87,9 @@ The Replay Simulator provides a dedicated **Tick-by-Tick Feed Drawer**:
    - **Volatility Adjustment**: Downscales position sizes during high volatility (VIX > 16) or extreme event volatility (VIX > 22) to protect capital against wide opening swings.
    - **Safety Limits**: Alerts traders if a single contract lot exceeds the allowed risk budget or consumes > 50% of portfolio liquidity.
    - **One-Click Sync**: Click "Save & Sync Risk Parameters to Trading Engine" to apply the calibrated capital and risk levels across the backtesting and live execution suites.
+7. **Historic Combination Matrix Tester (`Combination Matrix` tab)**:
+   - Test a single date (e.g. `2024-01-01`) or full multi-day range across Gainer Ranks (`#1 Top`, `#2 2nd`, `#3 3rd`, `#4 4th`) and every 5-minute exit interval (`5m` @ `09:20`, `10m` @ `09:25`, `15m` @ `09:30`, `20m` @ `09:35`, `25m` @ `09:40`, `30m` @ `09:45`, `35m` @ `09:50`, `40m` @ `09:55`, `45m` @ `10:00 AM`).
+   - Identify the most profitable and highest win-rate combination in the heatmap, click any cell to inspect underlying stock and PE prices, export the matrix CSV, or click **Apply Setup** to adopt the winning parameters.
 
 ---
 

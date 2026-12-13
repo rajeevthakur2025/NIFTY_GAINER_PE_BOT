@@ -69,6 +69,9 @@ Traders holding Put options past market open face the classic options trade-off:
   - Automated safety alerts for single-lot risk limit violations and capital over-concentration (>50%).
   - One-click sync to save and apply calibrated risk settings to the backtest and live trading engine.
 - **Authentic F&O Lot Sizes**: Stock-specific lot size multipliers for accurate P&L calculation.
+- **Historic Combination Matrix Tester (`Combination Matrix` tab)**:
+  - Runs batch evaluations across any Date or Date Range × Gainer Ranks (`#1`, `#2`, `#3`, `#4`) × all nine 5-minute exit windows (`5m` @ `09:20` through `45m` @ `10:00 AM`).
+  - Displays a clickable **Profitability Heatmap**, **5-Minute Time Decay Curve**, **Most Profitable / Highest Win-Rate** insights, one-click `"Apply Setup"`, and **Export Matrix CSV**.
 
 ---
 
