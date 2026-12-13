@@ -83,6 +83,12 @@ export default function App() {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterResult, setFilterResult] = useState<'all' | 'win' | 'loss'>('all');
 
+  // Configuration state from .env
+  const [apiKey, setApiKey] = useState(import.meta.env.VITE_MSTOCK_API_KEY || '');
+  const [clientCode, setClientCode] = useState(import.meta.env.VITE_MSTOCK_CLIENT_CODE || '');
+  const [password, setPassword] = useState(import.meta.env.VITE_MSTOCK_PASSWORD || '');
+  const [totpSecret, setTotpSecret] = useState(import.meta.env.VITE_MSTOCK_TOTP_SECRET || '');
+
   const stockLotSizes: Record<string, number> = {
     "INDUSINDBK": 500,
     "RELIANCE": 250,
@@ -703,33 +709,41 @@ export default function App() {
                   <h3 className="text-sm font-semibold text-white uppercase tracking-wider">MStock Full Authentication Credentials</h3>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
-                      <label className="text-xs text-slate-400 block mb-1">API Key / App ID</label>
+                      <label className="text-xs text-slate-400 block mb-1">API Key / App ID (or .env VITE_MSTOCK_API_KEY)</label>
                       <input
                         type="password"
+                        value={apiKey}
+                        onChange={(e) => setApiKey(e.target.value)}
                         placeholder="e.g. mstock_live_998127"
                         className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
                       />
                     </div>
                     <div>
-                      <label className="text-xs text-slate-400 block mb-1">User ID / Client Code</label>
+                      <label className="text-xs text-slate-400 block mb-1">User ID / Client Code (or .env VITE_MSTOCK_CLIENT_CODE)</label>
                       <input
                         type="text"
+                        value={clientCode}
+                        onChange={(e) => setClientCode(e.target.value)}
                         placeholder="e.g. RAJEEV2025"
                         className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
                       />
                     </div>
                     <div>
-                      <label className="text-xs text-slate-400 block mb-1">Account Password / PIN</label>
+                      <label className="text-xs text-slate-400 block mb-1">Account Password / PIN (or .env VITE_MSTOCK_PASSWORD)</label>
                       <input
                         type="password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
                         className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
                       />
                     </div>
                     <div>
-                      <label className="text-xs text-slate-400 block mb-1">TOTP Secret / 2FA Key</label>
+                      <label className="text-xs text-slate-400 block mb-1">TOTP Secret / 2FA Key (or .env VITE_MSTOCK_TOTP_SECRET)</label>
                       <input
                         type="password"
+                        value={totpSecret}
+                        onChange={(e) => setTotpSecret(e.target.value)}
                         placeholder="e.g. JBSWY3DPEHPK3PXP"
                         className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
                       />
