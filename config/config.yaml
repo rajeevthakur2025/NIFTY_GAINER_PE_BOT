@@ -1,0 +1,123 @@
+# Nifty Top Gainer PE Strategy - Configuration
+# Copy to config.local.yaml and fill in secrets (never commit secrets)
+
+strategy:
+  name: "Nifty Top Gainer PE Break"
+  universe: "NIFTY_50"
+  market_open: "09:15"
+  observation_seconds: 30
+  entry_window_end: "09:30"
+  max_hold_minutes: 15
+  timezone: "Asia/Kolkata"
+
+option_selection:
+  type: "PE"
+  strike_rule: "NEAREST_ATM"  # NEAREST_ATM, SLIGHTLY_OTM
+  expiry_rule: "CURRENT_WEEKLY"  # CURRENT_WEEKLY, NEXT_WEEKLY, NEAREST
+  min_oi: 10000
+  max_spread_pct: 0.5
+  min_volume: 1000
+
+risk:
+  capital: 100000
+  risk_per_trade_pct: 3.0
+  max_daily_loss: 10000
+  max_trades_per_day: 1
+  lot_size_override: null  # null = use exchange default
+  max_position_value: 50000
+
+broker:
+  name: "ZERODHA"  # ZERODHA, UPSTOX, ANGEL_ONE, PAPER
+  # Credentials - set via environment variables or config.local.yaml
+  api_key: "${KITE_API_KEY}"
+  api_secret: "${KITE_API_SECRET}"
+  access_token: "${KITE_ACCESS_TOKEN}"
+  # Paper trading mode
+  paper_trading: true
+  paper_initial_capital: 100000
+
+data:
+  primary: "KITE_WEBSOCKET"  # KITE_WEBSOCKET, KITE_REST, UPSTOX_WEBSOCKET, YAHOO
+  fallback: ["KITE_REST", "YAHOO"]
+  candle_interval: "1minute"  # 1minute, 5minute
+  poll_interval_seconds: 1
+  # Historical data for backtesting
+  historical_source: "KITE_REST"  # KITE_REST, YAHOO, CSV
+  historical_data_path: "data/historical"
+
+# Nifty 50 symbols (update periodically)
+universe:
+  nifty_50:
+    - "RELIANCE"
+    - "TCS"
+    - "HDFCBANK"
+    - "ICICIBANK"
+    - "HINDUNILVR"
+    - "INFY"
+    - "ITC"
+    - "SBIN"
+    - "BHARTIARTL"
+    - "KOTAKBANK"
+    - "LT"
+    - "AXISBANK"
+    - "BAJFINANCE"
+    - "ASIANPAINT"
+    - "MARUTI"
+    - "SUNPHARMA"
+    - "TITAN"
+    - "ULTRACEMCO"
+    - "NESTLEIND"
+    - "WIPRO"
+    - "POWERGRID"
+    - "NTPC"
+    - "TECHM"
+    - "TATAMOTORS"
+    - "BAJAJFINSV"
+    - "HCLTECH"
+    - "ADANIENT"
+    - "ADANIPORTS"
+    - "COALINDIA"
+    - "GRASIM"
+    - "JSWSTEEL"
+    - "HINDALCO"
+    - "INDUSINDBK"
+    - "CIPLA"
+    - "DRREDDY"
+    - "EICHERMOT"
+    - "BRITANNIA"
+    - "APOLLOHOSP"
+    - "DIVISLAB"
+    - "HDFCLIFE"
+    - "SBILIFE"
+    - "HEROMOTOCO"
+    - "BPCL"
+    - "TATASTEEL"
+    - "ONGC"
+    - "SHRIRAMFIN"
+    - "M&M"
+    - "TATACONSUM"
+
+notifications:
+  enabled: false
+  telegram_bot_token: "${TG_BOT_TOKEN}"
+  telegram_chat_id: "${TG_CHAT_ID}"
+  on_entry: true
+  on_exit: true
+  on_error: true
+  on_daily_summary: true
+
+logging:
+  level: "INFO"  # DEBUG, INFO, WARNING, ERROR
+  file: "logs/strategy.log"
+  max_size_mb: 10
+  backup_count: 5
+  console: true
+
+backtest:
+  enabled: false
+  start_date: "2024-01-01"
+  end_date: "2024-12-31"
+  initial_capital: 100000
+  commission_per_order: 20
+  slippage_pct: 0.05
+  data_frequency: "1minute"

@@ -1,0 +1,17 @@
+{
+  "start_date": "2024-01-02",
+  "end_date": "2024-01-02",
+  "initial_capital": 100000,
+  "final_capital": 100000,
+  "total_pnl": 0.0,
+  "total_pnl_pct": 0.0,
+  "max_drawdown": 0.0,
+  "max_drawdown_pct": 0.0,
+  "win_rate": 0.0,
+  "profit_factor": 0.0,
+  "total_trades": 0,
+  "sharpe_ratio": 0.0,
+  "avg_trade_duration_min": 0.0,
+  "daily_pnl": {},
+  "trades": []
+}

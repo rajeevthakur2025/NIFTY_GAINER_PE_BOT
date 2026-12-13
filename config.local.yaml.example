@@ -1,0 +1,24 @@
+# config.local.yaml - LOCAL OVERRIDES (gitignored)
+# Copy this to config.local.yaml and fill in your credentials
+# NEVER commit this file with real credentials
+
+broker:
+  name: "MSTOCK"  # ZERODHA, UPSTOX, ANGEL_ONE, MSTOCK, PAPER
+  # MStock credentials (get from https://www.mstock.com/trading-api)
+  api_key: "your_mstock_api_key_here"       # X-PrivateKey
+  api_secret: "your_mstock_user_id"         # User ID (login ID)
+  access_token: "your_mstock_password"      # Login password
+  totp_secret: "your_totp_secret_here"      # TOTP secret for 2FA (from authenticator app)
+  paper_trading: true
+  paper_initial_capital: 100000
+
+notifications:
+  enabled: true
+  telegram_bot_token: "your_telegram_bot_token"
+  telegram_chat_id: "your_telegram_chat_id"
+
+# Override any other config.yaml values here
+risk:
+  capital: 50000
+  risk_per_trade_pct: 2.0
+  max_daily_loss: 5000
