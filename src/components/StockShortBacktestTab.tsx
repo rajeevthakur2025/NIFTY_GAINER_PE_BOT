@@ -110,7 +110,7 @@ export default function StockShortBacktestTab({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-mstock-session': sessionToken
+          'Authorization': `Bearer ${sessionToken}`
         },
         body: JSON.stringify({
           startDate,

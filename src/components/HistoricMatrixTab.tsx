@@ -263,7 +263,7 @@ export default function HistoricMatrixTab({
       setRuns([]);
       setHasRun(true);
       setMissingDateError(
-        `No historical data found in offline archive for ${startStr} to ${endStr}. The verified offline archive covers January 2024 (2024-01-01 to 2024-01-31). Select January 2024 dates or connect an active authenticated MStock session in Live Monitor (Zero-Mock policy disables synthetic quotes).`
+        `No historical data found in offline archive for ${startStr} to ${endStr}. The verified offline archive covers January 2024 (2024-01-01 to 2024-01-31). Select January 2024 dates or connect an active authenticated MStock session in Configuration (Zero-Mock policy disables synthetic quotes).`
       );
       return;
     }

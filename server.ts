@@ -32,6 +32,7 @@ import {
   queryStoredInstruments,
   recordIngestionRun
 } from './marketDb';
+import { getOracleLakehouseDb } from './src/db/oracleLakehouseDb.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -371,8 +372,9 @@ function buildMStockAuthHeaders(session: MStockSession): Record<string, string> 
 
 function extractSession(req: Request): MStockSession | null {
   const auth = req.headers.authorization || '';
-  if (!auth.startsWith('Bearer ')) return null;
-  const token = auth.slice(7).trim();
+  const xSession = typeof req.headers['x-mstock-session'] === 'string' ? req.headers['x-mstock-session'].trim() : '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : xSession;
+  if (!token) return null;
   const session = sessions.get(token);
   if (!session) return null;
   // Expire sessions after 12 hours
@@ -1334,7 +1336,7 @@ async function createServer() {
         isLiveMStockData: mstockQuotesMap.size > 0,
         dataNotice:
           mstockQuotesMap.size === 0
-            ? 'Offline baseline prices shown (connect MStock session in Live Monitor for real-time NSE LTP quotes).'
+            ? 'Offline baseline prices shown (connect MStock session in Configuration for real-time NSE LTP quotes).'
             : null,
         totalScanned: candidates.length,
         candidates,
@@ -2292,6 +2294,7 @@ async function createServer() {
     const endDate = String(req.body?.endDate || '').trim();
     const initialCapital = Number(req.body?.initialCapital || 100000);
     const activeWait = Math.max(5, Math.min(45, Number(req.body?.waitMinutes || 15)));
+    const targetProfitPct = Math.max(0, Math.min(500, Number(req.body?.targetProfitPct || 0)));
     const waitWindows: number[] | null = Array.isArray(req.body?.waitWindows) && req.body.waitWindows.length > 0
       ? req.body.waitWindows.map((w: any) => Math.max(5, Math.min(45, Number(w))))
       : null;
@@ -2543,6 +2546,35 @@ async function createServer() {
         return null;
       };
 
+      const historicalDays = dateList.filter(d => d < todayStr);
+      const dailyCandlesBySym = new Map<string, Array<{ time: string; open: number; high: number; low: number; close: number; volume: number }>>();
+      if (historicalDays.length > 0) {
+        const rangeLookbackDate = new Date(historicalDays[0]);
+        rangeLookbackDate.setDate(rangeLookbackDate.getDate() - 10);
+        const rangeLookbackStr = rangeLookbackDate.toISOString().split('T')[0];
+        const rangeEndStr = historicalDays[historicalDays.length - 1];
+
+        const syms = Array.from(symToToken.entries());
+        for (let i = 0; i < syms.length; i += 5) {
+          const batch = syms.slice(i, i + 5);
+          await Promise.all(
+            batch.map(async ([sym, tok]) => {
+              let daily = await fetchHistoricalCandlesForDate('NSE', tok, rangeEndStr, 'ONE_DAY', rangeLookbackStr).catch(() => []);
+              if (daily.length === 0) {
+                await new Promise(r => setTimeout(r, 350));
+                daily = await fetchHistoricalCandlesForDate('NSE', tok, rangeEndStr, 'ONE_DAY', rangeLookbackStr).catch(() => []);
+              }
+              if (daily.length > 0) {
+                dailyCandlesBySym.set(sym, daily);
+              }
+            })
+          );
+          if (i + 5 < syms.length) {
+            await new Promise(r => setTimeout(r, 120));
+          }
+        }
+      }
+
       for (const dayStr of dateList) {
         if (dayStr > todayStr) {
           missingDates.push(`${dayStr} (future date)`);
@@ -2606,35 +2638,23 @@ async function createServer() {
             }
           }
         } else {
-          // Historical date: fetch ONE_DAY candles across Nifty 50 in batches of 10
-          const lookbackDate = new Date(dayStr);
-          lookbackDate.setDate(lookbackDate.getDate() - 10);
-          const lookbackStr = lookbackDate.toISOString().split('T')[0];
-
-          const syms = Array.from(symToToken.entries());
-          for (let i = 0; i < syms.length; i += 10) {
-            const batch = syms.slice(i, i + 10);
-            const results = await Promise.all(
-              batch.map(async ([sym, tok]) => {
-                const daily = await fetchHistoricalCandlesForDate('NSE', tok, dayStr, 'ONE_DAY', lookbackStr).catch(() => []);
-                const idx = daily.findIndex(c => c.time.startsWith(dayStr));
-                if (idx >= 1) {
-                  const open = daily[idx].open;
-                  const prevClose = daily[idx - 1].close;
-                  if (open > 0 && prevClose > 0) {
-                    return {
-                      symbol: sym,
-                      token: tok,
-                      open,
-                      prevClose,
-                      gapPct: Math.round(((open - prevClose) / prevClose) * 10000) / 100
-                    };
-                  }
-                }
-                return null;
-              })
-            );
-            for (const r of results) if (r) ranked.push(r);
+          // Historical date: rank from pre-fetched ONE_DAY candles so multi-day & single-day runs match
+          for (const [sym, tok] of symToToken.entries()) {
+            const daily = dailyCandlesBySym.get(sym) || [];
+            const idx = daily.findIndex(c => c.time.startsWith(dayStr));
+            if (idx >= 1) {
+              const open = daily[idx].open;
+              const prevClose = daily[idx - 1].close;
+              if (open > 0 && prevClose > 0) {
+                ranked.push({
+                  symbol: sym,
+                  token: tok,
+                  open,
+                  prevClose,
+                  gapPct: Math.round(((open - prevClose) / prevClose) * 10000) / 100
+                });
+              }
+            }
           }
         }
 
@@ -2785,6 +2805,33 @@ async function createServer() {
           const exit1000Pnl = calcPnl(exit1000Price);
           const configuredPnl = calcPnl(configuredExitPrice);
 
+          // Optional % profit target exit: scan 1-min PE candles from 09:17 up to configuredHHMM
+          let finalExitPrice = configuredExitPrice;
+          let finalExitTime = configuredExitTime;
+          let finalExitSpot = underlyingExitSpot;
+          let finalDurationMinutes = Math.max(1, activeWait - 1);
+          let finalExitReason = `Configured ${activeWait}-Minute Wait Rule at ${configuredExitTime} IST: Spot at ₹${underlyingExitSpot.toFixed(2)}; Put ${peSymbol} exited at ₹${configuredExitPrice.toFixed(2)}.`;
+
+          if (targetProfitPct > 0) {
+            const targetPrice = Math.round(entryPrice * (1 + targetProfitPct / 100) * 100) / 100;
+            const hitBar = peCandles.find(c => {
+              const hhmm = extractHHMM(c.time);
+              return hhmm > '09:16' && hhmm <= configuredHHMM && c.high >= targetPrice;
+            });
+            if (hitBar) {
+              const hitHhmm = extractHHMM(hitBar.time);
+              const [hh, mm] = hitHhmm.split(':').map(Number);
+              finalExitPrice = Math.round(Math.max(targetPrice, hitBar.open || targetPrice) * 100) / 100;
+              finalExitTime = `${hitHhmm}:00`;
+              finalExitSpot = pickCandleAtOrAfter(spotCandles, hitHhmm)?.close || underlyingExitSpot;
+              finalDurationMinutes = Math.max(1, (hh * 60 + mm) - (9 * 60 + 16));
+              finalExitReason = `Profit Target +${targetProfitPct}% hit at ${finalExitTime} IST (Target ₹${targetPrice.toFixed(2)}): Put ${peSymbol} exited at ₹${finalExitPrice.toFixed(2)} (before ${activeWait}m time cutoff).`;
+            } else {
+              finalExitReason = `Profit Target +${targetProfitPct}% not hit; exited on ${activeWait}-Minute Wait Rule at ${configuredExitTime} IST: Put ${peSymbol} at ₹${configuredExitPrice.toFixed(2)}.`;
+            }
+          }
+          const finalPnl = calcPnl(finalExitPrice);
+
           const optTiming =
             exit0945Pnl > exit0930Pnl && exit0945Pnl >= exit1000Pnl
               ? '30m (09:45 AM)'
@@ -2904,31 +2951,31 @@ async function createServer() {
             side: 'BUY',
             quantity: lotSize,
             entry_price: entryPrice,
-            exit_price: configuredExitPrice,
+            exit_price: finalExitPrice,
             entry_time: `${dayStr} 09:16:00`,
-            exit_time: `${dayStr} ${configuredExitTime}`,
-            pnl: configuredPnl,
-            pnl_pct: entryPrice > 0 ? Math.round(((configuredExitPrice - entryPrice) / entryPrice) * 10000) / 100 : 0,
+            exit_time: `${dayStr} ${finalExitTime}`,
+            pnl: finalPnl,
+            pnl_pct: entryPrice > 0 ? Math.round(((finalExitPrice - entryPrice) / entryPrice) * 10000) / 100 : 0,
             commission: 40,
-            duration_minutes: Math.max(1, activeWait - 1),
+            duration_minutes: finalDurationMinutes,
             strategy: 'NIFTY_TOP_GAINER_PE',
             Date: dayStr,
             put_entry_price: entryPrice,
-            put_exit_price: configuredExitPrice,
+            put_exit_price: finalExitPrice,
             top_gainer_pct: picked.gapPct,
             selection_reason: `Live MStock scan at 09:15:00 AM IST: ${picked.symbol} ranked #${rankNum} (Configured Rank Filter: ${ranksLabel}) with an opening gap of +${picked.gapPct}% (PrevClose ₹${picked.prevClose.toFixed(2)} -> Open ₹${underlyingOpen.toFixed(2)}). Verified against current NSE LTP ₹${currentSpotLtp.toFixed(2)}.`,
             entry_reason: `09:16:00 AM spot at ₹${underlyingEntrySpot.toFixed(2)} vs Open ₹${underlyingOpen.toFixed(2)}. ATM Put ${peSymbol} (Strike ₹${normalizedStrike}, ScripMaster Lot Size: ${lotSize}) filled from MStock ${dayStr === todayStr ? 'live' : 'historical'} feed at ₹${entryPrice.toFixed(2)}.`,
-            exit_reason: `Configured ${activeWait}-Minute Wait Rule at ${configuredExitTime} IST: Spot at ₹${underlyingExitSpot.toFixed(2)}; Put ${peSymbol} exited at ₹${configuredExitPrice.toFixed(2)}.`,
+            exit_reason: finalExitReason,
             gainer_rank: rankNum,
             underlying_symbol: picked.symbol,
             underlying_prev_close: picked.prevClose,
             underlying_open: underlyingOpen,
             underlying_entry_spot: underlyingEntrySpot,
-            underlying_exit_spot: underlyingExitSpot,
+            underlying_exit_spot: finalExitSpot,
             configured_wait_minutes: activeWait,
-            configured_exit_time: configuredExitTime,
-            configured_exit_price: configuredExitPrice,
-            configured_pnl: configuredPnl,
+            configured_exit_time: finalExitTime,
+            configured_exit_price: finalExitPrice,
+            configured_pnl: finalPnl,
             data_provenance: `MStock LTP-Verified API (Rank #${rankNum}, Lot ${lotSize})`,
             ltp_verification: ltpVerification,
             exit_0930_price: exit0930Price,
@@ -3529,6 +3576,32 @@ async function createServer() {
       res.json({ ok: true, ...getDbStats() });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'Failed to read database stats' });
+    }
+  });
+
+  app.post('/api/db/oracle/test', async (_req: Request, res: Response) => {
+    const startedAt = Date.now();
+    try {
+      const ok = await getOracleLakehouseDb().healthCheck();
+      const latencyMs = Date.now() - startedAt;
+      if (!ok) {
+        res.status(502).json({ ok: false, latencyMs, error: 'Oracle health check returned unexpected result' });
+        return;
+      }
+      appLogger.log('MARKET_DB', 'ORACLE_HEALTH_CHECK_OK', { latencyMs });
+      res.json({
+        ok: true,
+        latencyMs,
+        message: `Connected to Oracle Cloud Lakehouse (SELECT 1 FROM DUAL) in ${latencyMs} ms.`
+      });
+    } catch (err: any) {
+      const latencyMs = Date.now() - startedAt;
+      appLogger.log('MARKET_DB', 'ORACLE_HEALTH_CHECK_ERR', { latencyMs, error: err?.message || String(err) });
+      res.status(500).json({
+        ok: false,
+        latencyMs,
+        error: err?.message || 'Failed to connect to Oracle Cloud Lakehouse'
+      });
     }
   });
 

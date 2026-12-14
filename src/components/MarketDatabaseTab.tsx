@@ -12,7 +12,8 @@ import {
   Layers,
   AlertCircle,
   CheckCircle2,
-  HardDrive
+  HardDrive,
+  PlugZap
 } from 'lucide-react';
 
 interface MarketDatabaseTabProps {
@@ -59,6 +60,7 @@ export default function MarketDatabaseTab({
   const [captureEnd, setCaptureEnd] = useState(todayIso);
   const [capturing, setCapturing] = useState(false);
   const [syncingCache, setSyncingCache] = useState(false);
+  const [testingOracle, setTestingOracle] = useState(false);
 
   // Migration DDL state
   const [dialect, setDialect] = useState<DbDialect>('postgres');
@@ -154,6 +156,27 @@ export default function MarketDatabaseTab({
     }
   };
 
+  const handleTestOracleConnection = async () => {
+    setTestingOracle(true);
+    setActionMsg(null);
+    try {
+      const r = await fetch('/api/db/oracle/test', { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || 'Oracle connection test failed');
+      setActionMsg({
+        type: 'ok',
+        text: d.message || `Connected to Oracle Cloud Lakehouse (${d.latencyMs} ms).`
+      });
+    } catch (e: any) {
+      setActionMsg({
+        type: 'err',
+        text: e?.message || 'Oracle connection test failed'
+      });
+    } finally {
+      setTestingOracle(false);
+    }
+  };
+
   const handleCaptureDaily = async () => {
     if (!sessionToken) {
       onGoToConfig();
@@ -242,6 +265,14 @@ export default function MarketDatabaseTab({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={handleTestOracleConnection}
+            disabled={testingOracle}
+            className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold border border-amber-500/30 transition disabled:opacity-50"
+          >
+            <PlugZap className={`w-3.5 h-3.5 ${testingOracle ? 'animate-pulse' : ''}`} />
+            {testingOracle ? 'Testing Oracle...' : 'Test Oracle Connection'}
+          </button>
           <button
             onClick={handleSyncCache}
             disabled={syncingCache}

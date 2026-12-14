@@ -115,6 +115,56 @@ The Replay Simulator provides a dedicated **Tick-by-Tick Feed Drawer**:
 
 ---
 
+## 📊 Two Backtesting Modes: Unexpired PE Contracts vs. Expired Contracts (Stock 1-Min Proxy)
+
+Because MStock's historical API only serves **1-minute option candles for active (unexpired) NFO contracts**, the dashboard provides two distinct backtesting workflows depending on the date range you want to test.
+
+### Step 0: Connect MStock Once (Shared Across All Tabs)
+1. Click **Configuration** in the left sidebar (or click the **Offline · Connect MStock** / **Env Ready · Connect MStock** pill in the top navbar).
+2. Click **Connect Using .env** (or enter API Key + Password/TOTP, or paste a Daily Access Token).
+3. Once connected, the top navbar turns green (**MStock Live API**) and all tabs share that session.
+
+---
+
+### Test Case 1: Unexpired PE Contracts (`PE Backtest` Tab)
+Use this when testing **recent / current-expiry dates** where the ATM Put (`PE`) contract is still active in MStock `OpenAPIScripMaster`.
+
+**Example**:
+- **Start Date / End Date**: `2026-12-10` to `2026-12-14` (active expiry cycle)
+- **Initial Capital**: `500000`
+- **Wait Duration From Open**: `15m` (Exit at `09:30 AM IST`)
+- **Gainer Ranks**: `#1 Top`
+
+**What Happens When You Click Each Button**:
+- **`Run Backtest (15m Wait | Ranks #1)`**:
+  - Sends the date range, capital, rank selection, and wait duration to the backend.
+  - Fetches Nifty 50 daily + 1-minute equity candles for each trading day, ranks stocks by opening gap `((Open - PrevClose) / PrevClose) * 100`, resolves the active ATM `PE` contract from `OpenAPIScripMaster`, and fetches real 1-minute `PE` option candles.
+  - Displays the **Summary KPI cards** and **Backtest Trades table** directly below the form. *(If a contract in that range has already expired, MStock will return no option candles—use Test Case 2 for those dates.)*
+- **`Explain Trade 🔍`** *(on any row)*: Opens the 5-part trade explainer modal (gap rank vs. Nifty 50, `09:16` breakdown trigger, `PE` entry/exit prices, `09:30 / 09:45 / 10:00` timing comparison, and net P&L after charges).
+- **`Download Trades CSV (PE + Stock)`**: Downloads a CSV with both underlying stock metrics (`PrevClose`, `Open`, `09:16 Spot`, `Exit Spot`) and `PE` contract entry/exit/P&L.
+- **`45-Min Replay`**: Jumps to the **45-Min Tick & Replay** tab to inspect minute-by-minute candles and ticks.
+
+---
+
+### Test Case 2: Expired Contracts — Stock Price 1-Min Candle Proxy (`Stock Short (PE Proxy)` Tab)
+Use this for **older / expired contract dates** (e.g., last month or last year) where NFO `PE` option candles are no longer available from MStock, so you validate the exact same opening-gainer breakdown signal on **underlying equity 1-minute candles** (shorting the stock as a proxy for buying `PE`).
+
+**Example**:
+- **Universe**: `Nifty 50` (or `Nifty 500`)
+- **Start Date / End Date**: `2026-11-01` to `2026-11-30` (expired contracts)
+- **Gainer Ranks**: `#1`, `#2`
+- **Entry Mode**: `Breakdown (< Open)`
+- **Wait Duration**: `15m` (Exit at `09:30 AM IST`)
+
+**What Happens When You Click Each Button**:
+- **`Run Historical Equity Short Backtest`**:
+  - Calls `POST /api/mstock/stock-short-backtest` using your active MStock session.
+  - Fetches daily + 1-minute NSE equity candles for the selected universe & date range and **automatically saves them to local SQLite (`data/market_history.db`)** so repeat runs are near-instant.
+  - Ranks the top opening gap gainers each morning, checks the `09:16` breakdown trigger (`Low < Open`), simulates shorting the equity at the entry candle and covering after `Wait Duration`, and renders **Triggered Signals**, **Win Rate**, **Open-Break Correlation**, and the trade-by-trade equity table.
+- **`Connect MStock Session in Configuration First`** *(shown if not connected)*: Takes you straight to the **Configuration** tab to authenticate your single shared MStock session.
+
+---
+
 ## 🚀 Running the Web Application
 
 ```bash

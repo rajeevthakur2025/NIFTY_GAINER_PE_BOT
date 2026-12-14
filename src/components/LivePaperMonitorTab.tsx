@@ -68,6 +68,7 @@ interface PaperTradeRecord {
 interface LivePaperMonitorTabProps {
   sessionToken: string | null;
   onSessionTokenChange: (token: string | null, maskedClient?: string) => void;
+  onGoToConfig: () => void;
   waitMinutes: number;
   selectedRanks: number[];
   stockLotSizes: Record<string, number>;
@@ -76,6 +77,7 @@ interface LivePaperMonitorTabProps {
 export default function LivePaperMonitorTab({
   sessionToken,
   onSessionTokenChange,
+  onGoToConfig,
   waitMinutes,
   selectedRanks,
   stockLotSizes
@@ -631,221 +633,24 @@ export default function LivePaperMonitorTab({
         </div>
       </div>
 
-      {/* Authentication / Session Connect Panel (shown when not yet authenticated) */}
+      {/* Single-Place Auth Redirect Banner (when not yet authenticated) */}
       {!sessionToken && (
-        <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 space-y-5 max-w-3xl">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-800 pb-4">
-            <div>
-              <h3 className="text-base font-bold text-white flex items-center gap-2">
-                <Key className="w-4 h-4 text-cyan-400" />
-                Connect Live MStock Read-Only Session
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Credentials stay on the server proxy and never call any order placement endpoint.
-              </p>
-            </div>
-
-            <div className="flex items-center gap-1 p-1 bg-slate-950 rounded-xl border border-slate-800 text-xs">
-              <button
-                onClick={() => setApiType('typeb')}
-                className={`px-3 py-1.5 rounded-lg font-semibold transition ${
-                  apiType === 'typeb' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Type B API (Default)
-              </button>
-              <button
-                onClick={() => setApiType('typea')}
-                className={`px-3 py-1.5 rounded-lg font-semibold transition ${
-                  apiType === 'typea' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Type A API
-              </button>
-            </div>
+        <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div>
+            <h3 className="text-base font-bold text-white flex items-center gap-2">
+              <Key className="w-4 h-4 text-cyan-400" />
+              MStock Read-Only Session Required
+            </h3>
+            <p className="text-xs text-slate-400 mt-1">
+              Connect once in Configuration (using <code className="text-cyan-300">.env</code>, OTP/TOTP, or daily token) to stream live market data across all tabs.
+            </p>
           </div>
-
-          {envStatus?.envConfigured && (
-            <div className="bg-emerald-500/10 border border-emerald-500/30 p-4 rounded-xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs">
-              <div className="text-emerald-200 space-y-0.5">
-                <div className="font-bold flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  Server .env MStock Credentials Detected ({envStatus.envClientCodeMasked})
-                </div>
-                <p className="text-emerald-300/80">
-                  {envStatus.hasEnvTotp
-                    ? 'TOTP secret found in server .env — connect automatically without exposing keys to browser storage.'
-                    : 'Click Connect to authenticate via server proxy (enter OTP if prompted).'}
-                </p>
-              </div>
-              <button
-                onClick={() => handleLogin(true)}
-                disabled={authLoading}
-                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold whitespace-nowrap disabled:opacity-50"
-              >
-                {authLoading ? 'Connecting...' : 'Connect Using .env'}
-              </button>
-            </div>
-          )}
-
-          {/* Mode Toggle: Credentials Login vs Daily Access Token */}
-          <div className="flex items-center gap-2 text-xs">
-            <button
-              onClick={() => setAuthMode('credentials')}
-              className={`px-3 py-1.5 rounded-xl border font-medium transition ${
-                authMode === 'credentials'
-                  ? 'bg-slate-800 border-cyan-500/50 text-white'
-                  : 'bg-slate-950 border-slate-800 text-slate-400'
-              }`}
-            >
-              Login with API Key + Password / TOTP
-            </button>
-            <button
-              onClick={() => setAuthMode('token')}
-              className={`px-3 py-1.5 rounded-xl border font-medium transition ${
-                authMode === 'token'
-                  ? 'bg-slate-800 border-cyan-500/50 text-white'
-                  : 'bg-slate-950 border-slate-800 text-slate-400'
-              }`}
-            >
-              Paste Existing Daily Access Token
-            </button>
-          </div>
-
-          {authMode === 'credentials' && !pendingSessionToken && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                <div>
-                  <label className="text-slate-400 block mb-1">API Key (leave blank if in .env)</label>
-                  <input
-                    type="password"
-                    value={apiKeyInput}
-                    onChange={e => setApiKeyInput(e.target.value)}
-                    placeholder={envStatus?.envConfigured ? 'Using .env value' : 'Enter MStock API Key'}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-slate-200 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-slate-400 block mb-1">Client Code / User ID</label>
-                  <input
-                    type="text"
-                    value={clientCodeInput}
-                    onChange={e => setClientCodeInput(e.target.value)}
-                    placeholder={envStatus?.envClientCodeMasked || 'Enter Client Code'}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-slate-200 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-slate-400 block mb-1">Password / PIN</label>
-                  <input
-                    type="password"
-                    value={passwordInput}
-                    onChange={e => setPasswordInput(e.target.value)}
-                    placeholder={envStatus?.envConfigured ? 'Using .env value' : 'Enter Password'}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-slate-200 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-slate-400 block mb-1">6-Digit TOTP Code or TOTP Secret</label>
-                  <input
-                    type="password"
-                    value={totpInput}
-                    onChange={e => setTotpInput(e.target.value)}
-                    placeholder="Optional if using SMS OTP or .env TOTP"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-slate-200 font-mono"
-                  />
-                </div>
-              </div>
-              <button
-                onClick={() => handleLogin(false)}
-                disabled={authLoading}
-                className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl text-xs transition disabled:opacity-50"
-              >
-                {authLoading ? 'Authenticating with MStock...' : 'Authenticate Live Session'}
-              </button>
-            </div>
-          )}
-
-          {authMode === 'token' && (
-            <div className="space-y-4 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="text-slate-400 block mb-1">API Key (optional if in .env)</label>
-                  <input
-                    type="password"
-                    value={apiKeyInput}
-                    onChange={e => setApiKeyInput(e.target.value)}
-                    placeholder={envStatus?.envConfigured ? 'Using .env value' : 'MStock API Key'}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-slate-200 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-slate-400 block mb-1">Daily MStock Access / JWT Token</label>
-                  <input
-                    type="password"
-                    value={directAccessToken}
-                    onChange={e => setDirectAccessToken(e.target.value)}
-                    placeholder="Paste daily access_token"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-slate-200 font-mono"
-                  />
-                </div>
-              </div>
-              <button
-                onClick={handleDirectTokenConnect}
-                disabled={authLoading || !directAccessToken.trim()}
-                className="px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold rounded-xl text-xs transition disabled:opacity-50"
-              >
-                Activate Live Read-Only Token
-              </button>
-            </div>
-          )}
-
-          {/* Step 2 OTP / TOTP Prompt */}
-          {pendingSessionToken && (
-            <div className="bg-slate-950 p-4 rounded-xl border border-cyan-500/40 space-y-3 text-xs">
-              <p className="text-cyan-200 font-medium">{otpPromptMessage}</p>
-              <div className="flex flex-wrap items-center gap-2">
-                <select
-                  value={otpMode}
-                  onChange={e => setOtpMode(e.target.value === 'totp' ? 'totp' : 'otp')}
-                  className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-200"
-                >
-                  <option value="otp">SMS / Email OTP</option>
-                  <option value="totp">Authenticator TOTP</option>
-                </select>
-                <input
-                  type="text"
-                  value={otpInput}
-                  onChange={e => setOtpInput(e.target.value)}
-                  placeholder="Enter 6-digit code"
-                  className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono w-44"
-                />
-                <button
-                  onClick={handleVerifyOtp}
-                  disabled={authLoading || !otpInput.trim()}
-                  className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold disabled:opacity-50"
-                >
-                  Verify &amp; Start
-                </button>
-                <button
-                  onClick={() => {
-                    setPendingSessionToken(null);
-                    setOtpPromptMessage(null);
-                  }}
-                  className="px-3 py-2 rounded-lg bg-slate-800 text-slate-300"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
-          {authError && (
-            <div className="bg-rose-500/10 border border-rose-500/30 p-3.5 rounded-xl text-xs text-rose-300 flex items-start gap-2">
-              <AlertCircle className="w-4 h-4 text-rose-400 mt-0.5 flex-shrink-0" />
-              <span>{authError}</span>
-            </div>
-          )}
+          <button
+            onClick={onGoToConfig}
+            className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition whitespace-nowrap"
+          >
+            Connect MStock in Configuration
+          </button>
         </div>
       )}
 

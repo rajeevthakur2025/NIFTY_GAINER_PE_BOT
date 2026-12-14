@@ -98,7 +98,7 @@ MSTOCK_API_TYPE=typeb
 APP_LOG_PATH=logs/mstock-app.log
 APP_LOG_MAX_MB=10
 ```
-Then open the **Live Monitor** tab in the dashboard to authenticate (defaults to Type B with 2-step TOTP/OTP verification or daily access token) and stream live Nifty 50 opening gaps and 1-minute Stock + ATM PE candles in **Read-Only Paper Trading mode** (real broker orders are hard-blocked with HTTP `403` and an outbound read-only allowlist). Every server API call, outbound MStock response, backtest, matrix run, and paper trade is recorded (with secrets redacted and automatic size rotation) to the log file configured in `.env` (`APP_LOG_PATH`, `APP_LOG_MAX_MB`) or in **Configuration → Application Action Logger & Disk Storage Path**.
+Then open the **Configuration** tab in the dashboard (or click the status pill in the top navbar) to authenticate once (via `.env`, 2-step TOTP/OTP, or daily access token)—all tabs share that read-only session (real broker orders are hard-blocked with HTTP `403` and an outbound read-only allowlist). Every server API call, outbound MStock response, backtest, matrix run, and paper trade is recorded (with secrets redacted and automatic size rotation) to the log file configured in `.env` (`APP_LOG_PATH`, `APP_LOG_MAX_MB`) or in **Configuration → Application Action Logger & Disk Storage Path**.
 
 ### 3. Start Development Server
 ```bash
@@ -128,3 +128,13 @@ If you ever need to roll back strictly to the baseline Nifty Top Gainer PE Bot p
 ```bash
 git checkout v1.0-nifty-gainer-pe-baseline
 ```
+
+---
+
+## 🛠️ Recent Updates & Progress (2026-12-14 / 15)
+
+- **Single-Place MStock Authentication**: Consolidated MStock login (`.env` 1-click connect, credentials + OTP/TOTP, or daily access token) into the **Configuration** tab (`src/components/MStockConnectPanel.tsx`) with a clickable status badge in the top navbar.
+- **Merged PE Backtest Tab + Profit Target % Exit**: Combined **Date Range Fetcher** and **Backtest Trades** into a single **PE Backtest** tab (`src/App.tsx`), and added an optional **Profit Target % Exit Trigger** (`targetProfitPct`) that scans 1-minute `PE` candles and exits early when the target is hit before the time cutoff (`server.ts`).
+- **Two Backtesting Modes Documented**: Added step-by-step examples and button-by-button explanations in [USER_GUIDE.md](USER_GUIDE.md) for **Unexpired PE Contracts** (`PE Backtest`) vs. **Expired Contracts** (`Stock Short (PE Proxy)`).
+- **Multi-Day Ranking & Session Fixes**: Fixed multi-day vs. single-day `ONE_DAY` ranking drift in `/api/mstock/backtest` (`server.ts`), fixed `StockShortBacktestTab.tsx` session header auth, and restored `src/data/candleData.ts`.
+- **Oracle Cloud Lakehouse DB Prep**: Added pooled Oracle clients (`src/db/oracleLakehouseDb.ts`, `scripts/oracle_lakehouse_db.py`), `.env.example` template, a **Test Oracle Connection** button in `MarketDatabaseTab.tsx` (`POST /api/db/oracle/test`), and [DB_IMPLEMENTATION_GUIDE.md](DB_IMPLEMENTATION_GUIDE.md) (see [PROJECT_STATUS.md](PROJECT_STATUS.md) & [CHANGELOG.md](CHANGELOG.md)).

@@ -42,6 +42,7 @@ import LivePaperMonitorTab from './components/LivePaperMonitorTab';
 import BreakoutScannerTab from './components/BreakoutScannerTab';
 import MarketDatabaseTab from './components/MarketDatabaseTab';
 import StockShortBacktestTab from './components/StockShortBacktestTab';
+import MStockConnectPanel from './components/MStockConnectPanel';
 import { logAppAction } from './utils/appLogger';
 import {
   targeted45MinCandles,
@@ -213,7 +214,7 @@ const historicalGains: Record<string, number> = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'backtest' | 'replay' | 'verification' | 'live' | 'database' | 'config' | 'guide'>('runner');
+  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'replay' | 'verification' | 'live' | 'database' | 'config' | 'guide'>('runner');
   
   // Date Range State
   const [startDate, setStartDate] = useState('2026-12-01');
@@ -247,6 +248,10 @@ export default function App() {
   });
   const [strategySaveMessage, setStrategySaveMessage] = useState<string | null>(null);
   const [stockUniverse, setStockUniverse] = useState<'NIFTY_50' | 'SENSEX_30' | 'SENSEX_NON_COMMON' | 'COMBINED'>('NIFTY_50');
+  const [targetProfitPct, setTargetProfitPct] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('mstock_target_profit_pct') || 0);
+    return Number.isFinite(saved) && saved >= 0 ? saved : 0;
+  });
 
   const toggleRank = (rank: number) => {
     setSelectedRanks(prev => {
@@ -377,7 +382,7 @@ export default function App() {
     [liveScripMasterLots]
   );
 
-  const isLiveConfigured = Boolean(liveSessionToken || serverEnvConfigured || apiKey || clientCode || password || totpSecret);
+  const isLiveConfigured = Boolean(liveSessionToken);
 
   // Load persisted results from localStorage on mount (v4 drops pre-fix stale/un-candled runs)
   useEffect(() => {
@@ -700,7 +705,6 @@ export default function App() {
           setSimulationResult(generatedResult);
           setSelectedTimingMode('custom');
           setIsSimulating(false);
-          setActiveTab('backtest');
           logAppAction('BACKTEST', 'ARCHIVE_BACKTEST_COMPLETED', {
             startDate,
             endDate,
@@ -718,10 +722,10 @@ export default function App() {
         setSimulationLogs(prev => [
           ...prev,
           `[${new Date().toLocaleTimeString()}] STOPPED: No active MStock live session for ${startDate} to ${endDate}.`,
-          `[${new Date().toLocaleTimeString()}] Zero-Mock Policy: Synthetic price/lot estimates are disabled. Verified offline archive covers January 2024; connect your MStock session in Live Monitor to fetch authentic spot prices & current NSE/NFO lot sizes.`
+          `[${new Date().toLocaleTimeString()}] Zero-Mock Policy: Synthetic price/lot estimates are disabled. Verified offline archive covers January 2024; connect your MStock session in Configuration to fetch authentic spot prices & current NSE/NFO lot sizes.`
         ]);
         setMissingDataWarning(
-          `No offline archive records found for ${startDate} to ${endDate}. The verified offline archive covers January 2024 (Rank #1). To backtest custom dates using real MStock spot prices, ATM strikes, and current NSE/NFO lot sizes (e.g., RELIANCE ~₹1300 / Lot 500), please authenticate your MStock session in the Live Monitor tab first.`
+          `No offline archive records found for ${startDate} to ${endDate}. The verified offline archive covers January 2024 (Rank #1). To backtest custom dates using real MStock spot prices, ATM strikes, and current NSE/NFO lot sizes (e.g., RELIANCE ~₹1300 / Lot 500), please authenticate your MStock session in the Configuration tab first.`
         );
         setIsSimulating(false);
         return;
@@ -749,7 +753,8 @@ export default function App() {
               selectedRanks,
               initialCapital,
               selectedTimingMode,
-              universe: stockUniverse
+              universe: stockUniverse,
+              targetProfitPct
             })
           });
           const data = await resp.json();
@@ -765,7 +770,6 @@ export default function App() {
           setSimulationResult(generatedResult);
           setSelectedTimingMode('custom');
           setIsSimulating(false);
-          setActiveTab('backtest');
           logAppAction('BACKTEST', 'MSTOCK_REAL_BACKTEST_COMPLETED', {
             startDate,
             endDate,
@@ -983,9 +987,12 @@ export default function App() {
                   MStock Live API ({clientCode || 'Connected'})
                 </span>
               ) : (
-                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30">
-                  Offline Archive Mode (January 2024)
-                </span>
+                <button
+                  onClick={() => setActiveTab('config')}
+                  className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 transition cursor-pointer"
+                >
+                  {serverEnvConfigured ? 'Env Ready · Connect MStock' : 'Offline · Connect MStock'}
+                </button>
               )}
             </h1>
             <p className="text-xs text-slate-400">Nifty 50 Opening Ranker & Extended 45-Min Tick Stream Analyzer</p>
@@ -1027,7 +1034,7 @@ export default function App() {
             }`}
           >
             <Zap className="w-4 h-4 text-emerald-400" />
-            <span>Date Range Fetcher</span>
+            <span>PE Backtest{trades.length > 0 ? ` (${trades.length})` : ''}</span>
           </button>
           <button
             onClick={() => setActiveTab('breakout')}
@@ -1061,17 +1068,6 @@ export default function App() {
           >
             <Grid className="w-4 h-4 text-cyan-400" />
             <span>Combination Matrix</span>
-          </button>
-          <button
-            onClick={() => setActiveTab('backtest')}
-            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
-              activeTab === 'backtest'
-                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
-                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
-            }`}
-          >
-            <BarChart3 className="w-4 h-4" />
-            <span>Backtest Trades ({trades.length})</span>
           </button>
           <button
             onClick={() => setActiveTab('replay')}
@@ -1144,9 +1140,10 @@ export default function App() {
         {/* Content Area */}
         <main className="flex-1 p-0 overflow-y-auto flex flex-col">
           {activeTab === 'breakout' && <BreakoutScannerTab sessionToken={liveSessionToken} />}
-          {/* Targeted Date Range Fetcher Tab */}
+          {/* Merged PE Backtest Tab (Controls + Results) */}
           {activeTab === 'runner' && (
-            <div className="max-w-3xl mx-auto space-y-6">
+            <div className="space-y-8">
+              <div className="max-w-3xl mx-auto space-y-6">
               <div className="bg-slate-900/80 p-6 rounded-3xl border border-slate-800 space-y-2">
                 <h2 className="text-xl font-bold text-white flex items-center gap-2">
                   <Zap className="w-6 h-6 text-emerald-400" />
@@ -1315,13 +1312,61 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Optional % Profit Target Exit Trigger */}
+                <div className="bg-slate-950/70 p-4 rounded-2xl border border-slate-800 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                    <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                      <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
+                      Profit Target % Exit Trigger (Optional — exits early if PE premium hits target before time cutoff)
+                    </label>
+                    <span className="text-xs font-mono font-bold text-emerald-400">
+                      {targetProfitPct > 0 ? `+${targetProfitPct}% Target (or ${waitMinutes}m Cutoff)` : 'Off (Time-Based Only)'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[0, 10, 15, 20, 30].map(pct => (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => {
+                          setTargetProfitPct(pct);
+                          localStorage.setItem('mstock_target_profit_pct', String(pct));
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-[11px] font-mono transition ${
+                          targetProfitPct === pct
+                            ? 'bg-emerald-500 text-slate-950 font-bold'
+                            : 'bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800'
+                        }`}
+                      >
+                        {pct === 0 ? 'Off (Time Only)' : `+${pct}%`}
+                      </button>
+                    ))}
+                    <div className="flex items-center gap-1.5 ml-auto">
+                      <span className="text-[11px] text-slate-400">Custom %:</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={500}
+                        step={1}
+                        value={targetProfitPct}
+                        onChange={e => {
+                          const v = Math.max(0, Math.min(500, Number(e.target.value) || 0));
+                          setTargetProfitPct(v);
+                          localStorage.setItem('mstock_target_profit_pct', String(v));
+                        }}
+                        className="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-200 font-mono"
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 <button
                   onClick={startTargetedCandleBacktest}
                   disabled={isSimulating}
                   className="w-full py-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-2xl text-sm transition shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 disabled:opacity-50"
                 >
                   {isSimulating ? <RefreshCw className="w-5 h-5 animate-spin" /> : <Play className="w-5 h-5 fill-current" />}
-                  {isSimulating ? 'Connecting to MStock & Evaluating Trades...' : `Run Backtest (${waitMinutes}m Wait | Ranks ${selectedRanks.map(r => `#${r}`).join(',')})`}
+                  {isSimulating ? 'Connecting to MStock & Evaluating Trades...' : `Run Backtest (${waitMinutes}m Wait${targetProfitPct > 0 ? ` | +${targetProfitPct}% Target` : ''} | Ranks ${selectedRanks.map(r => `#${r}`).join(',')})`}
                 </button>
 
                 {isSimulating && (
@@ -1336,11 +1381,9 @@ export default function App() {
                 )}
               </div>
             </div>
-          )}
 
-          {/* Backtest Results Tab */}
-          {activeTab === 'backtest' && simulationResult && (
-            <div className="space-y-6">
+              {simulationResult && (
+                <div className="space-y-6">
               {/* Header and Actions */}
               <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between bg-slate-900/80 p-5 rounded-2xl border border-slate-800 gap-4">
                 <div className="flex items-center gap-3">
@@ -1634,20 +1677,7 @@ export default function App() {
                 </div>
               </div>
             </div>
-          )}
-
-          {activeTab === 'backtest' && !simulationResult && (
-            <div className="h-96 flex items-center justify-center">
-              <div className="text-center space-y-4">
-                <AlertCircle className="w-10 h-10 text-amber-400 mx-auto" />
-                <p className="text-sm text-slate-300">No saved backtest results. Please run a test first.</p>
-                <button
-                  onClick={() => setActiveTab('runner')}
-                  className="px-4 py-2 bg-emerald-500 text-slate-950 font-bold rounded-xl text-xs"
-                >
-                  Go to Date Range Fetcher
-                </button>
-              </div>
+              )}
             </div>
           )}
 
@@ -2195,6 +2225,7 @@ export default function App() {
                   setLiveSessionToken(token);
                   if (maskedClient) setClientCode(maskedClient);
                 }}
+                onGoToConfig={() => setActiveTab('config')}
                 waitMinutes={waitMinutes}
                 selectedRanks={selectedRanks}
                 stockLotSizes={effectiveLotSizes}
@@ -2211,74 +2242,17 @@ export default function App() {
                   MStock API Authentication Configuration
                 </h2>
                 <p className="text-sm text-slate-400">
-                  Save your credentials here to activate live broker connectivity. Credentials saved here persist in your browser across sessions.
+                  Single place to connect your MStock read-only session (via server <code className="text-cyan-300">.env</code>, credentials + OTP/TOTP, or daily access token).
                 </p>
               </div>
 
-              <div className="bg-slate-900/80 p-6 rounded-3xl border border-slate-800 space-y-6">
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-white uppercase tracking-wider">MStock Credentials</h3>
-                    <span className={`text-xs px-2.5 py-0.5 rounded-full font-mono ${isLiveConfigured ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-slate-800 text-slate-400'}`}>
-                      {isLiveConfigured ? '● Active in Session' : 'Offline / Not Saved'}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div>
-                      <label className="text-xs text-slate-400 block mb-1">API Key / App ID</label>
-                      <input
-                        type="password"
-                        value={apiKey}
-                        onChange={(e) => setApiKey(e.target.value)}
-                        placeholder="e.g. mstock_live_998127"
-                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-xs text-slate-400 block mb-1">Client Code / User ID</label>
-                      <input
-                        type="text"
-                        value={clientCode}
-                        onChange={(e) => setClientCode(e.target.value)}
-                        placeholder="e.g. RAJEEV2025"
-                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-xs text-slate-400 block mb-1">Password / PIN</label>
-                      <input
-                        type="password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="••••••••"
-                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-xs text-slate-400 block mb-1">TOTP 2FA Secret</label>
-                      <input
-                        type="password"
-                        value={totpSecret}
-                        onChange={(e) => setTotpSecret(e.target.value)}
-                        placeholder="e.g. JBSWY3DPEHPK3PXP"
-                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="pt-4 flex items-center justify-between border-t border-slate-800">
-                  <span className="text-xs text-slate-400">
-                    Status: <strong className={isLiveConfigured ? "text-emerald-400" : "text-amber-400"}>{isLiveConfigured ? "Live MStock API Connected" : "Offline Dataset Mode"}</strong>
-                  </span>
-                  <button
-                    onClick={saveCredentials}
-                    className="px-6 py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl text-xs transition shadow-lg shadow-emerald-500/20"
-                  >
-                    Save & Activate MStock Connection
-                  </button>
-                </div>
-              </div>
+              <MStockConnectPanel
+                sessionToken={liveSessionToken}
+                onSessionTokenChange={(token, maskedClient) => {
+                  setLiveSessionToken(token);
+                  if (maskedClient) setClientCode(maskedClient);
+                }}
+              />
 
               {/* Application Log Storage Location Configuration */}
               <div className="bg-slate-900/90 p-6 md:p-8 rounded-3xl border border-slate-800 space-y-5 shadow-xl">
@@ -2929,7 +2903,7 @@ export default function App() {
                 <div className="space-y-3">
                   <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">6. Read-Only Live Market Paper Trading (Type B Default · Live Trading Blocked)</h3>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Use the <strong>Live Monitor</strong> tab to connect via the server proxy using <strong>MStock Type B API</strong> (default) or Type A API with 2-step TOTP/OTP verification. Live broker order placement is hard-blocked at the server (HTTP 403 enforced on order routes and strict read-only outbound allowlist)—all triggered signals execute solely in the simulated Paper Trade Log.
+                    Use the <strong>Configuration</strong> tab to connect via the server proxy using <strong>MStock Type B API</strong> (default) or Type A API with 2-step TOTP/OTP verification, then monitor streams in <strong>Live Monitor</strong>. Live broker order placement is hard-blocked at the server (HTTP 403 enforced on order routes and strict read-only outbound allowlist)—all triggered signals execute solely in the simulated Paper Trade Log.
                   </p>
                 </div>
 

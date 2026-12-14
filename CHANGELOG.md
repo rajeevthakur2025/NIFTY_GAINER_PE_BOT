@@ -1,5 +1,26 @@
 # Changelog
 
+## [2026-12-14] - Oracle Lakehouse Prep, Single MStock Auth & UI Consolidation
+### Added
+- Created reusable Oracle Cloud Autonomous Lakehouse clients reading credentials from `.env`:
+  - `src/db/oracleLakehouseDb.ts` (`OracleLakehouseDb`, `getOracleLakehouseDb()`, `upsertCandles()` via `MERGE INTO MARKET_CANDLES`).
+  - `scripts/oracle_lakehouse_db.py` (`OracleLakehouseDB` Python client with `.env` loader and `upsert_candles()`).
+  - Updated `.env.example` with `ORACLE_DB_USER`, `ORACLE_DB_PASSWORD`, `ORACLE_DB_DSN`, and optional wallet/pool settings.
+- Added **Test Oracle Connection** button in `src/components/MarketDatabaseTab.tsx` backed by `POST /api/db/oracle/test` in `server.ts`.
+- Created `DB_IMPLEMENTATION_GUIDE.md` and updated `PROJECT_STATUS.md` and `DECISIONS.md` (`DEC-005`) to track the Oracle Cloud Lakehouse migration (Phases DB-0 through DB-5).
+- Created `src/components/MStockConnectPanel.tsx` as the single unified MStock authentication UI.
+- Added optional **Profit Target % Exit Trigger** (`targetProfitPct`) to **PE Backtest** (`src/App.tsx` + `/api/mstock/pe-backtest` in `server.ts`), scanning 1-minute `PE` candles from `09:17` up to the configured time cutoff and exiting early if the target is hit.
+
+### Changed
+- Consolidated MStock authentication into the **Configuration** tab (`src/App.tsx`) with a clickable top-navbar connection status pill; removed the duplicate inline login form from `src/components/LivePaperMonitorTab.tsx` (replaced with a redirect banner) and fixed `isLiveConfigured` to require an active `liveSessionToken`.
+- Merged **Date Range Fetcher** (`runner`) and **Backtest Trades** (`backtest`) into a single **PE Backtest** tab in `src/App.tsx` (parameters on top, results & trade blotter directly below).
+
+### Fixed
+- Restored `src/data/candleData.ts` from commit `746f2e6` after accidental deletion in `1b07a29`, resolving Vite import and TypeScript errors in `src/App.tsx`, `HistoricMatrixTab.tsx`, and `LivePaperMonitorTab.tsx`.
+- Fixed Stock Short (PE Proxy) session authentication mismatch by sending `Authorization: Bearer <token>` from `src/components/StockShortBacktestTab.tsx` and supporting `x-mstock-session` fallback in `extractSession` (`server.ts`).
+- Fixed multi-day vs. single-day ranking discrepancy in `/api/mstock/backtest` (`server.ts`) by pre-fetching `ONE_DAY` candles once per Nifty 50 symbol across the full date range (with smaller batches and retry on rate limits) instead of re-fetching 50 symbols per day.
+- Updated `USER_GUIDE.md` with step-by-step examples and button-by-button behavior for Unexpired PE Contracts (`PE Backtest`) and Expired Contracts (`Stock Short (PE Proxy)`).
+
 ## [Phase 8: Dashboard Enhancements, Documentation & Verification] - 2026-12-14
 ### Added
 - Enhanced `BreakoutScannerTab.tsx` with Top 20 Candidates toggle, 6-card Category & Universe KPI strip, full Section 8 columns (`Price / VWAP`, `Breakout Level`, `RVOL`, `RS vs Nifty`, `Category`, `Signal Time`, `Score`), Backtest Execution Blotter CSV export, and non-blocking two-click Paper Blotter reset confirmation.

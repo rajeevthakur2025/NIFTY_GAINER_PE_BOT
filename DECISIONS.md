@@ -26,3 +26,9 @@
 - **Decision**:
   - Score `Order Book Imbalance` in live `FULL` quote mode using `totBuyQuan` / `totSellQuan` / 5-level depth.
   - During historical backtesting, mark `Order Book Imbalance` as unavailable (`null`) and transparently renormalize the remaining 90 points across the active indicators (or allow optional volume-proxy toggle), never fabricating FII identity.
+
+## DEC-005: Oracle Cloud Autonomous Lakehouse for Historical 1-Minute Candles
+- **Date**: 2026-12-14 (Phase DB-1)
+- **Context**: Storing multi-year 1-minute OHLCV candles for Nifty 500 (~47M rows/year) and F&O instruments exceeds comfortable single-file synchronous SQLite (`node:sqlite`) + per-day JSON file cache (`serverCache.ts`) limits.
+- **Decision**: Adopt Oracle Cloud Autonomous Lakehouse (`ap-mumbai-1`) as the target historical market data store, using pooled `oracledb` Thin-mode clients (`src/db/oracleLakehouseDb.ts` for the TypeScript server and `scripts/oracle_lakehouse_db.py` for Python workflows) with credentials loaded exclusively from `.env`.
+- **Rationale**: Aligns with the existing Oracle DDL in `marketDb.ts` (`getSchemaDDL('oracle')`), removes Express event-loop blocking on heavy backtest queries, and enables idempotent `MERGE INTO MARKET_CANDLES` ingestion. See `DB_IMPLEMENTATION_GUIDE.md`.

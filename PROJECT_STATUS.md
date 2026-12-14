@@ -38,12 +38,25 @@
 ---
 
 ## Next Exact Task
-- **Operational & Ready**: All 8 development phases completed. The applet is ready for user backtesting, live paper monitoring, and strategy scanning.
+- **Database Migration Track (Oracle Cloud Lakehouse — Phase DB-2)**: Install `oracledb` (`npm install oracledb` / `pip install oracledb`), populate `ORACLE_DB_*` in `.env`, run the connectivity smoke test (`SELECT 1 FROM DUAL`), and follow `DB_IMPLEMENTATION_GUIDE.md` Phases DB-2 through DB-5.
+
+---
+
+## Database Migration Track (Oracle Cloud Lakehouse)
+
+| Phase | Name | Status | Verification / Artifacts |
+|---|---|---|---|
+| DB-0 | Architecture Audit & DB Selection | **Completed** | Audited `server.ts`, `marketDb.ts`, `serverCache.ts` |
+| DB-1 | Reusable Oracle Client & `.env` Config | **Completed** | Created `src/db/oracleLakehouseDb.ts`, `scripts/oracle_lakehouse_db.py`, `DB_IMPLEMENTATION_GUIDE.md`; updated `.env.example`, `DECISIONS.md`; `py_compile` & `tsc --noEmit` (0 errors in new TS file) |
+| DB-2 | Driver Install & Connectivity Test | **Pending** | See `DB_IMPLEMENTATION_GUIDE.md` |
+| DB-3 | Schema Provisioning & Partitioning | **Pending** | See `DB_IMPLEMENTATION_GUIDE.md` |
+| DB-4 | `marketDb.ts` / `server.ts` Integration | **Pending** | See `DB_IMPLEMENTATION_GUIDE.md` |
+| DB-5 | Backfill & Cache Retirement | **Pending** | See `DB_IMPLEMENTATION_GUIDE.md` |
 
 ---
 
 ## Instructions for Continuing in Another Session
-1. Read `PROJECT_STATUS.md`, `IMPLEMENTATION_PLAN.md`, `DECISIONS.md`, and `ISSUES.md`.
+1. Read `PROJECT_STATUS.md`, `DB_IMPLEMENTATION_GUIDE.md`, `IMPLEMENTATION_PLAN.md`, `DECISIONS.md`, and `ISSUES.md`.
 2. Verify restoration point exists via `git tag -l` (`v1.0-nifty-gainer-pe-baseline`).
 3. Confirm current active phase and execute only the next unfinished phase in sequence.
 4. Never modify existing Nifty Gainer PE logic unless explicitly extending shared infrastructure (`server.ts`, `logger.ts`, `LivePaperMonitorTab.tsx`, `App.tsx`).
