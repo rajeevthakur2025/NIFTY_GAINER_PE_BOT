@@ -244,7 +244,7 @@ export default function LivePaperMonitorTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           apiKey: apiKeyInput.trim() || undefined,
-          accessToken: directAccessToken.trim(),
+          accessToken: directAccessToken.trim().replace(/^Bearer\s+/i, ''),
           clientCode: clientCodeInput.trim() || undefined,
           apiType
         })
@@ -290,7 +290,14 @@ export default function LivePaperMonitorTab({
       });
       const scanJson = await scanResp.json();
       if (!scanResp.ok || !scanJson.ok) {
-        setFeedError(scanJson.error || `MStock scan returned HTTP ${scanResp.status}.`);
+        const msg = scanJson.error || `MStock scan returned HTTP ${scanResp.status}.`;
+        if (scanResp.status === 401) {
+          setIsPolling(false);
+          setAuthError(msg);
+          onSessionTokenChange(null);
+        } else {
+          setFeedError(msg);
+        }
         setPollLoading(false);
         return;
       }
@@ -316,7 +323,14 @@ export default function LivePaperMonitorTab({
         });
         const cJson = await cResp.json();
         if (!cResp.ok || !cJson.ok) {
-          setFeedError(cJson.error || 'Could not fetch 1-minute candles for selected symbol.');
+          const msg = cJson.error || 'Could not fetch 1-minute candles for selected symbol.';
+          if (cResp.status === 401) {
+            setIsPolling(false);
+            setAuthError(msg);
+            onSessionTokenChange(null);
+          } else {
+            setFeedError(msg);
+          }
           setPollLoading(false);
           return;
         }

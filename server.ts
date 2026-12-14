@@ -45,6 +45,7 @@ const ALLOWED_READONLY_PATH_PREFIXES = [
   '/openapi/typea/instruments/quote/',
   '/openapi/typeb/instruments/quote',
   '/openapi/typea/instruments/intraday/',
+  '/openapi/typeb/instruments/intraday',
   '/openapi/typeb/instruments/historical'
 ];
 
@@ -161,6 +162,19 @@ function maskClientCode(code: string): string {
   if (!code) return '';
   if (code.length <= 4) return '****';
   return `${code.slice(0, 2)}***${code.slice(-2)}`;
+}
+
+function formatMStockError(json: any, fallback: string): string {
+  if (json && typeof json === 'object') {
+    if (typeof json.message === 'string' && json.message.trim()) return json.message.trim();
+    if (typeof json.error === 'string' && json.error.trim()) return json.error.trim();
+    if (json.errors && typeof json.errors === 'object') {
+      const msgs = Object.values(json.errors).flat().filter(Boolean).map(String);
+      if (msgs.length > 0) return msgs.join(' ');
+    }
+    if (typeof json.title === 'string' && json.title.trim()) return json.title.trim();
+  }
+  return fallback;
 }
 
 // RFC 6238 TOTP generator from Base32 secret (no external package needed)
@@ -448,7 +462,12 @@ async function createServer() {
 
       const loginBody =
         apiType === 'typeb'
-          ? JSON.stringify({ userid: clientCode, password })
+          ? JSON.stringify({
+              clientcode: clientCode,
+              password,
+              totp: totpCodeInput || '',
+              state: ''
+            })
           : new URLSearchParams({ username: clientCode, password }).toString();
 
       const loginResp = await fetch(loginUrl, {
@@ -458,24 +477,32 @@ async function createServer() {
       });
 
       const loginJson: any = await loginResp.json().catch(() => ({}));
+      const statusExplicitlyFalse =
+        loginJson?.status === false || loginJson?.status === 'false' || loginJson?.status === 'error';
       const loginOk =
         loginResp.ok &&
-        (loginJson?.status === 'success' || loginJson?.status === true || Boolean(loginJson?.data));
+        !statusExplicitlyFalse &&
+        (loginJson?.status === 'success' || loginJson?.status === true || loginJson?.status === 'true' || Boolean(loginJson?.data));
 
       if (!loginOk) {
-        res.status(loginResp.status || 401).json({
+        res.status(loginResp.ok ? 401 : loginResp.status || 401).json({
           ok: false,
-          error: loginJson?.message || `MStock login rejected (HTTP ${loginResp.status}).`,
+          error: formatMStockError(loginJson, `MStock login rejected (HTTP ${loginResp.status}).`),
           mstockDetails: loginJson
         });
         return;
       }
 
-      // Check if access_token was returned immediately or needs Step 2 (TOTP / OTP)
+      // In MStock Type B, connect/login returns a pre-auth jwtToken/refreshToken that MUST still pass Step 2 (verifytotp or OTP session/token)
       const directAccessToken =
-        loginJson?.data?.jwtToken || loginJson?.data?.access_token || null;
+        apiType === 'typea'
+          ? loginJson?.data?.access_token || loginJson?.data?.jwtToken || null
+          : null;
       const pendingRequestToken =
-        loginJson?.data?.refreshToken || loginJson?.data?.request_token || null;
+        loginJson?.data?.refreshToken ||
+        loginJson?.data?.request_token ||
+        loginJson?.data?.jwtToken ||
+        null;
 
       const sessionId = crypto.randomBytes(32).toString('hex');
       const session: MStockSession = {
@@ -517,6 +544,7 @@ async function createServer() {
         const totpPayload =
           apiType === 'typeb'
             ? {
+                api_key: apiKey,
                 refreshToken: pendingRequestToken || undefined,
                 totp: resolvedTotp
               }
@@ -538,10 +566,12 @@ async function createServer() {
         });
 
         const verifyJson: any = await verifyResp.json().catch(() => ({}));
+        const verifyFalse =
+          verifyJson?.status === false || verifyJson?.status === 'false' || verifyJson?.status === 'error';
         const verifiedToken =
           verifyJson?.data?.jwtToken || verifyJson?.data?.access_token || null;
 
-        if (verifyResp.ok && verifiedToken) {
+        if (verifyResp.ok && !verifyFalse && verifiedToken) {
           session.accessToken = verifiedToken;
           session.authenticated = true;
           res.json({
@@ -625,6 +655,7 @@ async function createServer() {
         body = JSON.stringify(
           session.apiType === 'typeb'
             ? {
+                api_key: session.apiKey,
                 refreshToken: session.pendingRequestToken || undefined,
                 totp: otpCode
               }
@@ -656,12 +687,14 @@ async function createServer() {
       assertReadOnlyMStockUrl(endpoint);
       const resp = await fetch(endpoint, { method: 'POST', headers, body });
       const json: any = await resp.json().catch(() => ({}));
+      const verifyFalse =
+        json?.status === false || json?.status === 'false' || json?.status === 'error';
       const token = json?.data?.jwtToken || json?.data?.access_token || null;
 
-      if (!resp.ok || !token) {
-        res.status(resp.status || 401).json({
+      if (!resp.ok || verifyFalse || !token) {
+        res.status(resp.ok ? 401 : resp.status || 401).json({
           ok: false,
-          error: json?.message || `OTP/TOTP verification rejected by MStock (HTTP ${resp.status}).`,
+          error: formatMStockError(json, `OTP/TOTP verification rejected by MStock (HTTP ${resp.status}).`),
           mstockDetails: json
         });
         return;
@@ -754,13 +787,20 @@ async function createServer() {
           });
         }
       } else {
-        // Type B: resolve NSE tokens from scriptmaster and query quote OHLC
+        // Type B: resolve NSE EQ tokens from scriptmaster and query quote OHLC in batches of 25
         const scrip = await getOrFetchScripMaster(session);
         const tokenToSym = new Map<string, string>();
         for (const sym of NIFTY_50_SYMBOLS) {
-          const found = scrip.find(
-            r => r.exchange === 'NSE' && (r.symbol === `${sym}-EQ` || r.symbol === sym || r.name === sym)
-          );
+          const found =
+            scrip.find(
+              r =>
+                r.exchange === 'NSE' &&
+                r.instrumentType.toUpperCase() === 'EQ' &&
+                (r.symbol === sym || r.name === `${sym}-EQ`)
+            ) ||
+            scrip.find(
+              r => r.exchange === 'NSE' && (r.symbol === `${sym}-EQ` || r.symbol === sym || r.name === sym)
+            );
           if (found?.token) tokenToSym.set(found.token, sym);
         }
 
@@ -773,28 +813,38 @@ async function createServer() {
           return;
         }
 
-        // MStock Type B quote expects HTTP GET with JSON body
-        const quoteResp = await httpsJsonRequest(
-          'GET',
-          `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
-          buildMStockAuthHeaders(session),
-          {
-            mode: 'OHLC',
-            exchangeTokens: { NSE: tokens }
+        const allFetched: any[] = [];
+        for (let i = 0; i < tokens.length; i += 25) {
+          const batch = tokens.slice(i, i + 25);
+          const quoteResp = await httpsJsonRequest(
+            'POST',
+            `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
+            buildMStockAuthHeaders(session),
+            {
+              mode: 'OHLC',
+              exchangeTokens: { NSE: batch }
+            }
+          );
+          const json: any = quoteResp.data;
+          const qFalse = json?.status === false || json?.status === 'false' || json?.status === 'error';
+          const fetched = json?.data?.fetched || json?.data;
+          if (!quoteResp.ok || qFalse || !Array.isArray(fetched)) {
+            const baseMsg = formatMStockError(json, `MStock Type-B Quote failed (HTTP ${quoteResp.status}).`);
+            const hint =
+              quoteResp.status === 401 || json?.errorcode === 'IA401'
+                ? ' (Session unverified or expired — please Disconnect and reconnect with OTP/TOTP.)'
+                : '';
+            res.status(quoteResp.status === 401 ? 401 : quoteResp.status || 502).json({
+              ok: false,
+              error: `${baseMsg}${hint}`,
+              mstockDetails: json
+            });
+            return;
           }
-        );
-        const json: any = quoteResp.data;
-        const fetched = json?.data?.fetched || json?.data || [];
-        if (!quoteResp.ok || !Array.isArray(fetched)) {
-          res.status(quoteResp.status || 502).json({
-            ok: false,
-            error: json?.message || `MStock Type-B Quote failed (HTTP ${quoteResp.status}).`,
-            mstockDetails: json
-          });
-          return;
+          allFetched.push(...fetched);
         }
 
-        for (const item of fetched) {
+        for (const item of allFetched) {
           const tok = String(item.symbolToken || item.instrument_token || '');
           const sym = tokenToSym.get(tok) || String(item.tradingSymbol || '').replace(/-EQ$/, '');
           const open = Number(item.open || item.ohlc?.open || 0);
@@ -866,18 +916,27 @@ async function createServer() {
         return;
       }
 
-      // Find nearest ATM Put Option (PE) in NFO scriptmaster
-      const peCandidates = scrip.filter(
-        r =>
-          r.exchange === 'NFO' &&
-          r.name.toUpperCase() === symbol &&
-          r.symbol.toUpperCase().endsWith('PE')
-      );
+      // Find nearest ATM Put Option (PE) in NFO scriptmaster (handles Type A & Type B symbol/name layouts)
+      const peCandidates = scrip.filter(r => {
+        if (r.exchange !== 'NFO') return false;
+        const symUp = r.symbol.toUpperCase();
+        const nameUp = r.name.toUpperCase();
+        const isPe = symUp.endsWith('PE') || nameUp.endsWith('PE');
+        const matchesUnderlying =
+          nameUp === symbol ||
+          symUp === symbol ||
+          (nameUp.startsWith(symbol) && r.instrumentType.toUpperCase().startsWith('OPT'));
+        return isPe && matchesUnderlying && r.strike > 0;
+      });
 
       let nearestPe: ScripRecord | null = null;
       if (peCandidates.length > 0 && spotPriceHint > 0) {
-        const sortedExpiries = Array.from(new Set(peCandidates.map(c => c.expiry))).sort();
-        const nearestExpiry = sortedExpiries[0];
+        const todayStartMs = Date.now() - 24 * 60 * 60 * 1000;
+        const uniqueExpiries = Array.from(new Set(peCandidates.map(c => c.expiry).filter(Boolean)))
+          .map(exp => ({ exp, ts: Date.parse(exp) || Number.MAX_SAFE_INTEGER }))
+          .filter(x => x.ts >= todayStartMs || x.ts === Number.MAX_SAFE_INTEGER)
+          .sort((a, b) => a.ts - b.ts);
+        const nearestExpiry = uniqueExpiries[0]?.exp || peCandidates[0].expiry;
         const expiryPool = peCandidates.filter(c => c.expiry === nearestExpiry);
         nearestPe = expiryPool.reduce((best, cur) =>
           Math.abs(cur.strike - spotPriceHint) < Math.abs(best.strike - spotPriceHint) ? cur : best
@@ -911,17 +970,46 @@ async function createServer() {
           const istOffsetMs = 5.5 * 60 * 60 * 1000;
           const istNow = new Date(now.getTime() + istOffsetMs);
           const datePart = istNow.toISOString().split('T')[0];
-          const url = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
-          // MStock Type B historical expects HTTP GET with JSON body
-          const histResp = await httpsJsonRequest('GET', url, buildMStockAuthHeaders(session), {
+          const [yyyy, mm, dd] = datePart.split('-');
+          const ddMmYyyy = `${dd}-${mm}-${yyyy}`;
+
+          // Try Type B intraday POST first, fallback to Type B historical POST (DD-MM-YYYY then YYYY-MM-DD HH:MM)
+          let json: any = null;
+          const intradayUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`;
+          const intradayResp = await httpsJsonRequest('POST', intradayUrl, buildMStockAuthHeaders(session), {
             exchange,
             symboltoken: token,
-            interval: 'ONE_MINUTE',
-            fromdate: `${datePart} 09:15`,
-            todate: `${datePart} 15:30`
-          });
-          const json: any = histResp.data;
-          if (!histResp.ok) throw new Error(json?.message || `Historical HTTP ${histResp.status}`);
+            interval: 'ONE_MINUTE'
+          }).catch(() => null);
+
+          if (intradayResp?.ok && (Array.isArray(intradayResp.data?.data?.candles) || Array.isArray(intradayResp.data?.data))) {
+            json = intradayResp.data;
+          } else {
+            const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
+            const histResp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
+              exchange,
+              symboltoken: token,
+              interval: 'ONE_MINUTE',
+              fromdate: ddMmYyyy,
+              todate: ddMmYyyy
+            });
+            json = histResp.data;
+            if (!histResp.ok || (!Array.isArray(json?.data?.candles) && !Array.isArray(json?.data))) {
+              const histResp2 = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
+                exchange,
+                symboltoken: token,
+                interval: 'ONE_MINUTE',
+                fromdate: `${datePart} 09:15`,
+                todate: `${datePart} 15:30`
+              });
+              if (histResp2.ok) {
+                json = histResp2.data;
+              } else if (!histResp.ok) {
+                throw new Error(formatMStockError(json, `Historical HTTP ${histResp.status}`));
+              }
+            }
+          }
+
           const rawList = Array.isArray(json?.data?.candles)
             ? json.data.candles
             : Array.isArray(json?.data)
@@ -952,7 +1040,7 @@ async function createServer() {
           // If NFO intraday chart unavailable, attempt quote/ltp
           if (session.apiType === 'typeb') {
             const qResp = await httpsJsonRequest(
-              'GET',
+              'POST',
               `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
               buildMStockAuthHeaders(session),
               { mode: 'LTP', exchangeTokens: { NFO: [nearestPe.token] } }
@@ -983,7 +1071,7 @@ async function createServer() {
         spotCandles,
         peContract: nearestPe
           ? {
-              symbol: nearestPe.symbol,
+              symbol: nearestPe.name.toUpperCase().endsWith('PE') ? nearestPe.name : nearestPe.symbol,
               token: nearestPe.token,
               strike: nearestPe.strike,
               expiry: nearestPe.expiry,
