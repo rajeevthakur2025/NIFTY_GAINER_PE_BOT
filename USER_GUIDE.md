@@ -91,9 +91,12 @@ The Replay Simulator provides a dedicated **Tick-by-Tick Feed Drawer**:
    - Test a single date (e.g. `2024-01-01`) or full multi-day range across Gainer Ranks (`#1 Top`, `#2 2nd`, `#3 3rd`, `#4 4th`) and every 5-minute exit interval (`5m` @ `09:20`, `10m` @ `09:25`, `15m` @ `09:30`, `20m` @ `09:35`, `25m` @ `09:40`, `30m` @ `09:45`, `35m` @ `09:50`, `40m` @ `09:55`, `45m` @ `10:00 AM`).
    - Identify the most profitable and highest win-rate combination in the heatmap, click any cell to inspect underlying stock and PE prices, export the matrix CSV, or click **Apply Setup** to adopt the winning parameters.
 8. **Read-Only Live Market Paper Trading (`Live Monitor` tab)**:
-   - Uses a backend Express proxy (`server.ts`) to talk to `api.mstock.trade` securely without browser CORS issues or placing real orders.
-   - Supports **Type A** and **Type B** MStock APIs with `.env` auto-login, **6-digit TOTP / SMS OTP verification**, or pasting a daily `access_token`.
+   - Uses a backend Express proxy (`server.ts`) to talk to `api.mstock.trade` securely without browser CORS issues. **Live broker trading is hard-blocked** (order routes return HTTP `403`, and outbound calls pass a strict read-only market-data allowlist).
+   - Defaults to **MStock Type B API** (with Type A option available), supporting `.env` auto-login, 2-step **6-digit TOTP / SMS OTP verification**, or pasting a daily access token.
    - Polls live Nifty 50 OHLC quotes (`((Open - PrevClose) / PrevClose) * 100`), streams live 1-minute Stock & ATM PE candles, evaluates the `Low < Open` first-candle breakdown trigger, and tracks simulated paper P&L with CSV export.
+9. **Configurable Application Action Logger (`Configuration` tab & `.env`)**:
+   - Every server endpoint call, outbound MStock API quote/candle response, backtest, combination matrix run, paper trade entry/exit, and CSV export is logged in structured JSON lines (with API keys, passwords, TOTP secrets, and tokens automatically `[REDACTED]`).
+   - Configure `APP_LOG_PATH` (e.g. `D:\MStockLogs\mstock-app.log` on Windows to save space on `C:` drive) and `APP_LOG_MAX_MB` (auto-rotation cap, default `10` MB) in `.env` or in **Configuration → Application Action Logger & Disk Storage Path**.
 
 ---
 
@@ -103,10 +106,13 @@ The Replay Simulator provides a dedicated **Tick-by-Tick Feed Drawer**:
 # 1. Install dependencies
 npm install
 
-# 2. Start the dev server
+# 2. Configure .env (MStock creds + optional APP_LOG_PATH / APP_LOG_MAX_MB)
+cp .env.example .env
+
+# 3. Start the dev server (Express + Vite on port 3000)
 npm run dev
 
-# 3. Build for production
+# 4. Build for production
 npm run build
 ```
 The dashboard is accessible on port `3000`.

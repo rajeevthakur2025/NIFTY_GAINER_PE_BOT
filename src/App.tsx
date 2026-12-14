@@ -2752,6 +2752,20 @@ export default function App() {
                     Open the <strong>Combination Matrix</strong> tab to evaluate all combinations of Date × Top Gainer Rank (#1, #2, #3, #4) × 5-minute exit intervals from 09:20 AM (5m) through 10:00 AM (45m). Inspect the profitability heatmap, compare the 5-minute theta decay curve, export the full combination CSV, and apply the winning rule with one click.
                   </p>
                 </div>
+
+                <div className="space-y-3">
+                  <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">6. Read-Only Live Market Paper Trading (Type B Default · Live Trading Blocked)</h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Use the <strong>Live Monitor</strong> tab to connect via the server proxy using <strong>MStock Type B API</strong> (default) or Type A API with 2-step TOTP/OTP verification. Live broker order placement is hard-blocked at the server (HTTP 403 enforced on order routes and strict read-only outbound allowlist)—all triggered signals execute solely in the simulated Paper Trade Log.
+                  </p>
+                </div>
+
+                <div className="space-y-3">
+                  <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">7. Configurable Action Logger &amp; Storage Path (.env / Configuration)</h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Every API call, MStock quote/candle response, backtest, matrix run, paper trade, and CSV export is logged with sensitive credentials automatically redacted. Set <code className="text-cyan-300 font-mono">APP_LOG_PATH</code> (for example <code className="text-cyan-300 font-mono">D:\MStockLogs\mstock-app.log</code> on Windows to save C: drive space) and <code className="text-cyan-300 font-mono">APP_LOG_MAX_MB</code> in <code className="text-cyan-300 font-mono">.env</code> or under <strong>Configuration → Application Action Logger &amp; Disk Storage Path</strong>.
+                  </p>
+                </div>
               </div>
             </div>
           )}
