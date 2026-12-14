@@ -29,6 +29,7 @@ logs/
 # Data
 data/historical/
 data/cache/
+cache/
 *.csv
 *.parquet
 *.pkl
@@ -47,6 +48,10 @@ Thumbs.db
 dist/
 build/
 *.egg-info/
+
+# Node / Vite
+node_modules/
+.vite/
 
 # Jupyter
 .ipynb_checkpoints/

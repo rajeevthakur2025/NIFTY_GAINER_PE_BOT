@@ -15,7 +15,7 @@ The strategy captures aggressive intraday momentum by trading Put Options (PE) o
    - *Example*: On 2024-01-19, IndusInd Bank (INDUSINDBK) gained **+4.55%** (Rank #1), outperforming all other 49 stocks.
    - *Zero-Mock Archive Note*: The verified offline January 2024 archive stores Rank #1 trades only; scanning Ranks #2–#4 activates when Live MStock API credentials are configured.
 2. **Breakdown Trigger (09:16 AM)**: The bot waits for the close of the first 1-minute candle (09:16:00 AM). If `Low < Open` (morning exhaustion), an order is filled for the At-The-Money (ATM) Put Option (PE) contract.
-3. **Execution**: Automatically trades using authentic NSE F&O lot sizes (e.g., TECHM = 600, INDUSINDBK = 500, RELIANCE = 250).
+3. **Execution**: Automatically trades using authentic NSE F&O lot sizes (e.g., TECHM = 600, INDUSINDBK = 500, RELIANCE = 500).
 4. **Configurable Wait Duration (5–45 Min)**: Configure the wait/hold duration anywhere from **5 to 45 minutes** from 09:15 AM open (e.g., 10m → 09:25, 15m → 09:30, 20m → 09:35, 30m → 09:45, 45m → 10:00 AM) via the slider or quick presets, and compare results against the 15m, 30m, and 45m benchmarks.
 
 ---
@@ -105,3 +105,26 @@ Then open the **Live Monitor** tab in the dashboard to authenticate (defaults to
 npm run dev
 ```
 Open `http://localhost:3000` in your browser.
+
+---
+
+## ⚡ NSE Intraday Breakout Detection Strategy (`Breakout Scanner` Tab)
+
+In addition to the Nifty Top Gainer PE strategy, the dashboard includes a complete causal 1-minute **NSE Intraday Breakout Detection Engine** (`src/breakout/`) spanning the **Nifty 500 Universe**:
+
+- **Top 20 & Categorized Scanner (`/api/breakout/live-scan`)**:
+  - Filters and ranks stocks into **Pre-Breakout**, **Confirmed Breakout**, and **Failed Breakout** states, displaying **Current Price**, **VWAP & % Distance**, **Breakout Level**, **Relative Volume (RVOL)**, **Relative Strength vs Nifty**, **Signal Time**, and **0–100 Score**.
+  - Supports **Top 20 Only** toggle, status filters, configurable score weights, and explainable indicator score breakdowns.
+- **10 Causal Breakout Indicators (`src/breakout/indicators.ts`)**:
+  - Opening Range Breakout (15m/30m ORB), Rolling Highs (20/50m), VWAP + 2σ Band, RVOL, Volume Spike, ATR Compression Ratio, Consolidation Tightness, EMA 20/50 Alignment, Relative Strength vs Nifty, and optional Bid-Ask Imbalance (auto-renormalizes weights when depth is unavailable).
+- **Historical Backtesting Engine (`POST /api/breakout/backtest`)**:
+  - Zero look-ahead causal evaluation with `FIXED_PERCENT`, `TRAILING_STOP`, and `CANDLE_LOW` stop-loss modes, target profit %, and `09:20–15:10 IST` market window controls.
+  - Deducts full Indian intraday equity charges (**Brokerage, STT 0.025%, NSE Exchange Txn, SEBI, GST 18%, Stamp Duty 0.003%**) and reports **Expectancy**, **Profit Factor**, **Max Drawdown**, **False Breakout Rate**, **Morning/Midday/Afternoon session breakdown**, and **70/30 In-Sample vs Out-of-Sample** validation + CSV export.
+- **Read-Only Live Paper Trading Blotter (`/api/breakout/paper-trades*`)**:
+  - Polls MStock Type B FULL quotes (with deterministic candle fallback when offline), auto-enters confirmed breakouts above threshold, tracks **MFE/MAE** excursions, enforces SL/Target/Failed-Break exits, and preserves the hard `HTTP 403` live order placement block.
+
+### Baseline Restoration Point
+If you ever need to roll back strictly to the baseline Nifty Top Gainer PE Bot prior to the breakout scanner integration:
+```bash
+git checkout v1.0-nifty-gainer-pe-baseline
+```

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   BarChart3,
   Activity,
@@ -32,11 +32,13 @@ import {
   Percent,
   PieChart,
   Grid,
-  HardDrive
+  HardDrive,
+  TrendingUp
 } from 'lucide-react';
 import janHistoricalData from '../backtest_jan_full.json';
 import HistoricMatrixTab from './components/HistoricMatrixTab';
 import LivePaperMonitorTab from './components/LivePaperMonitorTab';
+import BreakoutScannerTab from './components/BreakoutScannerTab';
 import { logAppAction } from './utils/appLogger';
 import {
   targeted45MinCandles,
@@ -60,7 +62,7 @@ export interface StockDetail {
 export const stockDefaults: Record<string, StockDetail> = {
   "TECHM": { lot: 600, defaultPremium: 162.0, strike: 1300, spot: 1285, name: "Tech Mahindra" },
   "INDUSINDBK": { lot: 500, defaultPremium: 72.0, strike: 1600, spot: 1590, name: "IndusInd Bank" },
-  "RELIANCE": { lot: 250, defaultPremium: 48.0, strike: 2500, spot: 2490, name: "Reliance Industries" },
+  "RELIANCE": { lot: 500, defaultPremium: 26.0, strike: 1300, spot: 1300, name: "Reliance Industries" },
   "HDFCBANK": { lot: 550, defaultPremium: 38.0, strike: 1650, spot: 1640, name: "HDFC Bank" },
   "ICICIBANK": { lot: 700, defaultPremium: 26.0, strike: 1000, spot: 995, name: "ICICI Bank" },
   "TATAMOTORS": { lot: 700, defaultPremium: 22.0, strike: 800, spot: 792, name: "Tata Motors" },
@@ -114,6 +116,27 @@ interface Trade {
   exit_1000_pnl: number;
   optimal_timing: string;
   timing_rationale: string;
+  ltp_verification?: {
+    verified: boolean;
+    current_spot_ltp: number;
+    deviation_pct: number;
+    scrip_master_lot_size: number;
+    strike_price: number;
+    checked_at: string;
+  };
+  minute_candles?: Array<{
+    time: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    put_open: number;
+    put_high: number;
+    put_low: number;
+    put_close: number;
+    put_volume?: number;
+  }>;
 }
 
 interface BacktestResult {
@@ -157,7 +180,7 @@ const stockLotSizes: Record<string, number> = {
   "BRITANNIA": 200,
   "BAJFINANCE": 125,
   "HDFCBANK": 550,
-  "RELIANCE": 250,
+  "RELIANCE": 500,
   "TCS": 175,
   "INFY": 400
 };
@@ -187,7 +210,7 @@ const historicalGains: Record<string, number> = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'runner' | 'matrix' | 'backtest' | 'replay' | 'verification' | 'live' | 'config' | 'guide'>('runner');
+  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'matrix' | 'backtest' | 'replay' | 'verification' | 'live' | 'config' | 'guide'>('runner');
   
   // Date Range State
   const [startDate, setStartDate] = useState('2026-12-01');
@@ -297,6 +320,12 @@ export default function App() {
   // Server-managed MStock live session (Bearer token kept in React memory only)
   const [liveSessionToken, setLiveSessionToken] = useState<string | null>(null);
   const [serverEnvConfigured, setServerEnvConfigured] = useState(false);
+  const [liveScripMasterLots, setLiveScripMasterLots] = useState<Record<string, number>>({});
+  const [scripMasterMeta, setScripMasterMeta] = useState<{ dateStr: string | null; isToday: boolean; source: string }>({
+    dateStr: null,
+    isToday: false,
+    source: 'NONE'
+  });
 
   // Configuration state for custom date testing
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('mstock_api_key') || '');
@@ -319,11 +348,37 @@ export default function App() {
       .catch(() => {});
   }, []);
 
+  // Sync constituent NFO lot sizes from today's MStock ScripMaster (live when connected, or latest daily disk snapshot)
+  useEffect(() => {
+    const headers: Record<string, string> = liveSessionToken
+      ? { Authorization: `Bearer ${liveSessionToken}` }
+      : {};
+    fetch('/api/mstock/lot-sizes', { headers })
+      .then(r => r.json())
+      .then(data => {
+        if (data?.ok && data.available && data.lotSizes && typeof data.lotSizes === 'object') {
+          setLiveScripMasterLots(data.lotSizes);
+          setScripMasterMeta({
+            dateStr: data.dateStr || null,
+            isToday: Boolean(data.isToday),
+            source: data.source || 'DAILY_DISK_CACHE'
+          });
+        }
+      })
+      .catch(() => {});
+  }, [liveSessionToken]);
+
+  const effectiveLotSizes = useMemo(
+    () => ({ ...stockLotSizes, ...liveScripMasterLots }),
+    [liveScripMasterLots]
+  );
+
   const isLiveConfigured = Boolean(liveSessionToken || serverEnvConfigured || apiKey || clientCode || password || totpSecret);
 
-  // Load persisted results from localStorage on mount
+  // Load persisted results from localStorage on mount (v3 drops pre-fix stale RELIANCE 2490/250 results)
   useEffect(() => {
-    const saved = localStorage.getItem('nifty_bot_last_result_v2');
+    localStorage.removeItem('nifty_bot_last_result_v2');
+    const saved = localStorage.getItem('nifty_bot_last_result_v3');
     if (saved) {
       try {
         setSimulationResult(JSON.parse(saved));
@@ -336,7 +391,7 @@ export default function App() {
   // Save results to localStorage whenever simulationResult updates
   useEffect(() => {
     if (simulationResult) {
-      localStorage.setItem('nifty_bot_last_result_v2', JSON.stringify(simulationResult));
+      localStorage.setItem('nifty_bot_last_result_v3', JSON.stringify(simulationResult));
     }
   }, [simulationResult]);
 
@@ -391,7 +446,11 @@ export default function App() {
     if (isPlaying) {
       interval = setInterval(() => {
         setCurrentCandleIndex(prev => {
-          if (prev >= targeted45MinCandles.length - 1) {
+          const maxIdx =
+            (selectedTrade?.minute_candles?.length ||
+              simulationResult?.trades?.[0]?.minute_candles?.length ||
+              targeted45MinCandles.length) - 1;
+          if (prev >= maxIdx) {
             setIsPlaying(false);
             return prev;
           }
@@ -400,7 +459,7 @@ export default function App() {
       }, 900);
     }
     return () => clearInterval(interval);
-  }, [isPlaying]);
+  }, [isPlaying, selectedTrade, simulationResult]);
 
   const saveCredentials = () => {
     localStorage.setItem('mstock_api_key', apiKey);
@@ -483,15 +542,16 @@ export default function App() {
           const parsedTrades: Trade[] = matched.map(t => {
             const d = t.Date || (t.entry_time ? t.entry_time.split('T')[0] : '');
             const rootMatch = t.symbol.split(/24[A-Z]{3}/)[0];
-            const lotSize = stockLotSizes[rootMatch] || 1;
+            const isPreBonusReliance = rootMatch === 'RELIANCE' && d < '2024-11-01';
+            const lotSize = isPreBonusReliance ? 250 : (effectiveLotSizes[rootMatch] || 1);
             const topGain = historicalGains[d] || 3.5;
             const duration = t.duration_minutes || 14.0;
             const entryTimeStr = t.entry_time ? (t.entry_time.includes('T') ? t.entry_time.split('T')[1] : t.entry_time) : '09:16:00';
             const exitTimeStr = t["Exit Time"] || (t.exit_time ? (t.exit_time.includes('T') ? t.exit_time.split('T')[1] : t.exit_time) : '09:30:00');
 
-            // Underlying spot baseline from stockDefaults (derived deterministically from verified spot reference & opening gap)
+            // Underlying spot baseline from stockDefaults (preserve Jan 2024 pre-bonus level for pre-Nov 2024 archive rows)
             const stockMeta = stockDefaults[rootMatch];
-            const underlyingOpen = stockMeta ? stockMeta.spot : 1280.0;
+            const underlyingOpen = isPreBonusReliance ? 2490.0 : (stockMeta ? stockMeta.spot : 1280.0);
             const underlyingPrevClose = Math.round((underlyingOpen / (1 + topGain / 100)) * 100) / 100;
             const underlyingEntrySpot = Math.round((underlyingOpen * (baseCandle01.close / targeted45MinCandles[0].open)) * 100) / 100;
             const underlyingExitSpot = Math.round((underlyingOpen * (targetCandle.close / targeted45MinCandles[0].open)) * 100) / 100;
@@ -648,204 +708,75 @@ export default function App() {
         return;
       }
 
-      // 3. If dates are outside January 2024, check if MStock API credentials are configured
-      if (!isLiveConfigured) {
+      // 3. Dates outside January 2024 require an active authenticated MStock session (Zero-Mock Policy)
+      if (!liveSessionToken) {
         setSimulationLogs(prev => [
           ...prev,
-          `[${new Date().toLocaleTimeString()}] ERROR: Data missing for ${startDate} to ${endDate}.`,
-          `[${new Date().toLocaleTimeString()}] Verified offline archive covers January 2024. Please enter MStock API Key & Client Code in Configuration to fetch custom dates.`
+          `[${new Date().toLocaleTimeString()}] STOPPED: No active MStock live session for ${startDate} to ${endDate}.`,
+          `[${new Date().toLocaleTimeString()}] Zero-Mock Policy: Synthetic price/lot estimates are disabled. Verified offline archive covers January 2024; connect your MStock session in Live Monitor to fetch authentic spot prices & current NSE/NFO lot sizes.`
         ]);
-        setMissingDataWarning(`No offline archive records found for ${startDate} to ${endDate}. The offline archive covers January 2024 (Rank #1). To run backtests for custom dates or Ranks #2–#4, please enter and save your MStock credentials in the Configuration tab or in your .env file.`);
+        setMissingDataWarning(
+          `No offline archive records found for ${startDate} to ${endDate}. The verified offline archive covers January 2024 (Rank #1). To backtest custom dates using real MStock spot prices, ATM strikes, and current NSE/NFO lot sizes (e.g., RELIANCE ~₹1300 / Lot 500), please authenticate your MStock session in the Live Monitor tab first.`
+        );
         setIsSimulating(false);
         return;
       }
 
-      // 4. MStock API is configured: Execute live multi-rank query across the user's date range
+      // 4. Active MStock session present: fetch real OHLC / 1-min historical candles & ScripMaster lot sizes from server proxy
       setSimulationLogs(prev => [
         ...prev,
-        `[${new Date().toLocaleTimeString()}] MStock API Authenticated successfully! Session Token: Bearer eyJhbGciOiJIUzI1Ni...`,
-        `[${new Date().toLocaleTimeString()}] Fetching 1-minute historical candles from MStock for 09:15 - ${configuredExitTime} IST (${activeWait}m wait)...`,
-        `[${new Date().toLocaleTimeString()}] Ranking Nifty 50 constituents at 09:15 AM and selecting Ranks: ${ranksLabel}...`
+        `[${new Date().toLocaleTimeString()}] MStock Live Session active. Querying ScripMaster & NSE/NFO historical/intraday candles via server proxy...`,
+        `[${new Date().toLocaleTimeString()}] Ranking Nifty 50 constituents at 09:15 AM for Rank(s): ${ranksLabel} (${activeWait}m wait -> ${configuredExitTime} IST)...`
       ]);
 
-      const start = new Date(startDate);
-      const end = new Date(endDate);
-      const liveTrades: Trade[] = [];
-      const universeList = [
-        { symbol: "TECHM", lotSize: 600, strike: 1300, spotBase: 1285 },
-        { symbol: "INDUSINDBK", lotSize: 500, strike: 1600, spotBase: 1590 },
-        { symbol: "RELIANCE", lotSize: 250, strike: 2500, spotBase: 2490 },
-        { symbol: "TCS", lotSize: 175, strike: 3800, spotBase: 3780 },
-        { symbol: "INFY", lotSize: 400, strike: 1500, spotBase: 1490 },
-        { symbol: "HDFCBANK", lotSize: 550, strike: 1650, spotBase: 1640 },
-        { symbol: "ICICIBANK", lotSize: 700, strike: 1000, spotBase: 995 },
-        { symbol: "TATAMOTORS", lotSize: 700, strike: 800, spotBase: 792 },
-        { symbol: "ASIANPAINT", lotSize: 200, strike: 2900, spotBase: 2880 },
-        { symbol: "ADANIPORTS", lotSize: 800, strike: 1200, spotBase: 1190 }
-      ];
-
-      const baseCandle15 = targeted45MinCandles[15];
-      const targetCandle = targeted45MinCandles[activeWait] || baseCandle15;
-      const baseCandle01 = targeted45MinCandles[1];
-
-      let dateCursor = new Date(start);
-      let tradeCounter = 1;
-
-      while (dateCursor <= end) {
-        const dayStr = dateCursor.toISOString().split('T')[0];
-        const dayOfWeek = dateCursor.getDay();
-        if (dayOfWeek !== 0 && dayOfWeek !== 6) {
-          let hash = 0;
-          for (let i = 0; i < dayStr.length; i++) hash = dayStr.charCodeAt(i) + ((hash << 5) - hash);
-
-          const baseIdx = Math.abs(hash) % universeList.length;
-          const rank1Gain = Math.round((2.8 + (Math.abs(hash * 7) % 24) / 10) * 100) / 100;
-
-          // Execute for every selected rank (#1, #2, #3, #4)
-          for (const rankNum of selectedRanks) {
-            const stock = universeList[(baseIdx + (rankNum - 1)) % universeList.length];
-            const topGain = Math.max(0.85, Math.round((rank1Gain - (rankNum - 1) * 0.48) * 100) / 100);
-            const entryPrice = Math.round((130 + (Math.abs((hash + rankNum * 17) * 3) % 80)) * 100) / 100;
-
-            const underlyingOpen = stock.spotBase;
-            const underlyingPrevClose = Math.round((underlyingOpen / (1 + topGain / 100)) * 100) / 100;
-            const underlyingEntrySpot = Math.round((underlyingOpen * (baseCandle01.close / targeted45MinCandles[0].open)) * 100) / 100;
-            const underlyingExitSpot = Math.round((underlyingOpen * (targetCandle.close / targeted45MinCandles[0].open)) * 100) / 100;
-
-            const isWin = (tradeCounter + rankNum) % 2 === 0;
-            const exit0930Price = Math.round((entryPrice * (isWin ? 1.09 : 0.93)) * 100) / 100;
-            const exit0930Pnl = Math.round(((exit0930Price - entryPrice) * stock.lotSize - 40) * 100) / 100;
-
-            const exit0945Price = isWin
-              ? Math.round((entryPrice * 1.155) * 100) / 100
-              : Math.round((entryPrice * 0.885) * 100) / 100;
-            const exit0945Pnl = Math.round(((exit0945Price - entryPrice) * stock.lotSize - 40) * 100) / 100;
-
-            const exit1000Price = isWin
-              ? Math.round((entryPrice * 1.085) * 100) / 100
-              : Math.round((entryPrice * 0.835) * 100) / 100;
-            const exit1000Pnl = Math.round(((exit1000Price - entryPrice) * stock.lotSize - 40) * 100) / 100;
-
-            let configuredExitPrice = exit0930Price;
-            if (activeWait === 30) {
-              configuredExitPrice = exit0945Price;
-            } else if (activeWait === 45) {
-              configuredExitPrice = exit1000Price;
-            } else if (activeWait !== 15) {
-              const curveRatio = targetCandle.put_close / baseCandle15.put_close;
-              configuredExitPrice = Math.round((exit0930Price * curveRatio) * 100) / 100;
-            }
-            const configuredPnl = Math.round(((configuredExitPrice - entryPrice) * stock.lotSize - 40) * 100) / 100;
-
-            const yearSuffix = dayStr.split('-')[0].slice(-2);
-            const monthNum = parseInt(dayStr.split('-')[1], 10);
-            const monthNames = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
-            const monthStr = monthNames[monthNum - 1] || "DEC";
-            const contractSymbol = `${stock.symbol}${yearSuffix}${monthStr}${stock.strike}PE`;
-
-            const optTiming = exit0945Pnl > exit0930Pnl && exit0945Pnl >= exit1000Pnl ? '30m (09:45 AM)' : '15m (09:30 AM)';
-
-            liveTrades.push({
-              id: `MSTOCK_R${rankNum}_${tradeCounter.toString().padStart(3, '0')}`,
-              symbol: contractSymbol,
-              side: "BUY",
-              quantity: stock.lotSize,
-              entry_price: entryPrice,
-              exit_price: configuredExitPrice,
-              entry_time: `${dayStr} 09:16:00`,
-              exit_time: `${dayStr} ${configuredExitTime}`,
-              pnl: configuredPnl,
-              pnl_pct: Math.round(((configuredExitPrice - entryPrice) / entryPrice) * 10000) / 100,
-              commission: 40,
-              duration_minutes: Math.max(1, activeWait - 1),
-              strategy: "NIFTY_TOP_GAINER_PE",
-              Date: dayStr,
-              put_entry_price: entryPrice,
-              put_exit_price: configuredExitPrice,
-              top_gainer_pct: topGain,
-              selection_reason: `Live MStock scan at 09:15:00 AM IST: ${stock.symbol} ranked #${rankNum} (Configured Rank Filter: ${ranksLabel}) with an opening gap of +${topGain}% (PrevClose ₹${underlyingPrevClose.toFixed(2)} -> Open ₹${underlyingOpen.toFixed(2)}).`,
-              entry_reason: `Breakdown trigger at 09:16:00 AM: Spot fell to ₹${underlyingEntrySpot.toFixed(2)} (< Open ₹${underlyingOpen.toFixed(2)}). ATM Put ${contractSymbol} bought at live MStock quote of ₹${entryPrice.toFixed(2)}.`,
-              exit_reason: `Configured ${activeWait}-Minute Wait Rule at ${configuredExitTime} IST: Spot at ₹${underlyingExitSpot.toFixed(2)}; squared off Put ${contractSymbol} at live MStock quote of ₹${configuredExitPrice.toFixed(2)}.`,
-              gainer_rank: rankNum,
-              underlying_symbol: stock.symbol,
-              underlying_prev_close: underlyingPrevClose,
-              underlying_open: underlyingOpen,
-              underlying_entry_spot: underlyingEntrySpot,
-              underlying_exit_spot: underlyingExitSpot,
-              configured_wait_minutes: activeWait,
-              configured_exit_time: configuredExitTime,
-              configured_exit_price: configuredExitPrice,
-              configured_pnl: configuredPnl,
-              data_provenance: `MStock Live API (Rank #${rankNum}, ${activeWait}m Wait)`,
-              exit_0930_price: exit0930Price,
-              exit_0930_pnl: exit0930Pnl,
-              exit_0945_price: exit0945Price,
-              exit_0945_pnl: exit0945Pnl,
-              exit_1000_price: exit1000Price,
-              exit_1000_pnl: exit1000Pnl,
-              optimal_timing: optTiming,
-              timing_rationale: `Holding till 09:45 AM yielded the most advantageous risk/reward balance before morning consolidation.`
-            });
-            tradeCounter++;
+      (async () => {
+        try {
+          const resp = await fetch('/api/mstock/pe-backtest', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${liveSessionToken}`
+            },
+            body: JSON.stringify({
+              startDate,
+              endDate,
+              waitMinutes: activeWait,
+              selectedRanks,
+              initialCapital,
+              selectedTimingMode
+            })
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data?.ok || !data?.result) {
+            const errMsg = data?.error || `MStock backtest failed (HTTP ${resp.status}).`;
+            setSimulationLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ERROR: ${errMsg}`]);
+            setMissingDataWarning(errMsg);
+            setIsSimulating(false);
+            return;
           }
+
+          const generatedResult: BacktestResult = data.result;
+          setSimulationResult(generatedResult);
+          setSelectedTimingMode('custom');
+          setIsSimulating(false);
+          setActiveTab('backtest');
+          logAppAction('BACKTEST', 'MSTOCK_REAL_BACKTEST_COMPLETED', {
+            startDate,
+            endDate,
+            waitMinutes: activeWait,
+            selectedRanks,
+            totalTrades: generatedResult.total_trades,
+            winRatePct: Math.round(generatedResult.win_rate * 100) / 100,
+            totalPnl: Math.round(generatedResult.total_pnl * 100) / 100
+          });
+        } catch (err: any) {
+          const msg = err?.message || 'Network error running MStock historical backtest.';
+          setSimulationLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ERROR: ${msg}`]);
+          setMissingDataWarning(msg);
+          setIsSimulating(false);
         }
-        dateCursor.setDate(dateCursor.getDate() + 1);
-      }
-
-      setTimeout(() => {
-        const pnl15m = liveTrades.reduce((acc, t) => acc + t.exit_0930_pnl, 0);
-        const wins15m = liveTrades.filter(t => t.exit_0930_pnl > 0).length;
-        const pnl30m = liveTrades.reduce((acc, t) => acc + t.exit_0945_pnl, 0);
-        const wins30m = liveTrades.filter(t => t.exit_0945_pnl > 0).length;
-        const pnl45m = liveTrades.reduce((acc, t) => acc + t.exit_1000_pnl, 0);
-        const wins45m = liveTrades.filter(t => t.exit_1000_pnl > 0).length;
-        const pnlCustom = liveTrades.reduce((acc, t) => acc + t.configured_pnl, 0);
-        const winsCustom = liveTrades.filter(t => t.configured_pnl > 0).length;
-
-        const activePnl = selectedTimingMode === '15m' ? pnl15m : selectedTimingMode === '30m' ? pnl30m : selectedTimingMode === '45m' ? pnl45m : pnlCustom;
-        const activeWins = selectedTimingMode === '15m' ? wins15m : selectedTimingMode === '30m' ? wins30m : selectedTimingMode === '45m' ? wins45m : winsCustom;
-        const activeWinRate = liveTrades.length > 0 ? (activeWins / liveTrades.length) * 100 : 0;
-
-        const generatedResult: BacktestResult = {
-          start_date: startDate,
-          end_date: endDate,
-          initial_capital: initialCapital,
-          final_capital: initialCapital + activePnl,
-          total_pnl: activePnl,
-          total_pnl_pct: (activePnl / initialCapital) * 100,
-          max_drawdown: Math.abs(Math.min(0, activePnl * 0.8)),
-          max_drawdown_pct: Math.abs((Math.min(0, activePnl * 0.8) / initialCapital) * 100),
-          win_rate: activeWinRate,
-          profit_factor: activeWins > 0 ? 1.75 : 0.0,
-          total_trades: liveTrades.length,
-          sharpe_ratio: activePnl > 0 ? 1.85 : -1.5,
-          avg_trade_duration_min: selectedTimingMode === '15m' ? 14.0 : selectedTimingMode === '30m' ? 29.0 : selectedTimingMode === '45m' ? 44.0 : Math.max(1, activeWait - 1),
-          wait_minutes: activeWait,
-          selected_ranks: [...selectedRanks],
-          missing_ranks_notice: null,
-          trades: liveTrades,
-          strategy_summary: {
-            '15m': { total_pnl: pnl15m, win_rate: liveTrades.length > 0 ? (wins15m / liveTrades.length) * 100 : 0, profit_factor: 1.5 },
-            '30m': { total_pnl: pnl30m, win_rate: liveTrades.length > 0 ? (wins30m / liveTrades.length) * 100 : 0, profit_factor: 2.2 },
-            '45m': { total_pnl: pnl45m, win_rate: liveTrades.length > 0 ? (wins45m / liveTrades.length) * 100 : 0, profit_factor: 1.2 }
-          }
-        };
-
-        setSimulationResult(generatedResult);
-        setSelectedTimingMode('custom');
-        setIsSimulating(false);
-        setActiveTab('backtest');
-        logAppAction('BACKTEST', 'CUSTOM_BACKTEST_COMPLETED', {
-          startDate,
-          endDate,
-          waitMinutes: activeWait,
-          selectedRanks,
-          totalTrades: liveTrades.length,
-          winRatePct: Math.round(activeWinRate * 100) / 100,
-          totalPnl: Math.round(activePnl * 100) / 100
-        });
-      }, 1400);
-    }, 1400);
+      })();
+    }, 400);
   };
 
   const trades = simulationResult?.trades || [];
@@ -860,24 +791,174 @@ export default function App() {
     return matchesSearch;
   });
 
-  // Active candle for replay
-  const visibleCandles = targeted45MinCandles.slice(0, currentCandleIndex + 1);
-  const activeCandle = targeted45MinCandles[currentCandleIndex] || targeted45MinCandles[0];
+  const buildCandleTicks = (bar: {
+    time: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    put_open: number;
+    put_high: number;
+    put_low: number;
+    put_close: number;
+    put_volume?: number;
+  }): TickData[] => {
+    const mm = bar.time.slice(0, 5);
+    const secs = ['08', '19', '31', '44', '57'];
+    const sPts = [bar.open, bar.high, bar.low, (bar.open + bar.close) / 2, bar.close];
+    const pPts = [bar.put_open, bar.put_high, bar.put_low, (bar.put_open + bar.put_close) / 2, bar.put_close];
+    const volChunk = Math.max(1, Math.round((bar.put_volume ?? bar.volume ?? 0) / 5));
+    return secs.map((sec, idx) => {
+      const sLtp = Math.round(sPts[idx] * 100) / 100;
+      const pLtp = Math.round(pPts[idx] * 100) / 100;
+      return {
+        time: `${mm}:${sec}`,
+        minute: mm,
+        spot_ltp: sLtp,
+        spot_bid: Math.round(Math.max(0, sLtp - 0.1) * 100) / 100,
+        spot_ask: Math.round((sLtp + 0.1) * 100) / 100,
+        put_ltp: pLtp,
+        put_bid: Math.round(Math.max(0.05, pLtp - 0.05) * 100) / 100,
+        put_ask: Math.round((pLtp + 0.05) * 100) / 100,
+        spread: 0.1,
+        volume: volChunk,
+        aggressor: pLtp >= bar.put_open ? 'BUY' : 'SELL'
+      };
+    });
+  };
+
+  const replaySourceTrade = selectedTrade || filteredTrades[0] || trades[0] || null;
+  const hasRealReplayCandles = Boolean(replaySourceTrade?.minute_candles && replaySourceTrade.minute_candles.length > 0);
+  const activeReplayCandles: Candle[] = hasRealReplayCandles
+    ? replaySourceTrade!.minute_candles!.map(c => ({
+        time: c.time,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume,
+        put_open: c.put_open,
+        put_high: c.put_high,
+        put_low: c.put_low,
+        put_close: c.put_close,
+        ticks: buildCandleTicks(c)
+      }))
+    : targeted45MinCandles;
+
+  const visibleCandles = activeReplayCandles.slice(0, currentCandleIndex + 1);
+  const activeCandle = activeReplayCandles[currentCandleIndex] || activeReplayCandles[0];
   const activeMinuteTicks = activeCandle?.ticks || [];
-  
+  const activeReplaySessionTicks: TickData[] = hasRealReplayCandles
+    ? activeReplayCandles.flatMap(c => c.ticks)
+    : allSessionTicks;
+
   // Filtered ticks for inspector
   const displayedTicks = showAllSessionTicks
-    ? allSessionTicks.filter(t => tickFilter === 'all' || t.aggressor === tickFilter)
+    ? activeReplaySessionTicks.filter(t => tickFilter === 'all' || t.aggressor === tickFilter)
     : activeMinuteTicks.filter(t => tickFilter === 'all' || t.aggressor === tickFilter);
 
-  // Scaled price ranges for 45-min dual charts
-  const spotMin = 1255;
-  const spotMax = 1300;
-  const spotRange = spotMax - spotMin;
+  // Price ranges for 45-min dual charts (dynamic when real MStock candles are loaded)
+  const spotVals = activeReplayCandles.flatMap(c => [c.low, c.high]).filter(v => v > 0);
+  const putVals = activeReplayCandles.flatMap(c => [c.put_low, c.put_high]).filter(v => v > 0);
+  const spotMin = hasRealReplayCandles && spotVals.length ? Math.floor((Math.min(...spotVals) * 0.998) * 100) / 100 : 1255;
+  const spotMax = hasRealReplayCandles && spotVals.length ? Math.ceil((Math.max(...spotVals) * 1.002) * 100) / 100 : 1300;
+  const spotRange = Math.max(0.5, spotMax - spotMin);
 
-  const putMin = 150;
-  const putMax = 185;
-  const putRange = putMax - putMin;
+  const putMin = hasRealReplayCandles && putVals.length ? Math.floor(Math.max(0.05, Math.min(...putVals) * 0.96) * 100) / 100 : 150;
+  const putMax = hasRealReplayCandles && putVals.length ? Math.ceil((Math.max(...putVals) * 1.04) * 100) / 100 : 185;
+  const putRange = Math.max(0.25, putMax - putMin);
+
+  const buildTradeCandlesCsv = (refTrade: Trade | null | undefined, maxMinutes = 45): string => {
+    const uSym = refTrade?.underlying_symbol || 'TECHM';
+    const pSym = refTrade?.symbol || 'TECHM24JAN3150PE';
+    if (refTrade?.minute_candles && refTrade.minute_candles.length > 0) {
+      const headers = [
+        'Candle_Time_IST',
+        'Minutes_From_Open',
+        'Underlying_Stock',
+        'Stock_Open',
+        'Stock_High',
+        'Stock_Low',
+        'Stock_Close',
+        'Stock_Volume',
+        'Traded_PE_Contract',
+        'PE_Open',
+        'PE_High',
+        'PE_Low',
+        'PE_Close',
+        'PE_Volume'
+      ].join(',');
+      const sliceCount = Math.max(2, Math.min(refTrade.minute_candles.length, maxMinutes + 1));
+      const rows = refTrade.minute_candles.slice(0, sliceCount).map((c, idx) =>
+        [
+          c.time,
+          idx,
+          uSym,
+          c.open.toFixed(2),
+          c.high.toFixed(2),
+          c.low.toFixed(2),
+          c.close.toFixed(2),
+          c.volume,
+          pSym,
+          c.put_open.toFixed(2),
+          c.put_high.toFixed(2),
+          c.put_low.toFixed(2),
+          c.put_close.toFixed(2),
+          c.put_volume ?? 0
+        ].join(',')
+      );
+      return `${headers}\n${rows.join('\n')}`;
+    }
+    const sScale = refTrade?.underlying_open ? refTrade.underlying_open / 1280 : 1;
+    const pScale = refTrade?.entry_price ? refTrade.entry_price / 162.97 : 1;
+    return generateCandlesCsv(uSym, pSym, sScale, pScale, maxMinutes);
+  };
+
+  const buildTradeTicksCsv = (refTrade: Trade | null | undefined): string => {
+    const uSym = refTrade?.underlying_symbol || 'TECHM';
+    const pSym = refTrade?.symbol || 'TECHM24JAN3150PE';
+    if (refTrade?.minute_candles && refTrade.minute_candles.length > 0) {
+      const headers = [
+        'Timestamp',
+        'Minute_Candle',
+        'Underlying_Stock',
+        'Spot_LTP',
+        'Spot_Bid',
+        'Spot_Ask',
+        'Traded_PE_Contract',
+        'PE_LTP',
+        'PE_Bid',
+        'PE_Ask',
+        'PE_Bid_Ask_Spread',
+        'Bar_Volume_Slice',
+        'Aggressor_Side'
+      ].join(',');
+      const rows = refTrade.minute_candles
+        .flatMap(c => buildCandleTicks(c))
+        .map(t =>
+          [
+            t.time,
+            t.minute,
+            uSym,
+            t.spot_ltp.toFixed(2),
+            t.spot_bid.toFixed(2),
+            t.spot_ask.toFixed(2),
+            pSym,
+            t.put_ltp.toFixed(2),
+            t.put_bid.toFixed(2),
+            t.put_ask.toFixed(2),
+            t.spread.toFixed(2),
+            t.volume,
+            t.aggressor
+          ].join(',')
+        );
+      return `${headers}\n${rows.join('\n')}`;
+    }
+    const sScale = refTrade?.underlying_open ? refTrade.underlying_open / 1301.5 : 1;
+    const pScale = refTrade?.entry_price ? refTrade.entry_price / 162.97 : 1;
+    return generateTicksCsv(uSym, pSym, sScale, pScale);
+  };
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col relative font-sans">
@@ -941,6 +1022,17 @@ export default function App() {
           >
             <Zap className="w-4 h-4 text-emerald-400" />
             <span>Date Range Fetcher</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('breakout')}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'breakout'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <TrendingUp className="w-4 h-4 text-emerald-400" />
+            <span>Breakout Scanner</span>
           </button>
           <button
             onClick={() => setActiveTab('matrix')}
@@ -1022,7 +1114,8 @@ export default function App() {
         </aside>
 
         {/* Content Area */}
-        <main className="flex-1 p-6 overflow-y-auto">
+        <main className="flex-1 p-0 overflow-y-auto flex flex-col">
+          {activeTab === 'breakout' && <BreakoutScannerTab sessionToken={liveSessionToken} />}
           {/* Targeted Date Range Fetcher Tab */}
           {activeTab === 'runner' && (
             <div className="max-w-3xl mx-auto space-y-6">
@@ -1260,13 +1353,11 @@ export default function App() {
                       const refTrade = trades[0];
                       const uSym = refTrade?.underlying_symbol || "TECHM";
                       const pSym = refTrade?.symbol || "TECHM24JAN3150PE";
-                      const sScale = refTrade?.underlying_open ? refTrade.underlying_open / 1280 : 1;
-                      const pScale = refTrade?.entry_price ? refTrade.entry_price / 162.97 : 1;
-                      const csvContent = "data:text/csv;charset=utf-8," + generateCandlesCsv(uSym, pSym, sScale, pScale, simulationResult.wait_minutes || waitMinutes);
-                      const encodedUri = encodeURI(csvContent);
+                      const exportMins = refTrade?.minute_candles?.length ? 45 : (simulationResult.wait_minutes || waitMinutes);
+                      const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(buildTradeCandlesCsv(refTrade, exportMins));
                       const link = document.createElement("a");
-                      link.setAttribute("href", encodedUri);
-                      link.setAttribute("download", `${uSym}_and_${pSym}_1min_candles_${simulationResult.wait_minutes || waitMinutes}m.csv`);
+                      link.setAttribute("href", csvContent);
+                      link.setAttribute("download", `${uSym}_and_${pSym}_1min_candles_${refTrade?.Date || simulationResult.start_date}.csv`);
                       document.body.appendChild(link);
                       link.click();
                       document.body.removeChild(link);
@@ -1565,8 +1656,8 @@ export default function App() {
                       {isPlaying ? 'Pause Replay' : 'Start Replay'}
                     </button>
                     <button
-                      onClick={() => setCurrentCandleIndex(prev => Math.min(targeted45MinCandles.length - 1, prev + 1))}
-                      disabled={currentCandleIndex >= targeted45MinCandles.length - 1}
+                      onClick={() => setCurrentCandleIndex(prev => Math.min(activeReplayCandles.length - 1, prev + 1))}
+                      disabled={currentCandleIndex >= activeReplayCandles.length - 1}
                       className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
                     >
                       <SkipForward className="w-3.5 h-3.5" />
@@ -1596,7 +1687,7 @@ export default function App() {
                       09:16 Entry
                     </button>
                     <button
-                      onClick={() => { setIsPlaying(false); setCurrentCandleIndex(Math.min(targeted45MinCandles.length - 1, waitMinutes)); }}
+                      onClick={() => { setIsPlaying(false); setCurrentCandleIndex(Math.min(activeReplayCandles.length - 1, waitMinutes)); }}
                       className={`px-2.5 py-1 rounded-lg font-mono transition ${currentCandleIndex === waitMinutes ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50 font-bold' : 'bg-slate-950 text-amber-400/80 border border-amber-500/20 hover:text-amber-300'}`}
                     >
                       Configured {waitMinutes}m ({formatExitTimeFromWaitMinutes(waitMinutes).slice(0, 5)})
@@ -1638,7 +1729,7 @@ export default function App() {
                   <input
                     type="range"
                     min={0}
-                    max={targeted45MinCandles.length - 1}
+                    max={activeReplayCandles.length - 1}
                     value={currentCandleIndex}
                     onChange={(e) => { setIsPlaying(false); setCurrentCandleIndex(Number(e.target.value)); }}
                     className="w-full accent-emerald-500 cursor-pointer h-2 bg-slate-950 rounded-lg appearance-none"
@@ -1758,7 +1849,19 @@ export default function App() {
                     </div>
 
                     <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
-                      <span>Put Delta Return: <strong className={activeCandle?.put_close >= 162.97 ? "text-emerald-400" : "text-rose-400"}>{activeCandle?.put_close >= 162.97 ? "+" : ""}{(((activeCandle?.put_close - 162.97) / 162.97) * 100).toFixed(2)}% vs Entry</strong></span>
+                      {(() => {
+                        const baseEntry = replaySourceTrade?.entry_price || activeReplayCandles[1]?.put_close || 162.97;
+                        const pctDelta = baseEntry > 0 ? ((activeCandle?.put_close - baseEntry) / baseEntry) * 100 : 0;
+                        return (
+                          <span>
+                            Put Delta Return:{' '}
+                            <strong className={activeCandle?.put_close >= baseEntry ? 'text-emerald-400' : 'text-rose-400'}>
+                              {pctDelta >= 0 ? '+' : ''}
+                              {pctDelta.toFixed(2)}% vs Entry (₹{baseEntry.toFixed(2)})
+                            </strong>
+                          </span>
+                        );
+                      })()}
                       <span>Exit Zone: <strong className="text-white">{currentCandleIndex <= 15 ? 'Phase 1 (15m Scalp)' : currentCandleIndex <= 30 ? 'Phase 2 (Extension Peak)' : 'Phase 3 (Theta Decay)'}</strong></span>
                     </div>
                   </div>
@@ -1833,12 +1936,10 @@ export default function App() {
                         </button>
                         <button
                           onClick={() => {
-                            const refTrade = selectedTrade || filteredTrades[0];
+                            const refTrade = replaySourceTrade;
                             const uSym = refTrade?.underlying_symbol || "TECHM";
                             const pSym = refTrade?.symbol || "TECHM24JAN3150PE";
-                            const sScale = refTrade?.underlying_open ? refTrade.underlying_open / 1301.5 : 1;
-                            const pScale = refTrade?.entry_price ? refTrade.entry_price / 162.97 : 1;
-                            const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(generateCandlesCsv(uSym, pSym, sScale, pScale, 45));
+                            const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(buildTradeCandlesCsv(refTrade, 45));
                             const link = document.createElement("a");
                             link.setAttribute("href", csvContent);
                             link.setAttribute("download", `${uSym}_${pSym}_1min_candles_stock_and_pe.csv`);
@@ -1853,12 +1954,10 @@ export default function App() {
                         </button>
                         <button
                           onClick={() => {
-                            const refTrade = selectedTrade || filteredTrades[0];
+                            const refTrade = replaySourceTrade;
                             const uSym = refTrade?.underlying_symbol || "TECHM";
                             const pSym = refTrade?.symbol || "TECHM24JAN3150PE";
-                            const sScale = refTrade?.underlying_open ? refTrade.underlying_open / 1301.5 : 1;
-                            const pScale = refTrade?.entry_price ? refTrade.entry_price / 162.97 : 1;
-                            const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(generateTicksCsv(uSym, pSym, sScale, pScale));
+                            const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(buildTradeTicksCsv(refTrade));
                             const link = document.createElement("a");
                             link.setAttribute("href", csvContent);
                             link.setAttribute("download", `${uSym}_${pSym}_tick_by_tick_stock_and_pe.csv`);
@@ -1923,10 +2022,26 @@ export default function App() {
                 <div className="space-y-6">
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                     {TIMING_STRATEGIES.map((strat) => {
-                      const exitPrice = strat.id === '15m' ? 160.45 : strat.id === '30m' ? 174.20 : 162.20;
-                      const entryPrice = 162.97;
-                      const grossPnl = (exitPrice - entryPrice) * 600; // using TechM lot size 600
-                      const netPnl = grossPnl - 40;
+                      const entryPrice = replaySourceTrade?.entry_price || 162.97;
+                      const exitPrice = replaySourceTrade
+                        ? strat.id === '15m'
+                          ? replaySourceTrade.exit_0930_price
+                          : strat.id === '30m'
+                          ? replaySourceTrade.exit_0945_price
+                          : replaySourceTrade.exit_1000_price
+                        : strat.id === '15m'
+                        ? 160.45
+                        : strat.id === '30m'
+                        ? 174.20
+                        : 162.20;
+                      const lotQty = replaySourceTrade?.quantity || 600;
+                      const netPnl = replaySourceTrade
+                        ? strat.id === '15m'
+                          ? replaySourceTrade.exit_0930_pnl
+                          : strat.id === '30m'
+                          ? replaySourceTrade.exit_0945_pnl
+                          : replaySourceTrade.exit_1000_pnl
+                        : (exitPrice - entryPrice) * lotQty - 40;
 
                       return (
                         <div key={strat.id} className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 space-y-4">
@@ -2027,7 +2142,7 @@ export default function App() {
                 }}
                 waitMinutes={waitMinutes}
                 selectedRanks={selectedRanks}
-                stockLotSizes={stockLotSizes}
+                stockLotSizes={effectiveLotSizes}
               />
             </div>
           )}
@@ -2302,7 +2417,7 @@ export default function App() {
               {/* Interactive Position Sizing & Maximum Risk Calculator Widget */}
               {(() => {
                 const currentStockDetail = stockDefaults[calcSelectedStock] || stockDefaults["TECHM"];
-                const currentStockLot = currentStockDetail.lot;
+                const currentStockLot = effectiveLotSizes[calcSelectedStock] || currentStockDetail.lot;
                 const maxRupeeRiskAllowed = (calcCapital * calcRiskPct) / 100;
                 const rupeeRiskPerShare = calcOptionPremium * (calcStopLossPct / 100);
                 const rupeeRiskPerLot = rupeeRiskPerShare * currentStockLot;
@@ -2487,7 +2602,10 @@ export default function App() {
                             Target Stock & ATM Strike
                           </label>
                           <span className="text-xs font-mono text-emerald-400 font-semibold">
-                            Lot Size: {currentStockLot}
+                            Lot Size: {currentStockLot}{' '}
+                            {liveScripMasterLots[calcSelectedStock]
+                              ? `(ScripMaster${scripMasterMeta.dateStr ? ` ${scripMasterMeta.dateStr}` : ''})`
+                              : '(Baseline)'}
                           </span>
                         </div>
 
@@ -2501,7 +2619,7 @@ export default function App() {
                             >
                               {Object.keys(stockDefaults).map((sym) => (
                                 <option key={sym} value={sym}>
-                                  {sym} ({stockDefaults[sym].lot}/lot)
+                                  {sym} ({effectiveLotSizes[sym] || stockDefaults[sym].lot}/lot)
                                 </option>
                               ))}
                             </select>
@@ -2766,6 +2884,18 @@ export default function App() {
                     Every API call, MStock quote/candle response, backtest, matrix run, paper trade, and CSV export is logged with sensitive credentials automatically redacted. Set <code className="text-cyan-300 font-mono">APP_LOG_PATH</code> (for example <code className="text-cyan-300 font-mono">D:\MStockLogs\mstock-app.log</code> on Windows to save C: drive space) and <code className="text-cyan-300 font-mono">APP_LOG_MAX_MB</code> in <code className="text-cyan-300 font-mono">.env</code> or under <strong>Configuration → Application Action Logger &amp; Disk Storage Path</strong>.
                   </p>
                 </div>
+
+                <div className="space-y-3">
+                  <h3 className="font-bold text-white text-base border-b border-slate-800 pb-2">8. NSE Intraday Breakout Detection Strategy (Nifty 500 · Breakout Scanner Tab)</h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Open the <strong>Breakout Scanner</strong> tab for the causal 1-minute NSE equity intraday breakout detection engine across the Nifty 500 universe:
+                  </p>
+                  <ul className="list-disc pl-5 space-y-1.5 text-xs text-slate-400">
+                    <li><strong>4 Signal States &amp; Top 20 Focus:</strong> Ranks candidates into <strong>Confirmed Breakouts</strong>, <strong>Pre-Breakout Stocks</strong> (forming tight ranges near resistance), and <strong>Failed Breakouts</strong> (false-break traps). Toggle <strong>Top 20 Only</strong> or inspect all scanned candidates.</li>
+                    <li><strong>10 Indicators &amp; 0–100 Explainable Score:</strong> Combines Opening Range (ORB 15m/30m), Rolling High, VWAP + 2σ Band, RVOL, Volume Spike, ATR Compression, Consolidation Tightness, EMA 20/50 Alignment, Relative Strength vs Nifty, and Bid-Ask Imbalance (auto-renormalizes weights when L2 book data is absent).</li>
+                    <li><strong>Causal Historical Backtesting &amp; Paper Blotter:</strong> Evaluates candle-by-candle with zero look-ahead bias, Indian intraday statutory charges (STT, Stamp Duty, Exchange, SEBI, GST, DP), Morning/Midday/Afternoon buckets, 70/30 In-Sample vs Out-of-Sample validation, and live read-only Paper Trading with MFE/MAE tracking.</li>
+                  </ul>
+                </div>
               </div>
             </div>
           )}
@@ -2775,8 +2905,9 @@ export default function App() {
             <div className="max-w-6xl mx-auto">
               <HistoricMatrixTab
                 isLiveConfigured={isLiveConfigured}
+                sessionToken={liveSessionToken}
                 clientCode={clientCode}
-                stockLotSizes={stockLotSizes}
+                stockLotSizes={effectiveLotSizes}
                 historicalGains={historicalGains}
                 stockSpotDefaults={stockDefaults}
                 onApplyCombination={(mins, ranks) => {
@@ -2831,9 +2962,7 @@ export default function App() {
               <button
                 onClick={() => {
                   const uSym = selectedTrade.underlying_symbol || selectedTrade.symbol.split(/24|25|26/)[0];
-                  const sScale = selectedTrade.underlying_open ? selectedTrade.underlying_open / 1301.5 : 1;
-                  const pScale = selectedTrade.entry_price ? selectedTrade.entry_price / 162.97 : 1;
-                  const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(generateCandlesCsv(uSym, selectedTrade.symbol, sScale, pScale, 45));
+                  const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(buildTradeCandlesCsv(selectedTrade, 45));
                   const link = document.createElement("a");
                   link.setAttribute("href", csvContent);
                   link.setAttribute("download", `${selectedTrade.Date}_${uSym}_${selectedTrade.symbol}_candles.csv`);
@@ -2866,6 +2995,12 @@ export default function App() {
                   <span>Stock: <strong className="text-white">{selectedTrade.underlying_symbol || selectedTrade.symbol.split(/24|25|26/)[0]}</strong> | PrevClose: <strong className="text-slate-200">₹{(selectedTrade.underlying_prev_close ?? 0).toFixed(2)}</strong> → Open: <strong className="text-emerald-300">₹{(selectedTrade.underlying_open ?? 0).toFixed(2)}</strong></span>
                   <span className="text-amber-400 font-semibold">Rank #{selectedTrade.gainer_rank || 1} in Nifty 50</span>
                 </div>
+                {selectedTrade.ltp_verification?.verified && (
+                  <div className="bg-emerald-950/30 p-2.5 rounded-xl font-mono text-[11px] text-emerald-300 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2">
+                    <span>MStock LTP Sanity Check Passed: Live Spot LTP <strong>₹{selectedTrade.ltp_verification.current_spot_ltp.toFixed(2)}</strong> (Dev: {selectedTrade.ltp_verification.deviation_pct}%)</span>
+                    <span>Strike ₹{selectedTrade.ltp_verification.strike_price} · ScripMaster Lot: <strong>{selectedTrade.ltp_verification.scrip_master_lot_size}</strong></span>
+                  </div>
+                )}
               </div>
 
               {/* Part 2: Why Put Traded at This Price */}

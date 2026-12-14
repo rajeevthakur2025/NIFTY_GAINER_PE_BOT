@@ -100,6 +100,21 @@ The Replay Simulator provides a dedicated **Tick-by-Tick Feed Drawer**:
 
 ---
 
+## ⚡ Using the NSE Intraday Breakout Scanner (`Breakout Scanner` Tab)
+
+1. **Live Scanner & Top 20 Focus**:
+   - Open the **Breakout Scanner** tab and click **Scan Market** (or enable **Auto-Poll 1m**) to evaluate Nifty 500 breakout candidates.
+   - Use the **Top 20** toggle and category filters (**All**, **Confirmed**, **Pre-Breakout**, **Failed**) to inspect **Price / VWAP**, **Breakout Level**, **RVOL**, **RS vs Nifty**, **Signal Time**, and the **0–100 Breakout Score**.
+   - Click any row to expand the **Explainable Score Breakdown** (10 indicator metrics + active weight renormalization) and configure custom weights in the **Scoring Config** drawer.
+2. **Historical Backtest & In-Sample / Out-of-Sample Check**:
+   - Switch to the **Historical Backtest** sub-view, configure **Days**, **Min Score**, **Stop-Loss Mode** (`Fixed %`, `Trailing Stop`, or `Candle Low`), **Target %**, and **Position Capital**, then click **Run Backtest**.
+   - Review net metrics after Indian statutory charges, **Time-of-Day performance** (Morning / Midday / Afternoon), **70/30 In-Sample vs Out-of-Sample** comparison, and click **Export Backtest CSV** to download the full execution blotter.
+3. **Read-Only Paper Trading Blotter**:
+   - Click **Buy Paper** on any candidate (or allow auto-entry for score ≥ 65 breakouts) to track open positions with live **Unrealized P&L**, **MFE/MAE**, and **SL/Target** triggers.
+   - Use **Square Off** to close an active trade or double-click **Reset Blotter** to clear paper trades. Real broker orders remain permanently blocked (`HTTP 403`).
+
+---
+
 ## 🚀 Running the Web Application
 
 ```bash

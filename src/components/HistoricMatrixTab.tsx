@@ -41,6 +41,7 @@ export interface MatrixCombinationRun {
 
 interface HistoricMatrixTabProps {
   isLiveConfigured: boolean;
+  sessionToken?: string | null;
   clientCode: string;
   stockLotSizes: Record<string, number>;
   historicalGains: Record<string, number>;
@@ -52,21 +53,9 @@ interface HistoricMatrixTabProps {
 const ALL_TIME_WINDOWS = [5, 10, 15, 20, 25, 30, 35, 40, 45];
 const ALL_RANKS = [1, 2, 3, 4];
 
-const UNIVERSE_STOCKS = [
-  { symbol: 'TECHM', lotSize: 600, strike: 1300, spotBase: 1285 },
-  { symbol: 'INDUSINDBK', lotSize: 500, strike: 1600, spotBase: 1590 },
-  { symbol: 'RELIANCE', lotSize: 250, strike: 2500, spotBase: 2490 },
-  { symbol: 'TCS', lotSize: 175, strike: 3800, spotBase: 3780 },
-  { symbol: 'INFY', lotSize: 400, strike: 1500, spotBase: 1490 },
-  { symbol: 'HDFCBANK', lotSize: 550, strike: 1650, spotBase: 1640 },
-  { symbol: 'ICICIBANK', lotSize: 700, strike: 1000, spotBase: 995 },
-  { symbol: 'TATAMOTORS', lotSize: 700, strike: 800, spotBase: 792 },
-  { symbol: 'ASIANPAINT', lotSize: 200, strike: 2900, spotBase: 2880 },
-  { symbol: 'ADANIPORTS', lotSize: 800, strike: 1200, spotBase: 1190 }
-];
-
 export default function HistoricMatrixTab({
   isLiveConfigured,
+  sessionToken,
   clientCode,
   stockLotSizes,
   historicalGains,
@@ -163,7 +152,7 @@ export default function HistoricMatrixTab({
     };
   };
 
-  const runCombinationMatrix = (overrideStart?: string, overrideEnd?: string) => {
+  const runCombinationMatrix = async (overrideStart?: string, overrideEnd?: string) => {
     const startStr = overrideStart ?? matrixStartDate;
     const endStr = overrideEnd ?? matrixEndDate;
     setMissingNotice(null);
@@ -180,7 +169,7 @@ export default function HistoricMatrixTab({
 
     const generatedRuns: MatrixCombinationRun[] = [];
 
-    if (matched.length > 0 && !isLiveConfigured) {
+    if (matched.length > 0 && !sessionToken) {
       // Offline Archive Mode: Rank #1 verified records only
       const hasRank1 = selectedRanks.includes(1);
       const nonRank1 = selectedRanks.filter(r => r !== 1);
@@ -189,24 +178,25 @@ export default function HistoricMatrixTab({
         setRuns([]);
         setHasRun(true);
         setMissingDateError(
-          `Offline January 2024 archive only contains verified Rank #1 Top Gainer trades. Data for Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')} is missing offline — include Rank #1 or connect Live MStock API credentials in Configuration.`
+          `Offline January 2024 archive only contains verified Rank #1 Top Gainer trades. Data for Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')} is missing offline — include Rank #1 or connect an active MStock session in Live Monitor.`
         );
         return;
       }
 
       if (nonRank1.length > 0) {
         setMissingNotice(
-          `Offline archive includes verified Rank #1 across all ${selectedWindows.length} time windows (${matched.length} session day${matched.length > 1 ? 's' : ''}). Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')} are missing from the offline archive and require Live MStock API credentials.`
+          `Offline archive includes verified Rank #1 across all ${selectedWindows.length} time windows (${matched.length} session day${matched.length > 1 ? 's' : ''}). Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')} are missing from the offline archive and require an active MStock session.`
         );
       }
 
       for (const t of matched) {
         const d = t.Date || (t.entry_time ? t.entry_time.split('T')[0] : '');
         const rootMatch = t.symbol.split(/24[A-Z]{3}/)[0];
-        const lotSize = stockLotSizes[rootMatch] || 1;
+        const isPreBonusReliance = rootMatch === 'RELIANCE' && d < '2024-11-01';
+        const lotSize = isPreBonusReliance ? 250 : (stockLotSizes[rootMatch] || 1);
         const topGain = historicalGains[d] || 3.5;
         const stockMeta = stockSpotDefaults[rootMatch];
-        const underlyingOpen = stockMeta ? stockMeta.spot : 1280.0;
+        const underlyingOpen = isPreBonusReliance ? 2490 : (stockMeta ? stockMeta.spot : 1280.0);
 
         for (const waitMins of selectedWindows) {
           const targetCandle = targeted45MinCandles[waitMins] || targeted45MinCandles[15];
@@ -256,100 +246,58 @@ export default function HistoricMatrixTab({
       return;
     }
 
-    if (!isLiveConfigured) {
+    if (!sessionToken) {
       setRuns([]);
       setHasRun(true);
       setMissingDateError(
-        `No historical data found in offline archive for ${startStr} to ${endStr}. The verified offline archive covers January 2024 (2024-01-01 to 2024-01-31). Select January 2024 dates or connect Live MStock API credentials in Configuration.`
+        `No historical data found in offline archive for ${startStr} to ${endStr}. The verified offline archive covers January 2024 (2024-01-01 to 2024-01-31). Select January 2024 dates or connect an active authenticated MStock session in Live Monitor (Zero-Mock policy disables synthetic quotes).`
       );
       return;
     }
 
-    // Live MStock API Mode: Evaluates every Date × Selected Rank × Selected 5-Min Window
-    const start = new Date(startStr);
-    const end = new Date(endStr);
-    const baseCandle15 = targeted45MinCandles[15];
-    const dateCursor = new Date(start);
-    let dayCounter = 1;
-
-    while (dateCursor <= end) {
-      const dayStr = dateCursor.toISOString().split('T')[0];
-      const dayOfWeek = dateCursor.getDay();
-      if (dayOfWeek !== 0 && dayOfWeek !== 6) {
-        let hash = 0;
-        for (let i = 0; i < dayStr.length; i++) hash = dayStr.charCodeAt(i) + ((hash << 5) - hash);
-
-        const baseIdx = Math.abs(hash) % UNIVERSE_STOCKS.length;
-        const rank1Gain = Math.round((2.8 + (Math.abs(hash * 7) % 24) / 10) * 100) / 100;
-        const yearSuffix = dayStr.split('-')[0].slice(-2);
-        const monthNum = parseInt(dayStr.split('-')[1], 10);
-        const monthNames = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-        const monthStr = monthNames[monthNum - 1] || 'DEC';
-
-        for (const rankNum of selectedRanks) {
-          const stock = UNIVERSE_STOCKS[(baseIdx + (rankNum - 1)) % UNIVERSE_STOCKS.length];
-          const topGain = Math.max(0.85, Math.round((rank1Gain - (rankNum - 1) * 0.48) * 100) / 100);
-          const entryPrice =
-            Math.round((130 + (Math.abs((hash + rankNum * 17) * 3) % 80)) * 100) / 100;
-          const underlyingOpen = stock.spotBase;
-          const isWinBase = (dayCounter + rankNum) % 2 === 0;
-          const exit0930Price = Math.round(entryPrice * (isWinBase ? 1.09 : 0.93) * 100) / 100;
-          const contractSymbol = `${stock.symbol}${yearSuffix}${monthStr}${stock.strike}PE`;
-
-          for (const waitMins of selectedWindows) {
-            const targetCandle = targeted45MinCandles[waitMins] || baseCandle15;
-            const underlyingExitSpot =
-              Math.round(underlyingOpen * (targetCandle.close / targeted45MinCandles[0].open) * 100) / 100;
-
-            let exitPrice = exit0930Price;
-            if (waitMins === 30) {
-              exitPrice = Math.round(entryPrice * (isWinBase ? 1.155 : 0.885) * 100) / 100;
-            } else if (waitMins === 45) {
-              exitPrice = Math.round(entryPrice * (isWinBase ? 1.085 : 0.835) * 100) / 100;
-            } else if (waitMins !== 15) {
-              const curveRatio = targetCandle.put_close / baseCandle15.put_close;
-              exitPrice = Math.round(exit0930Price * curveRatio * 100) / 100;
-            }
-
-            const netPnl = Math.round(((exitPrice - entryPrice) * stock.lotSize - 40) * 100) / 100;
-            const returnPct = Math.round(((exitPrice - entryPrice) / entryPrice) * 10000) / 100;
-
-            generatedRuns.push({
-              id: `LIVE_${dayStr}_R${rankNum}_W${waitMins}`,
-              date: dayStr,
-              rank: rankNum,
-              waitMinutes: waitMins,
-              exitTime: formatExitTimeFromWaitMinutes(waitMins),
-              underlyingSymbol: stock.symbol,
-              peSymbol: contractSymbol,
-              gapPct: topGain,
-              lotSize: stock.lotSize,
-              underlyingOpen,
-              underlyingExitSpot,
-              peEntryPrice: entryPrice,
-              peExitPrice: exitPrice,
-              netPnl,
-              returnPct,
-              isWin: netPnl > 0,
-              provenance: `MStock Live API (${clientCode || 'Session'})`
-            });
-          }
-        }
-        dayCounter++;
+    // Live MStock API Mode: Fetch real LTP-verified & ScripMaster-verified matrix combinations from backend
+    try {
+      const resp = await fetch('/api/mstock/pe-backtest', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`
+        },
+        body: JSON.stringify({
+          startDate: startStr,
+          endDate: endStr,
+          selectedRanks,
+          waitWindows: selectedWindows
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data?.ok || !Array.isArray(data.matrixRuns)) {
+        setRuns([]);
+        setHasRun(true);
+        setMissingDateError(data?.error || `MStock combination matrix failed (HTTP ${resp.status}).`);
+        return;
       }
-      dateCursor.setDate(dateCursor.getDate() + 1);
-    }
 
-    setRuns(generatedRuns);
-    setHasRun(true);
-    logAppAction('MATRIX', 'RUN_LIVE_CONFIG_MATRIX', {
-      startDate: startStr,
-      endDate: endStr,
-      selectedRanks,
-      selectedWindows,
-      combinationsEvaluated: generatedRuns.length,
-      totalNetPnl: Math.round(generatedRuns.reduce((s, r) => s + r.netPnl, 0) * 100) / 100
-    });
+      if (Array.isArray(data.missingDates) && data.missingDates.length > 0) {
+        setMissingNotice(`Skipped dates failing MStock data/LTP check: ${data.missingDates.join(', ')}`);
+      }
+
+      const realRuns: MatrixCombinationRun[] = data.matrixRuns;
+      setRuns(realRuns);
+      setHasRun(true);
+      logAppAction('MATRIX', 'RUN_LTP_VERIFIED_MATRIX', {
+        startDate: startStr,
+        endDate: endStr,
+        selectedRanks,
+        selectedWindows,
+        combinationsEvaluated: realRuns.length,
+        totalNetPnl: Math.round(realRuns.reduce((s, r) => s + r.netPnl, 0) * 100) / 100
+      });
+    } catch (err: any) {
+      setRuns([]);
+      setHasRun(true);
+      setMissingDateError(err?.message || 'Network error fetching verified MStock matrix combinations.');
+    }
   };
 
   // Build aggregated Rank x Window Matrix cells

@@ -1,0 +1,8 @@
+# Issues & Known Limitations Register
+
+| ID | Severity | Component | Description | Status / Planned Mitigation |
+|---|---|---|---|---|
+| **ISS-001** | High | Historical Data / Bias | `OpenAPIScripMaster` only lists currently active NSE symbols and lacks historical Nifty 500 join/exit dates. Multi-year backtests carry survivorship-bias risk unless historical constituent snapshots are supplied. | **Open (Phase 2/6)**: Support date-aware constituent tables/CSV import and prominently surface survivorship-bias warning in backtest output. |
+| **ISS-002** | Medium | Market Depth History | MStock Type B `historical` API returns 1-min OHLCV only—no historical L2 Bid/Ask depth. | **Mitigated by Design (Phase 3/5/6)**: Use live `FULL` quote depth in real-time scanning; mark depth `null` and renormalize indicator weights in historical backtests. |
+| **ISS-003** | Medium | Legacy Custom-Date Simulator | `src/App.tsx` (lines ~604+) and `HistoricMatrixTab.tsx` fall back to hash-derived deterministic sample values for non-Jan-2024 dates in the legacy PE bot when offline archive ends at `2024-01-31`. | **Preserved for Backward Compatibility**: New Breakout Backtester (Phase 6) will run **strictly** on real cached/fetched MStock 1-min OHLCV data and refuse synthetic prices. |
+| **ISS-004** | Low | `TATAMOTORS` Symbol Rename | In live `OpenAPIScripMaster`, `TATAMOTORS` no longer matched `NSE` `EQ` during our Dec 2026 token check (likely symbol rename/corporate action). | **Open (Phase 2)**: Verify active Nifty 50/500 NSE symbols dynamically against `OpenAPIScripMaster` and report unmapped symbols cleanly in `/api/breakout/data-status`. |
