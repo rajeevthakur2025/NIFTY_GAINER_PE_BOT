@@ -41,6 +41,7 @@ import HistoricMatrixTab from './components/HistoricMatrixTab';
 import LivePaperMonitorTab from './components/LivePaperMonitorTab';
 import BreakoutScannerTab from './components/BreakoutScannerTab';
 import MarketDatabaseTab from './components/MarketDatabaseTab';
+import StockShortBacktestTab from './components/StockShortBacktestTab';
 import { logAppAction } from './utils/appLogger';
 import {
   targeted45MinCandles,
@@ -212,7 +213,7 @@ const historicalGains: Record<string, number> = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'matrix' | 'backtest' | 'replay' | 'verification' | 'live' | 'database' | 'config' | 'guide'>('runner');
+  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'backtest' | 'replay' | 'verification' | 'live' | 'database' | 'config' | 'guide'>('runner');
   
   // Date Range State
   const [startDate, setStartDate] = useState('2026-12-01');
@@ -245,6 +246,7 @@ export default function App() {
     return [1];
   });
   const [strategySaveMessage, setStrategySaveMessage] = useState<string | null>(null);
+  const [stockUniverse, setStockUniverse] = useState<'NIFTY_50' | 'SENSEX_30' | 'SENSEX_NON_COMMON' | 'COMBINED'>('NIFTY_50');
 
   const toggleRank = (rank: number) => {
     setSelectedRanks(prev => {
@@ -746,7 +748,8 @@ export default function App() {
               waitMinutes: activeWait,
               selectedRanks,
               initialCapital,
-              selectedTimingMode
+              selectedTimingMode,
+              universe: stockUniverse
             })
           });
           const data = await resp.json();
@@ -1038,6 +1041,17 @@ export default function App() {
             <span>Breakout Scanner</span>
           </button>
           <button
+            onClick={() => setActiveTab('stockShort')}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'stockShort'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <TrendingDown className="w-4 h-4 text-amber-400" />
+            <span>Stock Short (PE Proxy)</span>
+          </button>
+          <button
             onClick={() => setActiveTab('matrix')}
             className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
               activeTab === 'matrix'
@@ -1195,6 +1209,33 @@ export default function App() {
                       value={isLiveConfigured ? `MStock Live API Feed (${clientCode || 'Connected'})` : "Verified MStock January 2024 Archive"}
                       className={`w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-sm font-mono ${isLiveConfigured ? 'text-emerald-400 font-bold' : 'text-amber-400'}`}
                     />
+                  </div>
+                </div>
+
+                <div className="space-y-2 pt-2 border-t border-slate-800/80">
+                  <label className="text-xs font-semibold text-slate-300 block">
+                    Stock Universe (Nifty 50 &amp; BSE Sensex 30 — includes non-common stocks like ETERNAL, INDIGO)
+                  </label>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                    {[
+                      { id: 'NIFTY_50', label: 'Nifty 50 (50)' },
+                      { id: 'SENSEX_30', label: 'Sensex 30 (30)' },
+                      { id: 'SENSEX_NON_COMMON', label: 'Sensex Non-Common' },
+                      { id: 'COMBINED', label: 'Nifty 50 + Sensex 30' }
+                    ].map(u => (
+                      <button
+                        key={u.id}
+                        type="button"
+                        onClick={() => setStockUniverse(u.id as any)}
+                        className={`px-3 py-2 rounded-xl text-xs font-semibold border transition text-left ${
+                          stockUniverse === u.id
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                            : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        {u.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -2938,6 +2979,15 @@ export default function App() {
           {/* Portable SQLite Market Candle DB Tab */}
           {activeTab === 'database' && (
             <MarketDatabaseTab
+              sessionToken={liveSessionToken || ''}
+              isLiveConfigured={isLiveConfigured}
+              onGoToConfig={() => setActiveTab('config')}
+            />
+          )}
+
+          {/* Equity Stock Short / PE Proxy Tab */}
+          {activeTab === 'stockShort' && (
+            <StockShortBacktestTab
               sessionToken={liveSessionToken || ''}
               isLiveConfigured={isLiveConfigured}
               onGoToConfig={() => setActiveTab('config')}
