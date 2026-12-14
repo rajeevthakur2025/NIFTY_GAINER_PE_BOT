@@ -6,7 +6,7 @@ const CACHE_DIR = path.resolve(process.cwd(), 'cache', 'candles');
 export function getCachedCandlesPath(exchange: string, token: string, dateStr: string): string {
   const safeExch = exchange.toUpperCase().replace(/[^A-Z0-9]/g, '');
   const safeToken = token.replace(/[^0-9]/g, '');
-  const safeDate = dateStr.replace(/[^0-9-]/g, '');
+  const safeDate = dateStr.replace(/[^A-Za-z0-9_-]/g, '');
   return path.join(CACHE_DIR, safeExch, safeToken, `${safeDate}.json`);
 }
 

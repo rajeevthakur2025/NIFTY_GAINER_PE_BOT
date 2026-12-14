@@ -375,10 +375,11 @@ export default function App() {
 
   const isLiveConfigured = Boolean(liveSessionToken || serverEnvConfigured || apiKey || clientCode || password || totpSecret);
 
-  // Load persisted results from localStorage on mount (v3 drops pre-fix stale RELIANCE 2490/250 results)
+  // Load persisted results from localStorage on mount (v4 drops pre-fix stale/un-candled runs)
   useEffect(() => {
     localStorage.removeItem('nifty_bot_last_result_v2');
-    const saved = localStorage.getItem('nifty_bot_last_result_v3');
+    localStorage.removeItem('nifty_bot_last_result_v3');
+    const saved = localStorage.getItem('nifty_bot_last_result_v4');
     if (saved) {
       try {
         setSimulationResult(JSON.parse(saved));
@@ -391,7 +392,7 @@ export default function App() {
   // Save results to localStorage whenever simulationResult updates
   useEffect(() => {
     if (simulationResult) {
-      localStorage.setItem('nifty_bot_last_result_v3', JSON.stringify(simulationResult));
+      localStorage.setItem('nifty_bot_last_result_v4', JSON.stringify(simulationResult));
     }
   }, [simulationResult]);
 
@@ -1303,6 +1304,7 @@ export default function App() {
                       const csvRows = [
                         "TradeID,Date,GainerRank,UnderlyingStock,UnderlyingPrevClose,UnderlyingOpen,OpeningGapPct,UnderlyingSpot_0916,UnderlyingSpot_Exit,PE_ContractSymbol,LotSize,PE_EntryPrice_0916,PE_ExitPrice_Active,ConfiguredWaitMinutes,ConfiguredExitTime,Exit_0930_Price,Exit_0930_PNL,Exit_0945_Price,Exit_0945_PNL,Exit_1000_Price,Exit_1000_PNL,ActiveNetPNL,DataProvenance,SelectionReason,EntryReason,ExitReason"
                       ];
+                      const escCsv = (val: unknown) => `"${String(val ?? '').replace(/"/g, '""')}"`;
                       for (const t of trades) {
                         const { exitPrice, pnl, exitTime } = getTradeActiveMetrics(t, selectedTimingMode);
                         csvRows.push([
@@ -1328,16 +1330,15 @@ export default function App() {
                           t.exit_1000_price.toFixed(2),
                           t.exit_1000_pnl.toFixed(2),
                           pnl.toFixed(2),
-                          `"${t.data_provenance || 'Verified Archive'}"`,
-                          `"${t.selection_reason || ''}"`,
-                          `"${t.entry_reason || ''}"`,
-                          `"${t.exit_reason || ''}"`
+                          escCsv(t.data_provenance || 'Verified Archive'),
+                          escCsv(t.selection_reason || ''),
+                          escCsv(t.entry_reason || ''),
+                          escCsv(t.exit_reason || '')
                         ].join(","));
                       }
-                      const csvContent = "data:text/csv;charset=utf-8," + csvRows.join("\n");
-                      const encodedUri = encodeURI(csvContent);
+                      const csvContent = "data:text/csv;charset=utf-8," + encodeURIComponent(csvRows.join("\n"));
                       const link = document.createElement("a");
-                      link.setAttribute("href", encodedUri);
+                      link.setAttribute("href", csvContent);
                       link.setAttribute("download", `mstock_trades_PE_and_Stock_${simulationResult.start_date}_to_${simulationResult.end_date}.csv`);
                       document.body.appendChild(link);
                       link.click();

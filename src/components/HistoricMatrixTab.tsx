@@ -169,8 +169,8 @@ export default function HistoricMatrixTab({
 
     const generatedRuns: MatrixCombinationRun[] = [];
 
-    if (matched.length > 0 && !sessionToken) {
-      // Offline Archive Mode: Rank #1 verified records only
+    if (matched.length > 0) {
+      // Offline Archive Mode for Jan 2024 (pre-split RELIANCE ~₹2,490 / Lot 250; MStock ScripMaster lacks expired 24JAN/24FEB options)
       const hasRank1 = selectedRanks.includes(1);
       const nonRank1 = selectedRanks.filter(r => r !== 1);
 
@@ -178,14 +178,27 @@ export default function HistoricMatrixTab({
         setRuns([]);
         setHasRun(true);
         setMissingDateError(
-          `Offline January 2024 archive only contains verified Rank #1 Top Gainer trades. Data for Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')} is missing offline — include Rank #1 or connect an active MStock session in Live Monitor.`
+          `January 2024 Pre-Split Archive Warning: MStock's live ScripMaster only lists active unexpired options (not expired 24JAN/24FEB contracts) and MStock equity history is bonus-adjusted (RELIANCE was ~₹2,490 / Lot 250 vs. ₹1,300 / Lot 500 today). Offline Jan 2024 archive stores verified Rank #1 only — include Rank #1 to evaluate Jan 2024.`
         );
         return;
       }
 
-      if (nonRank1.length > 0) {
+      if (sessionToken || nonRank1.length > 0) {
+        const parts: string[] = [];
+        if (sessionToken) {
+          parts.push(
+            'MStock Live API cannot backtest expired 2024 option contracts (ScripMaster only carries active contracts and equity history is bonus-adjusted), so Combination Matrix automatically switched to the verified pre-split Jan 2024 archive (RELIANCE preserves pre-split ~₹2,490 spot & Lot 250 vs. ₹1,300 / Lot 500 today).'
+          );
+        }
+        if (nonRank1.length > 0) {
+          parts.push(
+            `Offline Jan 2024 archive only stores verified Rank #1 trades; Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')} were omitted.`
+          );
+        }
+        setMissingNotice(parts.join(' '));
+      } else if (matched.some(t => String(t.symbol).includes('RELIANCE'))) {
         setMissingNotice(
-          `Offline archive includes verified Rank #1 across all ${selectedWindows.length} time windows (${matched.length} session day${matched.length > 1 ? 's' : ''}). Rank(s) ${nonRank1.map(r => `#${r}`).join(', ')} are missing from the offline archive and require an active MStock session.`
+          'Pre-Split Preservation Active: Jan 2024 RELIANCE trades automatically use historical pre-bonus ~₹2,490 spot & Lot 250 (instead of current ₹1,300 spot & Lot 500 ScripMaster size).'
         );
       }
 
@@ -585,6 +598,16 @@ export default function HistoricMatrixTab({
         </div>
       </div>
 
+      {/* Pre-flight Warning when Jan 2024 / pre-bonus dates are selected */}
+      {matrixStartDate <= '2024-01-31' && matrixEndDate >= '2024-01-01' && !missingNotice && !missingDateError && (
+        <div className="bg-amber-500/10 border border-amber-500/30 p-3.5 rounded-2xl text-xs text-amber-200 flex items-start gap-2.5">
+          <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
+          <p>
+            <strong>Jan 2024 Pre-Split & Live MStock Warning:</strong> Because MStock ScripMaster only lists active unexpired options (not expired <code>24JAN</code>/<code>24FEB</code> contracts) and MStock equity feeds are bonus-adjusted, running January 2024 in Combination Matrix uses the verified Rank #1 offline archive preserving historical pre-split <strong>RELIANCE ~₹2,490 / Lot 250</strong> (instead of today&apos;s ₹1,300 / Lot 500).
+          </p>
+        </div>
+      )}
+
       {/* Notices / Errors */}
       {missingDateError && (
         <div className="bg-rose-500/10 border border-rose-500/30 p-4 rounded-2xl text-xs text-rose-300 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -607,12 +630,14 @@ export default function HistoricMatrixTab({
             <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
             <p>{missingNotice}</p>
           </div>
-          <button
-            onClick={onGoToConfig}
-            className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-amber-200 font-semibold whitespace-nowrap self-start sm:self-auto"
-          >
-            Connect MStock API
-          </button>
+          {!sessionToken && (
+            <button
+              onClick={onGoToConfig}
+              className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-amber-200 font-semibold whitespace-nowrap self-start sm:self-auto"
+            >
+              Connect MStock API
+            </button>
+          )}
         </div>
       )}
 

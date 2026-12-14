@@ -371,16 +371,30 @@ export default function LivePaperMonitorTab({
             peLtp: livePePrice
           });
 
-          // Update any open paper trades live mark-to-market & check configured waitMinutes exit
-          const todayStr = new Date().toISOString().split('T')[0];
-          const candleCount = fetchedSpotCandles.length;
+          // Update any open paper trades live mark-to-market & check configured waitMinutes exit (IST)
+          const istDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+          const istHHMM = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Kolkata',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false
+          }).format(new Date());
+          const todayStr = istDateStr;
+          const configuredExitHHMM = formatExitTimeFromWaitMinutes(waitMinutes).slice(0, 5);
 
           setPaperTrades(prev => {
             let updated = prev.map(pt => {
               if (pt.status !== 'OPEN_PAPER') return pt;
               if (pt.underlyingSymbol === activeSym && livePePrice !== null) {
                 const newPnl = Math.round(((livePePrice - pt.entryPrice) * pt.lotSize - 40) * 100) / 100;
-                const shouldClose = candleCount >= waitMinutes + 1;
+                const isManual = pt.id.startsWith('PAPER_MAN_');
+                let shouldClose = false;
+                if (isManual) {
+                  const tsMs = Number(pt.id.replace('PAPER_MAN_', '')) || 0;
+                  shouldClose = tsMs > 0 && Date.now() - tsMs >= pt.waitMinutes * 60 * 1000;
+                } else {
+                  shouldClose = istHHMM >= configuredExitHHMM;
+                }
                 if (shouldClose) {
                   logAppAction('PAPER_TRADE', 'AUTO_PAPER_EXIT', {
                     tradeId: pt.id,
@@ -398,7 +412,7 @@ export default function LivePaperMonitorTab({
                     exitTime: new Date().toLocaleTimeString(),
                     status: 'CLOSED_PAPER' as const,
                     pnl: newPnl,
-                    reason: `Configured ${waitMinutes}m Wait Rule reached (${formatExitTimeFromWaitMinutes(waitMinutes).slice(0, 5)}). Paper exit @ ₹${livePePrice.toFixed(2)}.`
+                    reason: `Configured ${waitMinutes}m Wait Rule reached (${configuredExitHHMM} IST). Paper exit @ ₹${livePePrice.toFixed(2)}.`
                   };
                 }
                 return { ...pt, currentPrice: livePePrice, pnl: newPnl };
@@ -485,7 +499,7 @@ export default function LivePaperMonitorTab({
       return;
     }
     const stockObj = rankedStocks.find(s => s.symbol === inspectedSymbol);
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
     const lotSize = peContract.lotSize || stockLotSizes[inspectedSymbol] || 1;
     logAppAction('PAPER_TRADE', 'MANUAL_PAPER_ENTRY', {
       symbol: inspectedSymbol,

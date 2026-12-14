@@ -482,6 +482,33 @@ async function getAvailableScripMasterRecords(session?: MStockSession | null): P
   };
 }
 
+function parseExpiryMs(expiry: string): number {
+  const s = String(expiry || '').trim().toUpperCase();
+  if (!s) return Number.MAX_SAFE_INTEGER;
+  const direct = Date.parse(s);
+  if (!Number.isNaN(direct)) return direct;
+  const m = s.match(/^(\d{1,2})[-\s]?([A-Z]{3})[-\s]?(\d{2,4})$/);
+  if (m) {
+    const day = Number(m[1]);
+    const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+    const monIdx = months.indexOf(m[2]);
+    const yrRaw = Number(m[3]);
+    const yr = yrRaw < 100 ? 2000 + yrRaw : yrRaw;
+    if (monIdx >= 0 && day >= 1 && day <= 31) {
+      return Date.UTC(yr, monIdx, day);
+    }
+  }
+  return Number.MAX_SAFE_INTEGER;
+}
+
+function normalizeOptionStrike(rawStrike: number, spotRef: number): number {
+  if (!Number.isFinite(rawStrike) || rawStrike <= 0) return 0;
+  if (spotRef > 0 && rawStrike > spotRef * 20) {
+    return rawStrike / 100;
+  }
+  return rawStrike;
+}
+
 function resolveNfoLotSizeFromScripMaster(
   records: ScripRecord[],
   symbol: string,
@@ -503,7 +530,7 @@ function resolveNfoLotSizeFromScripMaster(
 
   const todayMs = Date.now() - 24 * 60 * 60 * 1000;
   const sorted = candidates
-    .map(c => ({ rec: c, ts: Date.parse(c.expiry) || Number.MAX_SAFE_INTEGER }))
+    .map(c => ({ rec: c, ts: parseExpiryMs(c.expiry) }))
     .filter(x => x.ts >= todayMs || x.ts === Number.MAX_SAFE_INTEGER)
     .sort((a, b) => a.ts - b.ts);
   const chosen = sorted[0]?.rec || candidates[0];
@@ -898,6 +925,19 @@ async function createServer() {
         }
       }
 
+      const universeChanges: number[] = [];
+      for (const [, q] of mstockQuotesMap.entries()) {
+        const ltpVal = Number(q.ltp || q.last_price || 0);
+        const prevVal = Number(q.close || q.ohlc?.close || ltpVal);
+        if (ltpVal > 0 && prevVal > 0) {
+          universeChanges.push(((ltpVal - prevVal) / prevVal) * 100);
+        }
+      }
+      const benchmarkChangePct =
+        universeChanges.length > 0
+          ? universeChanges.reduce((a, b) => a + b, 0) / universeChanges.length
+          : 0.25;
+
       for (let idx = 0; idx < scanUniverse.length; idx++) {
         const item = scanUniverse[idx];
         const sym = item.symbol;
@@ -922,7 +962,7 @@ async function createServer() {
           high = Number(liveQ.high || liveQ.ohlc?.high || currentPrice);
           low = Number(liveQ.low || liveQ.ohlc?.low || currentPrice);
           prevClose = Number(liveQ.close || liveQ.ohlc?.close || currentPrice);
-          volume = Number(liveQ.volume || liveQ.traded_quantity || 100000);
+          volume = Number(liveQ.volume || liveQ.traded_quantity || 0);
           vwap = Number(liveQ.averagePrice || liveQ.vwap || (high + low + currentPrice) / 3);
 
           if (liveQ.depth && liveQ.depth.totBuyQuan !== undefined && liveQ.depth.totSellQuan !== undefined) {
@@ -932,10 +972,13 @@ async function createServer() {
               bidAskImbalance = Math.round(((totBuy - totSell) / (totBuy + totSell)) * 100) / 100;
             }
           }
-          rvol = volume > 0 ? Math.round((volume / 150000) * 10) / 10 : 1.2;
-          volAccel = Math.round((1.1 + (idx % 4) * 0.3) * 10) / 10;
-          rsi = Math.round(52 + (idx * 3) % 25);
-          relativeStrength = Math.round((1.0 + (idx % 3) * 0.4) * 10) / 10;
+          const stockPct = prevClose > 0 ? ((currentPrice - prevClose) / prevClose) * 100 : 0;
+          const dayRange = Math.max(0.01, high - low);
+          const rangePos = (currentPrice - low) / dayRange;
+          rvol = volume > 0 ? Math.round((volume / 150000) * 10) / 10 : 0;
+          volAccel = Math.round(Math.max(0.5, Math.min(4.0, rvol * (0.8 + Math.abs(stockPct) * 0.25))) * 10) / 10;
+          rsi = Math.round(Math.max(20, Math.min(85, 35 + rangePos * 40 + stockPct * 4)));
+          relativeStrength = Math.round((stockPct - benchmarkChangePct) * 100) / 100;
         } else {
           const base = getSymbolPriceReference(sym);
           prevClose = base;
@@ -996,13 +1039,18 @@ async function createServer() {
 
         const breakoutLevel = Math.round((prevClose * 1.01) * 100) / 100;
 
+        const midPrice = Math.round(((open + currentPrice) / 2) * 100) / 100;
         const sampleBars = [
-          { time: '09:15', open: open * 0.998, high: open * 1.001, low: open * 0.997, close: open, volume: Math.round(volume * 0.2) },
-          { time: '09:16', open: open, high: open * 1.005, low: open, close: open * 1.003, volume: Math.round(volume * 0.25) },
-          { time: '09:17', open: open * 1.003, high: currentPrice * 1.001, low: open * 1.001, close: currentPrice * 0.999, volume: Math.round(volume * 0.25) },
-          { time: '09:18', open: currentPrice * 0.999, high: high, low: currentPrice * 0.998, close: currentPrice, volume: Math.round(volume * 0.3) }
+          { time: '09:15', open, high: Math.max(open, midPrice), low: Math.min(open, low), close: open, volume: Math.round(volume * 0.25) },
+          { time: '09:16', open, high: Math.max(open, midPrice), low, close: midPrice, volume: Math.round(volume * 0.25) },
+          { time: '09:17', open: midPrice, high, low: Math.min(midPrice, currentPrice), close: currentPrice, volume: Math.round(volume * 0.25) },
+          { time: '09:18', open: midPrice, high, low, close: currentPrice, volume: Math.round(volume * 0.25) }
         ];
-        const niftyBars = sampleBars.map(b => ({ ...b, open: 21500, close: 21515 }));
+        const niftyBars = sampleBars.map((b, bIdx) => ({
+          ...b,
+          open: 100,
+          close: bIdx === sampleBars.length - 1 ? 100 * (1 + benchmarkChangePct / 100) : 100
+        }));
 
         const detection = detectBreakoutState(sampleBars, niftyBars, breakoutLevel, bidAskImbalance);
         const scoreResult = calculateBreakoutScore(detection);
@@ -1043,13 +1091,14 @@ async function createServer() {
           dataSource: liveQ ? 'MSTOCK_LIVE' : 'OFFLINE_BASELINE'
         } as any);
 
-        // AUTO-ENTER PAPER TRADE: If high-conviction breakout signal and no active open trade for this symbol
+        // AUTO-ENTER PAPER TRADE ONLY on verified live MStock quotes (prevents synthetic offline baseline trades in blotter)
         if (
+          liveQ &&
           (scoreResult.category === 'BREAKOUT' || scoreResult.category === 'BREAKOUT_CONFIRMATION') &&
           scoreResult.totalScore >= 65
         ) {
           const existingOpen = livePaperTrades.find(t => t.symbol === sym && t.status === 'OPEN');
-          if (!existingOpen && livePaperTrades.length < 20) {
+          if (!existingOpen && livePaperTrades.length < 20 && currentPrice > 0) {
             const lotQty = Math.max(1, Math.floor(50000 / currentPrice));
             const stopLossPrice = Math.round(currentPrice * (1 - 0.012) * 100) / 100;
             const targetPrice = Math.round(currentPrice * (1 + 0.025) * 100) / 100;
@@ -1906,13 +1955,16 @@ async function createServer() {
       if (peCandidates.length > 0 && spotPriceHint > 0) {
         const todayStartMs = Date.now() - 24 * 60 * 60 * 1000;
         const uniqueExpiries = Array.from(new Set(peCandidates.map(c => c.expiry).filter(Boolean)))
-          .map(exp => ({ exp, ts: Date.parse(exp) || Number.MAX_SAFE_INTEGER }))
+          .map(exp => ({ exp, ts: parseExpiryMs(exp) }))
           .filter(x => x.ts >= todayStartMs || x.ts === Number.MAX_SAFE_INTEGER)
           .sort((a, b) => a.ts - b.ts);
         const nearestExpiry = uniqueExpiries[0]?.exp || peCandidates[0].expiry;
         const expiryPool = peCandidates.filter(c => c.expiry === nearestExpiry);
         nearestPe = expiryPool.reduce((best, cur) =>
-          Math.abs(cur.strike - spotPriceHint) < Math.abs(best.strike - spotPriceHint) ? cur : best
+          Math.abs(normalizeOptionStrike(cur.strike, spotPriceHint) - spotPriceHint) <
+          Math.abs(normalizeOptionStrike(best.strike, spotPriceHint) - spotPriceHint)
+            ? cur
+            : best
         );
       } else if (peCandidates.length > 0) {
         nearestPe = peCandidates[0];
@@ -1946,7 +1998,7 @@ async function createServer() {
           const [yyyy, mm, dd] = datePart.split('-');
           const ddMmYyyy = `${dd}-${mm}-${yyyy}`;
 
-          // Try Type B intraday POST first, fallback to Type B historical POST (DD-MM-YYYY then YYYY-MM-DD HH:MM)
+          // Try Type B intraday POST first, fallback to unambiguous YYYY-MM-DD HH:MM then DD-MM-YYYY
           let json: any = null;
           const intradayUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`;
           const intradayResp = await httpsJsonRequest('POST', intradayUrl, buildMStockAuthHeaders(session), {
@@ -1963,8 +2015,8 @@ async function createServer() {
               exchange,
               symboltoken: token,
               interval: 'ONE_MINUTE',
-              fromdate: ddMmYyyy,
-              todate: ddMmYyyy
+              fromdate: `${datePart} 09:15`,
+              todate: `${datePart} 15:30`
             });
             json = histResp.data;
             if (!histResp.ok || (!Array.isArray(json?.data?.candles) && !Array.isArray(json?.data))) {
@@ -1972,8 +2024,8 @@ async function createServer() {
                 exchange,
                 symboltoken: token,
                 interval: 'ONE_MINUTE',
-                fromdate: `${datePart} 09:15`,
-                todate: `${datePart} 15:30`
+                fromdate: ddMmYyyy,
+                todate: ddMmYyyy
               });
               if (histResp2.ok) {
                 json = histResp2.data;
@@ -2046,7 +2098,7 @@ async function createServer() {
           ? {
               symbol: nearestPe.name.toUpperCase().endsWith('PE') ? nearestPe.name : nearestPe.symbol,
               token: nearestPe.token,
-              strike: nearestPe.strike,
+              strike: normalizeOptionStrike(nearestPe.strike, spotPriceHint),
               expiry: nearestPe.expiry,
               lotSize: resolveNfoLotSizeFromScripMaster(scrip, symbol, nearestPe) ?? nearestPe.lotSize,
               ltp: peQuoteLtp
@@ -2162,8 +2214,17 @@ async function createServer() {
       if (!candles.length) return null;
       const exact = candles.find(c => extractHHMM(c.time) === hhmm);
       if (exact) return exact;
-      const after = candles.find(c => extractHHMM(c.time) >= hhmm);
-      return after || candles[candles.length - 1];
+      // Prefer the most recent bar up to hhmm within morning session (prevents jumping to 14:xx if a bar is missing)
+      const priorMorning = [...candles].reverse().find(c => {
+        const t = extractHHMM(c.time);
+        return t >= '09:15' && t < hhmm;
+      });
+      if (priorMorning) return priorMorning;
+      const nearAfter = candles.find(c => {
+        const t = extractHHMM(c.time);
+        return t >= hhmm && t <= '10:15';
+      });
+      return nearAfter || null;
     };
 
     const fetchHistoricalCandlesForDate = async (
@@ -2176,23 +2237,36 @@ async function createServer() {
       const cacheKeyDate = interval === 'ONE_DAY' ? `${dateStr}_1D` : dateStr;
       const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
       const todayStr = istNow.toISOString().split('T')[0];
+      const fromPart = fromOverride || dateStr;
+
+      const isValidRange = (list: any[]) => {
+        if (!Array.isArray(list) || list.length === 0) return false;
+        const firstD = String(list[0]?.[0] || '').slice(0, 10);
+        const lastD = String(list[list.length - 1]?.[0] || '').slice(0, 10);
+        if (interval === 'ONE_DAY') {
+          return lastD >= fromPart && firstD <= dateStr;
+        }
+        return list.some(c => String(c[0] || '').startsWith(dateStr));
+      };
+
       if (dateStr < todayStr) {
         const cached = readCachedCandles(exchange, token, cacheKeyDate);
-        if (cached && cached.length > 0) {
-          return cached.map((c: any) => ({
-            time: String(c[0]),
-            open: Number(c[1]),
-            high: Number(c[2]),
-            low: Number(c[3]),
-            close: Number(c[4]),
-            volume: Number(c[5] || 0)
-          }));
+        if (cached && isValidRange(cached)) {
+          return cached
+            .map((c: any) => ({
+              time: String(c[0]),
+              open: Number(c[1]),
+              high: Number(c[2]),
+              low: Number(c[3]),
+              close: Number(c[4]),
+              volume: Number(c[5] || 0)
+            }))
+            .sort((a, b) => a.time.localeCompare(b.time));
         }
       }
 
       const [yyyy, mm, dd] = dateStr.split('-');
       const ddMmYyyy = `${dd}-${mm}-${yyyy}`;
-      const fromPart = fromOverride || dateStr;
       const [fy, fm, fd] = fromPart.split('-');
       const fromDdMmYyyy = `${fd}-${fm}-${fy}`;
 
@@ -2218,42 +2292,50 @@ async function createServer() {
           }
         }
         if (rawList.length === 0) {
+          // Send unambiguous YYYY-MM-DD HH:MM FIRST so MStock never confuses DD-MM-YYYY with MM-DD-YYYY
           const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
           const histResp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
             exchange,
             symboltoken: token,
             interval,
-            fromdate: interval === 'ONE_DAY' ? fromDdMmYyyy : ddMmYyyy,
-            todate: ddMmYyyy
+            fromdate: interval === 'ONE_DAY' ? `${fromPart} 09:15` : `${dateStr} 09:15`,
+            todate: `${dateStr} 15:30`
           }).catch(() => null);
           let j = histResp?.data;
-          rawList = Array.isArray(j?.data?.candles) ? j.data.candles : Array.isArray(j?.data) ? j.data : [];
-          if (rawList.length === 0) {
+          const candidate1 = Array.isArray(j?.data?.candles) ? j.data.candles : Array.isArray(j?.data) ? j.data : [];
+          if (isValidRange(candidate1)) {
+            rawList = candidate1;
+          } else {
             const histResp2 = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
               exchange,
               symboltoken: token,
               interval,
-              fromdate: interval === 'ONE_DAY' ? `${fromPart} 09:15` : `${dateStr} 09:15`,
-              todate: `${dateStr} 15:30`
+              fromdate: interval === 'ONE_DAY' ? fromDdMmYyyy : ddMmYyyy,
+              todate: ddMmYyyy
             }).catch(() => null);
             j = histResp2?.data;
-            rawList = Array.isArray(j?.data?.candles) ? j.data.candles : Array.isArray(j?.data) ? j.data : [];
+            const candidate2 = Array.isArray(j?.data?.candles) ? j.data.candles : Array.isArray(j?.data) ? j.data : [];
+            if (isValidRange(candidate2)) {
+              rawList = candidate2;
+            }
           }
         }
       }
 
-      if (rawList.length > 0 && dateStr < todayStr) {
+      if (isValidRange(rawList) && dateStr < todayStr) {
         writeCachedCandles(exchange, token, cacheKeyDate, rawList);
       }
 
-      return rawList.map((c: any[]) => ({
-        time: String(c[0]),
-        open: Number(c[1]),
-        high: Number(c[2]),
-        low: Number(c[3]),
-        close: Number(c[4]),
-        volume: Number(c[5] || 0)
-      }));
+      return rawList
+        .map((c: any[]) => ({
+          time: String(c[0]),
+          open: Number(c[1]),
+          high: Number(c[2]),
+          low: Number(c[3]),
+          close: Number(c[4]),
+          volume: Number(c[5] || 0)
+        }))
+        .sort((a, b) => a.time.localeCompare(b.time));
     };
 
     try {
@@ -2477,13 +2559,13 @@ async function createServer() {
           });
 
           const normalizeStrike = (rawStrike: number) =>
-            rawStrike > underlyingOpen * 20 ? rawStrike / 100 : rawStrike;
+            normalizeOptionStrike(rawStrike, underlyingOpen);
 
           let nearestPe: ScripRecord | null = null;
           if (peCandidates.length > 0) {
             const refMs = Date.parse(dayStr) || Date.now();
             const uniqueExpiries = Array.from(new Set(peCandidates.map(c => c.expiry).filter(Boolean)))
-              .map(exp => ({ exp, ts: Date.parse(exp) || Number.MAX_SAFE_INTEGER }))
+              .map(exp => ({ exp, ts: parseExpiryMs(exp) }))
               .filter(x => x.ts >= refMs - 24 * 60 * 60 * 1000)
               .sort((a, b) => a.ts - b.ts);
             const targetExpiry = uniqueExpiries[0]?.exp || peCandidates[0].expiry;
@@ -2542,6 +2624,10 @@ async function createServer() {
           const peConf = pickCandleAtOrAfter(peCandles, configuredHHMM);
 
           const entryPrice = Math.round(((pe0916?.close ?? peLtpFallback ?? 0)) * 100) / 100;
+          if (entryPrice <= 0) {
+            missingDates.push(`${dayStr} (${peSymbol} 09:16 entry premium missing/zero on MStock)`);
+            continue;
+          }
           const exit0930Price = Math.round(((pe0930?.close ?? entryPrice)) * 100) / 100;
           const exit0945Price = Math.round(((pe0945?.close ?? exit0930Price)) * 100) / 100;
           const exit1000Price = Math.round(((pe1000?.close ?? exit0945Price)) * 100) / 100;
