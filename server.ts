@@ -17,6 +17,21 @@ import { runBreakoutBacktest, aggregateBacktestReport, BacktestOptions, calculat
 import { PaperBreakoutTrade, LiveBreakoutScanItem } from './src/breakout/types.ts';
 import { detectBreakoutState } from './src/breakout/detector.ts';
 import { calculateBreakoutScore } from './src/breakout/scorer.ts';
+import {
+  ALLOWED_TABLES,
+  AllowedTable,
+  DbDialect,
+  exportPortableTable,
+  getDbStats,
+  getSchemaDDL,
+  importCacheFolderToDb,
+  importCsvDailyCandles,
+  ingestCandlesBatch,
+  ingestScripMasterRecords,
+  queryStoredCandles,
+  queryStoredInstruments,
+  recordIngestionRun
+} from './marketDb';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -76,7 +91,30 @@ function assertReadOnlyMStockUrl(targetUrl: string): URL {
   return parsed;
 }
 
-// Supports HTTP GET/POST with JSON body and logs every outbound MStock endpoint call & response
+function maskHeadersForLog(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    const lower = k.toLowerCase();
+    if (lower === 'authorization' || lower === 'x-privatekey' || lower.includes('key') || lower.includes('token') || lower.includes('secret')) {
+      const val = String(v || '');
+      if (!val) {
+        out[k] = '(empty)';
+      } else if (val.startsWith('Bearer ')) {
+        const tok = val.slice(7);
+        out[k] = `Bearer ***${tok.slice(-4)} (len ${tok.length})`;
+      } else if (val.startsWith('token ')) {
+        out[k] = `token ***${val.slice(-4)} (len ${val.length})`;
+      } else {
+        out[k] = `***${val.slice(-4)} (len ${val.length})`;
+      }
+    } else {
+      out[k] = String(v);
+    }
+  }
+  return out;
+}
+
+// Supports HTTP GET/POST with JSON body and logs every outbound MStock endpoint call, masked headers & response
 function httpsJsonRequest(
   method: 'GET' | 'POST',
   targetUrl: string,
@@ -90,6 +128,7 @@ function httpsJsonRequest(
   if (bodyStr) {
     reqHeaders['Content-Length'] = Buffer.byteLength(bodyStr).toString();
   }
+  const safeReqHeaders = maskHeadersForLog(reqHeaders);
 
   return new Promise((resolve, reject) => {
     const req = https.request(
@@ -118,6 +157,7 @@ function httpsJsonRequest(
             `${method} ${parsed.pathname}`,
             {
               url: `${parsed.origin}${parsed.pathname}${parsed.search}`,
+              requestHeaders: safeReqHeaders,
               requestBody: bodyObj,
               httpStatus: status,
               durationMs: Date.now() - startedAt,
@@ -139,6 +179,7 @@ function httpsJsonRequest(
         `${method} ${parsed.pathname} FAILED`,
         {
           url: `${parsed.origin}${parsed.pathname}`,
+          requestHeaders: safeReqHeaders,
           requestBody: bodyObj,
           durationMs: Date.now() - startedAt,
           error: err?.message || 'Network error'
@@ -405,6 +446,19 @@ async function getOrFetchScripMaster(session: MStockSession, forceRefresh = fals
   }
 
   const persisted = writeDailyScripMaster(records, session.apiType);
+  try {
+    const dbRes = ingestScripMasterRecords(records, todayStr, 'MSTOCK');
+    recordIngestionRun({
+      tradeDate: todayStr,
+      dataSource: 'MSTOCK',
+      runType: 'SCRIPMASTER_SYNC',
+      status: 'SUCCESS',
+      instrumentsCount: dbRes.instrumentsUpserted,
+      candlesWritten: 0
+    });
+  } catch {
+    // non-blocking DB archival
+  }
   cachedScripMaster = {
     fetchedAt: persisted?.fetchedAt || Date.now(),
     dateStr: todayStr,
@@ -2274,8 +2328,22 @@ async function createServer() {
       if (session.apiType === 'typea') {
         const typeAInt = interval === 'ONE_DAY' ? 'day' : 'minute';
         const url = `${MSTOCK_BASE_URL}/openapi/typea/instruments/historical/${exchange}/${token}/${typeAInt}?from=${fromPart}&to=${dateStr}`;
-        const resp = await fetch(url, { method: 'GET', headers: buildMStockAuthHeaders(session) });
+        const reqHeaders = buildMStockAuthHeaders(session);
+        const startedAt = Date.now();
+        const resp = await fetch(url, { method: 'GET', headers: reqHeaders });
         const json: any = await resp.json().catch(() => ({}));
+        appLogger.log(
+          'MSTOCK_API',
+          `GET /openapi/typea/instruments/historical/${exchange}/${token}/${typeAInt}`,
+          {
+            url,
+            requestHeaders: maskHeadersForLog(reqHeaders),
+            httpStatus: resp.status,
+            durationMs: Date.now() - startedAt,
+            response: json
+          },
+          resp.ok ? 'INFO' : 'WARN'
+        );
         if (resp.ok) {
           rawList = Array.isArray(json?.data?.candles) ? json.data.candles : Array.isArray(json?.data) ? json.data : [];
         }
@@ -2322,8 +2390,21 @@ async function createServer() {
         }
       }
 
-      if (isValidRange(rawList) && dateStr < todayStr) {
-        writeCachedCandles(exchange, token, cacheKeyDate, rawList);
+      if (isValidRange(rawList)) {
+        if (dateStr < todayStr) {
+          writeCachedCandles(exchange, token, cacheKeyDate, rawList);
+        }
+        try {
+          ingestCandlesBatch({
+            exchange,
+            token,
+            timeframe: interval === 'ONE_DAY' ? '1D' : '1M',
+            dataSource: 'MSTOCK',
+            candles: rawList
+          });
+        } catch {
+          // non-blocking DB archival
+        }
       }
 
       return rawList
@@ -2613,6 +2694,21 @@ async function createServer() {
           }
 
           if (peCandles.length === 0 && !peLtpFallback) {
+            appLogger.log(
+              'MSTOCK_BACKTEST',
+              'CANDLES_UNAVAILABLE',
+              {
+                date: dayStr,
+                underlyingSymbol: picked.symbol,
+                peSymbol,
+                nfoToken: nearestPe.token,
+                expiry: nearestPe.expiry,
+                strike: normalizedStrike,
+                apiType: session.apiType,
+                reason: '1-min candles unavailable on MStock (likely contract not yet listed on target historical date or expired)'
+              },
+              'WARN'
+            );
             missingDates.push(`${dayStr} (${peSymbol} 1-min candles unavailable on MStock)`);
             continue;
           }
@@ -2856,6 +2952,253 @@ async function createServer() {
     } catch (err: any) {
       res.status(502).json({ ok: false, error: `MStock PE backtest failed: ${err?.message || 'Error'}` });
     }
+  });
+
+  // =========================================================================
+  // Portable SQLite Market Candle & Daily ScripMaster Vault (/api/db/*)
+  // Designed for clean 1:1 migration to PostgreSQL & Oracle
+  // =========================================================================
+  app.get('/api/db/stats', (_req: Request, res: Response) => {
+    try {
+      res.json({ ok: true, ...getDbStats() });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to read database stats' });
+    }
+  });
+
+  app.get('/api/db/ddl', (req: Request, res: Response) => {
+    const rawDialect = String(req.query.dialect || 'sqlite').toLowerCase();
+    const dialect: DbDialect =
+      rawDialect === 'postgres' || rawDialect === 'postgresql'
+        ? 'postgres'
+        : rawDialect === 'oracle'
+        ? 'oracle'
+        : 'sqlite';
+    const ddl = getSchemaDDL(dialect);
+    if (String(req.query.download || '') === '1') {
+      res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="schema_${dialect}.sql"`);
+      res.send(ddl);
+      return;
+    }
+    res.json({ ok: true, dialect, ddl });
+  });
+
+  app.get('/api/db/instruments', (req: Request, res: Response) => {
+    try {
+      const instruments = queryStoredInstruments({
+        search: String(req.query.search || ''),
+        exchange: String(req.query.exchange || ''),
+        segment: String(req.query.segment || ''),
+        limit: Number(req.query.limit || 100)
+      });
+      res.json({ ok: true, instruments });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to query instruments' });
+    }
+  });
+
+  app.get('/api/db/candles', (req: Request, res: Response) => {
+    try {
+      const candles = queryStoredCandles({
+        symbol: String(req.query.symbol || ''),
+        underlying: String(req.query.underlying || ''),
+        timeframe: String(req.query.timeframe || ''),
+        startDate: String(req.query.startDate || ''),
+        endDate: String(req.query.endDate || ''),
+        limit: Number(req.query.limit || 200)
+      });
+      res.json({ ok: true, candles });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to query candles' });
+    }
+  });
+
+  app.post('/api/db/sync-cache', (_req: Request, res: Response) => {
+    try {
+      const result = importCacheFolderToDb();
+      appLogger.log('MARKET_DB', 'SYNC_CACHE_TO_SQLITE', result);
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to sync disk cache into SQLite' });
+    }
+  });
+
+  app.post('/api/db/import-csv', (req: Request, res: Response) => {
+    try {
+      const dataSource = String(req.body?.dataSource || 'MANUAL_CSV').trim().slice(0, 16);
+      let rows: any[] = [];
+
+      if (Array.isArray(req.body?.rows)) {
+        rows = req.body.rows.slice(0, 10000);
+      } else if (typeof req.body?.csvText === 'string') {
+        const lines = req.body.csvText
+          .split(/\r?\n/)
+          .map((l: string) => l.trim())
+          .filter(Boolean);
+        if (lines.length < 2) {
+          res.status(400).json({ ok: false, error: 'CSV must include a header row and at least one data row.' });
+          return;
+        }
+        const headers = lines[0].split(',').map((h: string) => h.trim().toLowerCase());
+        const idx = (names: string[]) => headers.findIndex((h: string) => names.includes(h));
+        const iSym = idx(['symbol', 'trading_symbol', 'tradingsymbol']);
+        const iExch = idx(['exchange', 'exchange_code']);
+        const iDate = idx(['date', 'trade_date', 'tradedate']);
+        const iTime = idx(['time', 'candle_time']);
+        const iTf = idx(['timeframe', 'interval']);
+        const iOpen = idx(['open', 'open_price']);
+        const iHigh = idx(['high', 'high_price']);
+        const iLow = idx(['low', 'low_price']);
+        const iClose = idx(['close', 'close_price']);
+        const iVol = idx(['volume', 'vol']);
+        const iOi = idx(['oi', 'open_interest', 'openinterest']);
+        const iLot = idx(['lot_size', 'lotsize']);
+
+        if (iSym < 0 || iDate < 0 || iOpen < 0 || iHigh < 0 || iLow < 0 || iClose < 0) {
+          res.status(400).json({
+            ok: false,
+            error: 'CSV header must include symbol, trade_date (or date), open, high, low, close.'
+          });
+          return;
+        }
+
+        for (const line of lines.slice(1, 10001)) {
+          const cols = line.split(',').map((c: string) => c.trim().replace(/^"|"$/g, ''));
+          rows.push({
+            symbol: cols[iSym],
+            exchange: iExch >= 0 ? cols[iExch] : undefined,
+            tradeDate: cols[iDate],
+            candleTime: iTime >= 0 ? cols[iTime] : undefined,
+            timeframe: iTf >= 0 ? cols[iTf] : '1D',
+            open: Number(cols[iOpen]),
+            high: Number(cols[iHigh]),
+            low: Number(cols[iLow]),
+            close: Number(cols[iClose]),
+            volume: iVol >= 0 ? Number(cols[iVol] || 0) : 0,
+            openInterest: iOi >= 0 ? Number(cols[iOi] || 0) : 0,
+            lotSize: iLot >= 0 ? Number(cols[iLot] || 1) : 1
+          });
+        }
+      } else {
+        res.status(400).json({ ok: false, error: 'Provide csvText or rows array.' });
+        return;
+      }
+
+      const result = importCsvDailyCandles(rows, dataSource);
+      appLogger.log('MARKET_DB', 'IMPORT_CSV_CANDLES', { dataSource, ...result });
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'CSV import failed' });
+    }
+  });
+
+  app.post('/api/db/capture-daily', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    const session: MStockSession = (req as any).mstockSession;
+    const startDate = String(req.body?.startDate || getIstDateStr(-7)).trim();
+    const endDate = String(req.body?.endDate || getIstDateStr()).trim();
+    const rawSymbols: string[] = Array.isArray(req.body?.symbols) && req.body.symbols.length > 0
+      ? req.body.symbols.map((s: any) => String(s).trim().toUpperCase()).filter(Boolean).slice(0, 50)
+      : NIFTY_50_SYMBOLS;
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || startDate > endDate) {
+      res.status(400).json({ ok: false, error: 'Valid YYYY-MM-DD startDate <= endDate required.' });
+      return;
+    }
+
+    const startedAtUtc = new Date().toISOString();
+    try {
+      const scrip = await getOrFetchScripMaster(session, Boolean(req.body?.refreshScripMaster));
+      let symbolsStored = 0;
+      let candlesStored = 0;
+      const errors: string[] = [];
+
+      for (const sym of rawSymbols) {
+        const found =
+          scrip.find(r => r.exchange === 'NSE' && r.instrumentType.toUpperCase() === 'EQ' && (r.symbol === sym || r.name === `${sym}-EQ`)) ||
+          scrip.find(r => r.exchange === 'NSE' && (r.symbol === `${sym}-EQ` || r.symbol === sym || r.name === sym));
+        if (!found?.token) {
+          errors.push(`${sym}: NSE token not found`);
+          continue;
+        }
+
+        let rawList: any[] = [];
+        try {
+          if (session.apiType === 'typea') {
+            const url = `${MSTOCK_BASE_URL}/openapi/typea/instruments/historical/NSE/${found.token}/day?from=${startDate}&to=${endDate}`;
+            const resp = await fetch(url, { method: 'GET', headers: buildMStockAuthHeaders(session) });
+            const json: any = await resp.json().catch(() => ({}));
+            if (resp.ok) {
+              rawList = Array.isArray(json?.data?.candles) ? json.data.candles : Array.isArray(json?.data) ? json.data : [];
+            }
+          } else {
+            const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
+            const resp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
+              exchange: 'NSE',
+              symboltoken: found.token,
+              interval: 'ONE_DAY',
+              fromdate: `${startDate} 09:15`,
+              todate: `${endDate} 15:30`
+            });
+            const d = resp?.data?.data;
+            rawList = Array.isArray(d?.candles) ? d.candles : Array.isArray(d) ? d : [];
+          }
+
+          if (rawList.length > 0) {
+            const dbRes = ingestCandlesBatch({
+              exchange: 'NSE',
+              token: found.token,
+              tradingSymbol: `${sym}-EQ`,
+              underlyingSymbol: sym,
+              timeframe: '1D',
+              dataSource: 'MSTOCK',
+              candles: rawList,
+              lotSize: found.lotSize || 1
+            });
+            candlesStored += dbRes.candlesWritten;
+            symbolsStored++;
+          }
+        } catch (symErr: any) {
+          errors.push(`${sym}: ${symErr?.message || 'fetch failed'}`);
+        }
+      }
+
+      recordIngestionRun({
+        tradeDate: endDate,
+        dataSource: 'MSTOCK',
+        runType: 'DAILY_CANDLES',
+        status: errors.length > 0 && candlesStored === 0 ? 'FAILED' : errors.length > 0 ? 'PARTIAL' : 'SUCCESS',
+        instrumentsCount: symbolsStored,
+        candlesWritten: candlesStored,
+        startedAtUtc,
+        details: { startDate, endDate, requestedSymbols: rawSymbols.length, errorSample: errors.slice(0, 10) }
+      });
+
+      res.json({
+        ok: true,
+        startDate,
+        endDate,
+        symbolsStored,
+        candlesStored,
+        errors
+      });
+    } catch (err: any) {
+      res.status(502).json({ ok: false, error: `Daily candle capture failed: ${err?.message || 'Error'}` });
+    }
+  });
+
+  app.get('/api/db/export', (req: Request, res: Response) => {
+    const rawTable = String(req.query.table || 'MARKET_CANDLES').toUpperCase();
+    if (!ALLOWED_TABLES.includes(rawTable as AllowedTable)) {
+      res.status(400).json({ ok: false, error: `Invalid table. Allowed: ${ALLOWED_TABLES.join(', ')}` });
+      return;
+    }
+    const format = String(req.query.format || 'sql').toLowerCase() === 'csv' ? 'csv' : 'sql';
+    const limit = Number(req.query.limit || 5000);
+    const exported = exportPortableTable(rawTable as AllowedTable, format, limit);
+    res.setHeader('Content-Type', exported.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    res.send(exported.content);
   });
 
   // Mount Vite middleware in dev OR serve built dist in production

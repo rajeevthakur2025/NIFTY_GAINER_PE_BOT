@@ -33,12 +33,14 @@ import {
   PieChart,
   Grid,
   HardDrive,
-  TrendingUp
+  TrendingUp,
+  Database
 } from 'lucide-react';
 import janHistoricalData from '../backtest_jan_full.json';
 import HistoricMatrixTab from './components/HistoricMatrixTab';
 import LivePaperMonitorTab from './components/LivePaperMonitorTab';
 import BreakoutScannerTab from './components/BreakoutScannerTab';
+import MarketDatabaseTab from './components/MarketDatabaseTab';
 import { logAppAction } from './utils/appLogger';
 import {
   targeted45MinCandles,
@@ -210,7 +212,7 @@ const historicalGains: Record<string, number> = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'matrix' | 'backtest' | 'replay' | 'verification' | 'live' | 'config' | 'guide'>('runner');
+  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'matrix' | 'backtest' | 'replay' | 'verification' | 'live' | 'database' | 'config' | 'guide'>('runner');
   
   // Date Range State
   const [startDate, setStartDate] = useState('2026-12-01');
@@ -1089,6 +1091,17 @@ export default function App() {
           >
             <Activity className="w-4 h-4 text-rose-400" />
             <span>Live Monitor</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('database')}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'database'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <Database className="w-4 h-4 text-cyan-400" />
+            <span>Market Candle DB</span>
           </button>
           <button
             onClick={() => setActiveTab('config')}
@@ -2920,6 +2933,15 @@ export default function App() {
                 onGoToConfig={() => setActiveTab('config')}
               />
             </div>
+          )}
+
+          {/* Portable SQLite Market Candle DB Tab */}
+          {activeTab === 'database' && (
+            <MarketDatabaseTab
+              sessionToken={liveSessionToken || ''}
+              isLiveConfigured={isLiveConfigured}
+              onGoToConfig={() => setActiveTab('config')}
+            />
           )}
         </main>
       </div>

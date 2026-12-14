@@ -17,5 +17,5 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "server.ts", "logger.ts", "serverCache.ts"]
+  "include": ["src", "server.ts", "logger.ts", "serverCache.ts", "marketDb.ts"]
 }

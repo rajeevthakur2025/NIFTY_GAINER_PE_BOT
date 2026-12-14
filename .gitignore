@@ -27,8 +27,10 @@ logs/
 .logger-config.json
 
 # Data
-data/historical/
-data/cache/
+data/
+*.db
+*.db-wal
+*.db-shm
 cache/
 *.csv
 *.parquet
