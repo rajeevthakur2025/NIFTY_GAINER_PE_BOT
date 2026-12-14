@@ -82,18 +82,20 @@ Traders holding Put options past market open face the classic options trade-off:
 npm install
 ```
 
-### 2. Configure Environment (Optional for Live API)
+### 2. Configure Environment (Required for Live MStock Paper Trading)
 Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
 ```
-Add your MStock credentials:
+Add your server-side MStock credentials (kept on the Express server proxy only — never bundled into client code):
 ```env
-VITE_MSTOCK_API_KEY=your_api_key
-VITE_MSTOCK_CLIENT_CODE=your_client_code
-VITE_MSTOCK_PASSWORD=your_password
-VITE_MSTOCK_TOTP_SECRET=your_totp_secret
+MSTOCK_API_KEY=your_api_key
+MSTOCK_CLIENT_CODE=your_client_code
+MSTOCK_PASSWORD=your_password
+MSTOCK_TOTP_SECRET=your_totp_secret
+MSTOCK_API_TYPE=typeb
 ```
+Then open the **Live Monitor** tab in the dashboard to authenticate (defaults to Type B, supports auto-TOTP / SMS OTP or pasting a daily access token) and stream live Nifty 50 opening gaps and 1-minute Stock + ATM PE candles in **Read-Only Paper Trading mode** (real broker orders are hard-blocked at the server allowlist).
 
 ### 3. Start Development Server
 ```bash

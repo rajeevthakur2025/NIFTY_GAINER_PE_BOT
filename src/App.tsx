@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import janHistoricalData from '../backtest_jan_full.json';
 import HistoricMatrixTab from './components/HistoricMatrixTab';
+import LivePaperMonitorTab from './components/LivePaperMonitorTab';
 import {
   targeted45MinCandles,
   allSessionTicks,
@@ -235,21 +236,31 @@ export default function App() {
     setTimeout(() => setStrategySaveMessage(null), 4000);
   };
 
-  // Configuration state initialized from localStorage or .env
-  const [apiKey, setApiKey] = useState(
-    () => localStorage.getItem('mstock_api_key') || (import.meta.env as any).VITE_MSTOCK_API_KEY || (import.meta.env as any).MSTOCK_API_KEY || ''
-  );
-  const [clientCode, setClientCode] = useState(
-    () => localStorage.getItem('mstock_client_code') || (import.meta.env as any).VITE_MSTOCK_CLIENT_CODE || (import.meta.env as any).MSTOCK_CLIENT_CODE || (import.meta.env as any).MSTOCK_USER_ID || ''
-  );
-  const [password, setPassword] = useState(
-    () => localStorage.getItem('mstock_password') || (import.meta.env as any).VITE_MSTOCK_PASSWORD || (import.meta.env as any).MSTOCK_PASSWORD || ''
-  );
-  const [totpSecret, setTotpSecret] = useState(
-    () => localStorage.getItem('mstock_totp_secret') || (import.meta.env as any).VITE_MSTOCK_TOTP_SECRET || (import.meta.env as any).MSTOCK_TOTP_SECRET || ''
-  );
+  // Server-managed MStock live session (Bearer token kept in React memory only)
+  const [liveSessionToken, setLiveSessionToken] = useState<string | null>(null);
+  const [serverEnvConfigured, setServerEnvConfigured] = useState(false);
 
-  const isLiveConfigured = Boolean(apiKey || clientCode || password || totpSecret);
+  // Configuration state for custom date testing
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem('mstock_api_key') || '');
+  const [clientCode, setClientCode] = useState(() => localStorage.getItem('mstock_client_code') || '');
+  const [password, setPassword] = useState(() => localStorage.getItem('mstock_password') || '');
+  const [totpSecret, setTotpSecret] = useState(() => localStorage.getItem('mstock_totp_secret') || '');
+
+  useEffect(() => {
+    fetch('/api/mstock/status')
+      .then(r => r.json())
+      .then(data => {
+        if (data?.ok && data.envConfigured) {
+          setServerEnvConfigured(true);
+          if (!clientCode && data.envClientCodeMasked) {
+            setClientCode(data.envClientCodeMasked);
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const isLiveConfigured = Boolean(liveSessionToken || serverEnvConfigured || apiKey || clientCode || password || totpSecret);
 
   // Load persisted results from localStorage on mount
   useEffect(() => {
@@ -1931,15 +1942,17 @@ export default function App() {
 
           {/* Live Monitor Tab */}
           {activeTab === 'live' && (
-            <div className="space-y-6">
-              <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800">
-                <h2 className="text-lg font-bold text-white mb-2">Live Strategy Monitor</h2>
-                <p className="text-xs text-slate-400">
-                  {isLiveConfigured
-                    ? `Live broker session active for client ${clientCode || 'Authenticated'}. Ready for 09:15 AM market opening scan.`
-                    : "Live broker API credentials not connected. Running in verified archive mode."}
-                </p>
-              </div>
+            <div className="max-w-6xl mx-auto">
+              <LivePaperMonitorTab
+                sessionToken={liveSessionToken}
+                onSessionTokenChange={(token, maskedClient) => {
+                  setLiveSessionToken(token);
+                  if (maskedClient) setClientCode(maskedClient);
+                }}
+                waitMinutes={waitMinutes}
+                selectedRanks={selectedRanks}
+                stockLotSizes={stockLotSizes}
+              />
             </div>
           )}
 
