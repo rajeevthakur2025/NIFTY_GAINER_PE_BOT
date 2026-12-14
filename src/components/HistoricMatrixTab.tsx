@@ -17,6 +17,7 @@ import {
   targeted45MinCandles,
   formatExitTimeFromWaitMinutes
 } from '../data/candleData';
+import { logAppAction } from '../utils/appLogger';
 
 export interface MatrixCombinationRun {
   id: string;
@@ -244,6 +245,14 @@ export default function HistoricMatrixTab({
 
       setRuns(generatedRuns);
       setHasRun(true);
+      logAppAction('MATRIX', 'RUN_ARCHIVE_MATRIX', {
+        startDate: startStr,
+        endDate: endStr,
+        selectedRanks,
+        selectedWindows,
+        combinationsEvaluated: generatedRuns.length,
+        totalNetPnl: Math.round(generatedRuns.reduce((s, r) => s + r.netPnl, 0) * 100) / 100
+      });
       return;
     }
 
@@ -333,6 +342,14 @@ export default function HistoricMatrixTab({
 
     setRuns(generatedRuns);
     setHasRun(true);
+    logAppAction('MATRIX', 'RUN_LIVE_CONFIG_MATRIX', {
+      startDate: startStr,
+      endDate: endStr,
+      selectedRanks,
+      selectedWindows,
+      combinationsEvaluated: generatedRuns.length,
+      totalNetPnl: Math.round(generatedRuns.reduce((s, r) => s + r.netPnl, 0) * 100) / 100
+    });
   };
 
   // Build aggregated Rank x Window Matrix cells
@@ -420,6 +437,11 @@ export default function HistoricMatrixTab({
 
   const exportMatrixCsv = () => {
     if (runs.length === 0) return;
+    logAppAction('EXPORT', 'MATRIX_CSV_DOWNLOADED', {
+      startDate: matrixStartDate,
+      endDate: matrixEndDate,
+      rowCount: runs.length
+    });
     const headers = [
       'Combination_ID',
       'Date',

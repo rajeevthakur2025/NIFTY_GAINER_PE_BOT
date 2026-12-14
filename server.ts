@@ -4,6 +4,7 @@ import fs from 'fs';
 import https from 'https';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { appLogger } from './logger';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,6 +28,8 @@ if (fs.existsSync(envPath)) {
     }
   }
 }
+
+appLogger.reloadFromEnv();
 
 const MSTOCK_BASE_URL = 'https://api.mstock.trade';
 const READ_ONLY_PAPER_TRADING = true;
@@ -61,7 +64,7 @@ function assertReadOnlyMStockUrl(targetUrl: string): URL {
   return parsed;
 }
 
-// Supports HTTP GET with JSON body required by MStock Type B quote & historical APIs
+// Supports HTTP GET/POST with JSON body and logs every outbound MStock endpoint call & response
 function httpsJsonRequest(
   method: 'GET' | 'POST',
   targetUrl: string,
@@ -69,6 +72,7 @@ function httpsJsonRequest(
   bodyObj?: unknown
 ): Promise<{ status: number; ok: boolean; data: any }> {
   const parsed = assertReadOnlyMStockUrl(targetUrl);
+  const startedAt = Date.now();
   const bodyStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : '';
   const reqHeaders: Record<string, string> = { ...headers };
   if (bodyStr) {
@@ -96,15 +100,41 @@ function httpsJsonRequest(
           } catch {
             parsedJson = { raw };
           }
+          const ok = status >= 200 && status < 300;
+          appLogger.log(
+            'MSTOCK_API',
+            `${method} ${parsed.pathname}`,
+            {
+              url: `${parsed.origin}${parsed.pathname}${parsed.search}`,
+              requestBody: bodyObj,
+              httpStatus: status,
+              durationMs: Date.now() - startedAt,
+              response: parsedJson
+            },
+            ok ? 'INFO' : 'WARN'
+          );
           resolve({
             status,
-            ok: status >= 200 && status < 300,
+            ok,
             data: parsedJson
           });
         });
       }
     );
-    req.on('error', reject);
+    req.on('error', err => {
+      appLogger.log(
+        'MSTOCK_API',
+        `${method} ${parsed.pathname} FAILED`,
+        {
+          url: `${parsed.origin}${parsed.pathname}`,
+          requestBody: bodyObj,
+          durationMs: Date.now() - startedAt,
+          error: err?.message || 'Network error'
+        },
+        'ERROR'
+      );
+      reject(err);
+    });
     if (bodyStr) req.write(bodyStr);
     req.end();
   });
@@ -281,6 +311,7 @@ async function getOrFetchScripMaster(session: MStockSession): Promise<ScripRecor
     return cachedScripMaster.records;
   }
 
+  const startedAt = Date.now();
   const endpoint =
     session.apiType === 'typeb'
       ? `${MSTOCK_BASE_URL}/openapi/typeb/instruments/OpenAPIScripMaster`
@@ -292,6 +323,7 @@ async function getOrFetchScripMaster(session: MStockSession): Promise<ScripRecor
   });
 
   if (!resp.ok) {
+    appLogger.log('MSTOCK_API', 'GET ScripMaster FAILED', { endpoint, httpStatus: resp.status, durationMs: Date.now() - startedAt }, 'ERROR');
     throw new Error(`MStock ScriptMaster HTTP ${resp.status}`);
   }
 
@@ -346,6 +378,12 @@ async function getOrFetchScripMaster(session: MStockSession): Promise<ScripRecor
   }
 
   cachedScripMaster = { fetchedAt: Date.now(), records };
+  appLogger.log('MSTOCK_API', 'GET ScripMaster', {
+    endpoint,
+    httpStatus: resp.status,
+    durationMs: Date.now() - startedAt,
+    recordCount: records.length
+  });
   return records;
 }
 
@@ -357,8 +395,74 @@ async function createServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  // Global /api request & response logger (redacts secrets automatically; skips self-duplication on /api/logs/action)
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/logs/action') {
+      next();
+      return;
+    }
+    const startedAt = Date.now();
+    const originalJson = res.json.bind(res);
+    let capturedBody: unknown = undefined;
+    res.json = ((body: unknown) => {
+      capturedBody = body;
+      return originalJson(body);
+    }) as any;
+
+    res.on('finish', () => {
+      appLogger.log(
+        'SERVER_API',
+        `${req.method} ${req.originalUrl}`,
+        {
+          method: req.method,
+          endpoint: req.originalUrl,
+          query: req.query,
+          requestBody: req.body,
+          httpStatus: res.statusCode,
+          durationMs: Date.now() - startedAt,
+          response: capturedBody
+        },
+        res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO'
+      );
+    });
+    next();
+  });
+
+  // Configurable application logger endpoints (save space on C: drive by moving logs elsewhere)
+  app.get('/api/logger/config', (_req: Request, res: Response) => {
+    res.json({ ok: true, ...appLogger.getConfig() });
+  });
+
+  app.post('/api/logger/config', (req: Request, res: Response) => {
+    const requestedPath = typeof req.body?.logFilePath === 'string' ? req.body.logFilePath : '';
+    const maxFileSizeMb =
+      req.body?.maxFileSizeMb !== undefined ? Number(req.body.maxFileSizeMb) : undefined;
+    const updated = appLogger.setConfig(requestedPath, maxFileSizeMb);
+    if (updated.ok === false) {
+      res.status(400).json({ ok: false, error: updated.error });
+      return;
+    }
+    res.json({ ok: true, ...updated.config });
+  });
+
+  // Frontend user/app action logging endpoint (backtests, matrix sweeps, paper trades, config edits)
+  app.post('/api/logs/action', (req: Request, res: Response) => {
+    const category = String(req.body?.category || 'APP_ACTION').trim().slice(0, 40) || 'APP_ACTION';
+    const action = String(req.body?.action || 'EVENT').trim().slice(0, 120) || 'EVENT';
+    const level =
+      req.body?.level === 'ERROR' ? 'ERROR' : req.body?.level === 'WARN' ? 'WARN' : 'INFO';
+    appLogger.log(category, action, req.body?.details, level);
+    res.json({ ok: true });
+  });
+
   // Hard block on any order-placement or live execution endpoint (matches exact path & any subpaths across all HTTP methods)
-  app.use(['/api/mstock/orders', '/api/mstock/order', '/api/orders', '/api/trade'], (_req: Request, res: Response) => {
+  app.use(['/api/mstock/orders', '/api/mstock/order', '/api/orders', '/api/trade'], (req: Request, res: Response) => {
+    appLogger.log(
+      'SECURITY_BLOCK',
+      `BLOCKED ${req.method} ${req.originalUrl}`,
+      { reason: 'LIVE_TRADING_BLOCKED', requestBody: req.body },
+      'WARN'
+    );
     res.status(403).json({
       ok: false,
       blocked: true,
@@ -470,6 +574,7 @@ async function createServer() {
             })
           : new URLSearchParams({ username: clientCode, password }).toString();
 
+      const loginStartedAt = Date.now();
       const loginResp = await fetch(loginUrl, {
         method: 'POST',
         headers: loginHeaders,
@@ -477,6 +582,18 @@ async function createServer() {
       });
 
       const loginJson: any = await loginResp.json().catch(() => ({}));
+      appLogger.log(
+        'MSTOCK_API',
+        `POST ${new URL(loginUrl).pathname}`,
+        {
+          apiType,
+          clientCodeMasked: maskClientCode(clientCode),
+          httpStatus: loginResp.status,
+          durationMs: Date.now() - loginStartedAt,
+          response: loginJson
+        },
+        loginResp.ok ? 'INFO' : 'WARN'
+      );
       const statusExplicitlyFalse =
         loginJson?.status === false || loginJson?.status === 'false' || loginJson?.status === 'error';
       const loginOk =
@@ -555,6 +672,7 @@ async function createServer() {
                 refreshToken: pendingRequestToken || undefined
               };
 
+        const verifyStartedAt = Date.now();
         const verifyResp = await fetch(totpUrl, {
           method: 'POST',
           headers: {
@@ -566,6 +684,18 @@ async function createServer() {
         });
 
         const verifyJson: any = await verifyResp.json().catch(() => ({}));
+        appLogger.log(
+          'MSTOCK_API',
+          `POST ${new URL(totpUrl).pathname}`,
+          {
+            apiType,
+            clientCodeMasked: maskClientCode(clientCode),
+            httpStatus: verifyResp.status,
+            durationMs: Date.now() - verifyStartedAt,
+            response: verifyJson
+          },
+          verifyResp.ok ? 'INFO' : 'WARN'
+        );
         const verifyFalse =
           verifyJson?.status === false || verifyJson?.status === 'false' || verifyJson?.status === 'error';
         const verifiedToken =
@@ -685,8 +815,22 @@ async function createServer() {
       }
 
       assertReadOnlyMStockUrl(endpoint);
+      const otpStartedAt = Date.now();
       const resp = await fetch(endpoint, { method: 'POST', headers, body });
       const json: any = await resp.json().catch(() => ({}));
+      appLogger.log(
+        'MSTOCK_API',
+        `POST ${new URL(endpoint).pathname}`,
+        {
+          apiType: session.apiType,
+          mode,
+          clientCodeMasked: maskClientCode(session.clientCode),
+          httpStatus: resp.status,
+          durationMs: Date.now() - otpStartedAt,
+          response: json
+        },
+        resp.ok ? 'INFO' : 'WARN'
+      );
       const verifyFalse =
         json?.status === false || json?.status === 'false' || json?.status === 'error';
       const token = json?.data?.jwtToken || json?.data?.access_token || null;
@@ -1108,7 +1252,14 @@ async function createServer() {
 
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${port} (Read-Only Paper Trading MStock Proxy)`);
+    const loggerCfg = appLogger.getConfig();
+    appLogger.log('SYSTEM', 'SERVER_STARTED', {
+      port,
+      logFilePath: loggerCfg.logFilePath,
+      maxFileSizeMb: loggerCfg.maxFileSizeMb,
+      liveTradingBlocked: LIVE_TRADING_BLOCKED
+    });
+    console.log(`Server listening on http://0.0.0.0:${port} (Read-Only Paper Trading MStock Proxy, logs: ${loggerCfg.logFilePath})`);
   });
 }
 

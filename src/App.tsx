@@ -31,11 +31,13 @@ import {
   ShieldAlert,
   Percent,
   PieChart,
-  Grid
+  Grid,
+  HardDrive
 } from 'lucide-react';
 import janHistoricalData from '../backtest_jan_full.json';
 import HistoricMatrixTab from './components/HistoricMatrixTab';
 import LivePaperMonitorTab from './components/LivePaperMonitorTab';
+import { logAppAction } from './utils/appLogger';
 import {
   targeted45MinCandles,
   allSessionTicks,
@@ -233,7 +235,63 @@ export default function App() {
     localStorage.setItem('mstock_wait_minutes', waitMinutes.toString());
     localStorage.setItem('mstock_selected_ranks', JSON.stringify(selectedRanks));
     setStrategySaveMessage(`✓ Strategy rules saved: Wait ${waitMinutes}m (Exit ${formatExitTimeFromWaitMinutes(waitMinutes)}) | Ranks: ${selectedRanks.map(r => `#${r}`).join(', ')}`);
+    logAppAction('CONFIG', 'STRATEGY_SETTINGS_SAVED', {
+      waitMinutes,
+      exitTimeIst: formatExitTimeFromWaitMinutes(waitMinutes),
+      selectedRanks
+    });
     setTimeout(() => setStrategySaveMessage(null), 4000);
+  };
+
+  // Configurable Server Log File Location (save space on C: drive)
+  const [logFilePathInput, setLogFilePathInput] = useState('');
+  const [logMaxSizeMb, setLogMaxSizeMb] = useState(10);
+  const [activeLogFilePath, setActiveLogFilePath] = useState('');
+  const [logFileSizeBytes, setLogFileSizeBytes] = useState(0);
+  const [logPlatform, setLogPlatform] = useState('linux');
+  const [logEnvConfigured, setLogEnvConfigured] = useState(false);
+  const [logSaveStatus, setLogSaveStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const loadLoggerConfig = () => {
+    fetch('/api/logger/config')
+      .then(r => r.json())
+      .then(cfg => {
+        if (cfg?.ok) {
+          setLogFilePathInput(cfg.logFilePath || '');
+          setActiveLogFilePath(cfg.logFilePath || '');
+          setLogMaxSizeMb(cfg.maxFileSizeMb || 10);
+          setLogFileSizeBytes(cfg.currentFileSizeBytes || 0);
+          setLogPlatform(cfg.platform || 'linux');
+          setLogEnvConfigured(Boolean(cfg.envConfigured));
+        }
+      })
+      .catch(() => {});
+  };
+
+  const saveLoggerConfig = async () => {
+    setLogSaveStatus(null);
+    try {
+      const resp = await fetch('/api/logger/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          logFilePath: logFilePathInput.trim(),
+          maxFileSizeMb: logMaxSizeMb
+        })
+      });
+      const json = await resp.json();
+      if (!resp.ok || !json.ok) {
+        setLogSaveStatus({ ok: false, msg: json.error || 'Could not update log file location.' });
+        return;
+      }
+      setActiveLogFilePath(json.logFilePath);
+      setLogFilePathInput(json.logFilePath);
+      setLogMaxSizeMb(json.maxFileSizeMb);
+      setLogFileSizeBytes(json.currentFileSizeBytes || 0);
+      setLogSaveStatus({ ok: true, msg: `Logs now writing to: ${json.logFilePath}` });
+    } catch (err: any) {
+      setLogSaveStatus({ ok: false, msg: err?.message || 'Network error saving log config.' });
+    }
   };
 
   // Server-managed MStock live session (Bearer token kept in React memory only)
@@ -247,6 +305,7 @@ export default function App() {
   const [totpSecret, setTotpSecret] = useState(() => localStorage.getItem('mstock_totp_secret') || '');
 
   useEffect(() => {
+    loadLoggerConfig();
     fetch('/api/mstock/status')
       .then(r => r.json())
       .then(data => {
@@ -577,6 +636,14 @@ export default function App() {
           setSelectedTimingMode('custom');
           setIsSimulating(false);
           setActiveTab('backtest');
+          logAppAction('BACKTEST', 'ARCHIVE_BACKTEST_COMPLETED', {
+            startDate,
+            endDate,
+            waitMinutes: activeWait,
+            totalTrades: parsedTrades.length,
+            winRatePct: Math.round(activeWinRate * 100) / 100,
+            totalPnl: Math.round(activePnl * 100) / 100
+          });
         }, 1200);
         return;
       }
@@ -768,6 +835,15 @@ export default function App() {
         setSelectedTimingMode('custom');
         setIsSimulating(false);
         setActiveTab('backtest');
+        logAppAction('BACKTEST', 'CUSTOM_BACKTEST_COMPLETED', {
+          startDate,
+          endDate,
+          waitMinutes: activeWait,
+          selectedRanks,
+          totalTrades: liveTrades.length,
+          winRatePct: Math.round(activeWinRate * 100) / 100,
+          totalPnl: Math.round(activePnl * 100) / 100
+        });
       }, 1400);
     }, 1400);
   };
@@ -2030,6 +2106,74 @@ export default function App() {
                     className="px-6 py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl text-xs transition shadow-lg shadow-emerald-500/20"
                   >
                     Save & Activate MStock Connection
+                  </button>
+                </div>
+              </div>
+
+              {/* Application Log Storage Location Configuration */}
+              <div className="bg-slate-900/90 p-6 md:p-8 rounded-3xl border border-slate-800 space-y-5 shadow-xl">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between border-b border-slate-800 pb-4 gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-cyan-500/20 to-indigo-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
+                      <HardDrive className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-bold text-white">Application Action Logger &amp; Disk Storage Path</h3>
+                      <p className="text-xs text-slate-400">
+                        Logs every server endpoint call, outbound MStock API quote/candle response, paper trade, and backtest. Move logs off C: drive to save space.
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono px-3 py-1 rounded-full bg-slate-950 border border-slate-800 text-slate-300 self-start sm:self-auto">
+                    {(logFileSizeBytes / 1024).toFixed(1)} KB / {logMaxSizeMb} MB max
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="md:col-span-2 space-y-1.5">
+                    <label className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                      Log File Path · <span className="text-cyan-300 font-mono normal-case">APP_LOG_PATH</span> ({logPlatform === 'win32' ? 'e.g. D:\\MStockLogs\\mstock-app.log' : 'e.g. /tmp/mstock-logs/mstock-app.log'})
+                    </label>
+                    <input
+                      type="text"
+                      value={logFilePathInput}
+                      onChange={(e) => setLogFilePathInput(e.target.value)}
+                      placeholder={logPlatform === 'win32' ? 'D:\\MStockLogs\\mstock-app.log' : '/tmp/mstock-logs/mstock-app.log'}
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                      Max Size (MB) · <span className="text-cyan-300 font-mono normal-case">APP_LOG_MAX_MB</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={logMaxSizeMb}
+                      onChange={(e) => setLogMaxSizeMb(Math.min(500, Math.max(1, Number(e.target.value) || 10)))}
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2 border-t border-slate-800">
+                  <div className="text-xs space-y-0.5">
+                    <div className="text-slate-400 font-mono">
+                      Active path: <strong className="text-cyan-300">{activeLogFilePath || 'Loading...'}</strong>
+                      {logEnvConfigured && <span className="ml-2 text-emerald-400">(from .env)</span>}
+                    </div>
+                    {logSaveStatus && (
+                      <div className={logSaveStatus.ok ? 'text-emerald-400 font-medium' : 'text-rose-400 font-medium'}>
+                        {logSaveStatus.msg}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    onClick={saveLoggerConfig}
+                    className="px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold rounded-xl text-xs transition whitespace-nowrap"
+                  >
+                    Save Log Location
                   </button>
                 </div>
               </div>

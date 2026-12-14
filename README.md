@@ -94,8 +94,11 @@ MSTOCK_CLIENT_CODE=your_client_code
 MSTOCK_PASSWORD=your_password
 MSTOCK_TOTP_SECRET=your_totp_secret
 MSTOCK_API_TYPE=typeb
+# Optional: move application logs off C: drive (e.g. D:\MStockLogs\mstock-app.log on Windows)
+APP_LOG_PATH=
+APP_LOG_MAX_MB=10
 ```
-Then open the **Live Monitor** tab in the dashboard to authenticate (defaults to Type B, supports auto-TOTP / SMS OTP or pasting a daily access token) and stream live Nifty 50 opening gaps and 1-minute Stock + ATM PE candles in **Read-Only Paper Trading mode** (real broker orders are hard-blocked at the server allowlist).
+Then open the **Live Monitor** tab in the dashboard to authenticate (defaults to Type B, supports auto-TOTP / SMS OTP or pasting a daily access token) and stream live Nifty 50 opening gaps and 1-minute Stock + ATM PE candles in **Read-Only Paper Trading mode** (real broker orders are hard-blocked at the server allowlist). Every server API call, outbound MStock response, backtest, matrix run, and paper trade is recorded (with secrets redacted and automatic size rotation) to the log path configured in `.env` or the **Configuration** tab.
 
 ### 3. Start Development Server
 ```bash

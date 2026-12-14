@@ -24,6 +24,7 @@ config.local.yaml
 # Logs
 logs/
 *.log
+.logger-config.json
 
 # Data
 data/historical/

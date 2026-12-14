@@ -14,6 +14,7 @@ import {
   Lock
 } from 'lucide-react';
 import { formatExitTimeFromWaitMinutes } from '../data/candleData';
+import { logAppAction } from '../utils/appLogger';
 
 interface LiveRankedStock {
   rank: number;
@@ -359,6 +360,16 @@ export default function LivePaperMonitorTab({
               ? `Breakdown Triggered on ${activeSym}: 1st candle Low ₹${firstCandle.low.toFixed(2)} < Open ₹${firstCandle.open.toFixed(2)}`
               : `No Breakdown Yet on ${activeSym}: 1st candle Low ₹${firstCandle.low.toFixed(2)} >= Open ₹${firstCandle.open.toFixed(2)}`
           );
+          logAppAction('LIVE_MONITOR', 'SNAPSHOT_EVALUATED', {
+            symbol: activeSym,
+            rank: stockObj?.rank,
+            spotOpen: firstCandle.open,
+            spotLow: firstCandle.low,
+            isBreakdown,
+            spotCandlesCount: fetchedSpotCandles.length,
+            peSymbol: fetchedPe?.symbol || null,
+            peLtp: livePePrice
+          });
 
           // Update any open paper trades live mark-to-market & check configured waitMinutes exit
           const todayStr = new Date().toISOString().split('T')[0];
@@ -371,6 +382,15 @@ export default function LivePaperMonitorTab({
                 const newPnl = Math.round(((livePePrice - pt.entryPrice) * pt.lotSize - 40) * 100) / 100;
                 const shouldClose = candleCount >= waitMinutes + 1;
                 if (shouldClose) {
+                  logAppAction('PAPER_TRADE', 'AUTO_PAPER_EXIT', {
+                    tradeId: pt.id,
+                    symbol: activeSym,
+                    peSymbol: pt.peSymbol,
+                    entryPrice: pt.entryPrice,
+                    exitPrice: livePePrice,
+                    waitMinutes,
+                    netPnl: newPnl
+                  });
                   return {
                     ...pt,
                     currentPrice: livePePrice,
@@ -400,6 +420,14 @@ export default function LivePaperMonitorTab({
               );
               if (!alreadyExists) {
                 const lotSize = fetchedPe.lotSize || stockLotSizes[activeSym] || 1;
+                logAppAction('PAPER_TRADE', 'AUTO_PAPER_ENTRY', {
+                  symbol: activeSym,
+                  rank: stockObj.rank,
+                  peSymbol: fetchedPe.symbol,
+                  lotSize,
+                  entryPrice: livePePrice,
+                  waitMinutes
+                });
                 updated = [
                   {
                     id: `PAPER_${todayStr}_${activeSym}`,
@@ -459,6 +487,14 @@ export default function LivePaperMonitorTab({
     const stockObj = rankedStocks.find(s => s.symbol === inspectedSymbol);
     const todayStr = new Date().toISOString().split('T')[0];
     const lotSize = peContract.lotSize || stockLotSizes[inspectedSymbol] || 1;
+    logAppAction('PAPER_TRADE', 'MANUAL_PAPER_ENTRY', {
+      symbol: inspectedSymbol,
+      rank: stockObj?.rank || 1,
+      peSymbol: peContract.symbol,
+      lotSize,
+      entryPrice: livePrice,
+      waitMinutes
+    });
     setPaperTrades(prev => [
       {
         id: `PAPER_MAN_${Date.now()}`,
@@ -482,6 +518,17 @@ export default function LivePaperMonitorTab({
   };
 
   const handleClosePaperTrade = (id: string) => {
+    const target = paperTrades.find(pt => pt.id === id && pt.status === 'OPEN_PAPER');
+    if (target) {
+      logAppAction('PAPER_TRADE', 'MANUAL_PAPER_EXIT', {
+        tradeId: target.id,
+        symbol: target.underlyingSymbol,
+        peSymbol: target.peSymbol,
+        entryPrice: target.entryPrice,
+        exitPrice: target.currentPrice,
+        netPnl: target.pnl
+      });
+    }
     setPaperTrades(prev =>
       prev.map(pt =>
         pt.id === id && pt.status === 'OPEN_PAPER'
@@ -537,6 +584,7 @@ export default function LivePaperMonitorTab({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    logAppAction('EXPORT', 'PAPER_TRADES_CSV_DOWNLOADED', { rowCount: paperTrades.length });
   };
 
   return (
