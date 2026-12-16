@@ -23,6 +23,7 @@ interface MarketDatabaseTabProps {
 }
 
 type DbDialect = 'sqlite' | 'postgres' | 'oracle';
+type OracleConnectionMode = 'tls' | 'mtls';
 type SubView = 'explorer' | 'migration' | 'import';
 
 const EXPORT_TABLES = [
@@ -52,6 +53,7 @@ export default function MarketDatabaseTab({
   const [instruments, setInstruments] = useState<any[]>([]);
   const [explorerMode, setExplorerMode] = useState<'candles' | 'instruments' | 'runs'>('candles');
   const [loadingQuery, setLoadingQuery] = useState(false);
+  const [queryError, setQueryError] = useState<string | null>(null);
 
   // Capture Daily state
   const todayIso = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().split('T')[0];
@@ -61,6 +63,7 @@ export default function MarketDatabaseTab({
   const [capturing, setCapturing] = useState(false);
   const [syncingCache, setSyncingCache] = useState(false);
   const [testingOracle, setTestingOracle] = useState(false);
+  const [oracleConnectionMode, setOracleConnectionMode] = useState<OracleConnectionMode>('tls');
 
   // Migration DDL state
   const [dialect, setDialect] = useState<DbDialect>('postgres');
@@ -69,19 +72,21 @@ export default function MarketDatabaseTab({
 
   // CSV Import state
   const [csvText, setCsvText] = useState(
-    'symbol,exchange,trade_date,timeframe,open,high,low,close,volume,open_interest,lot_size\nRELIANCE-EQ,NSE,2026-12-11,1D,1305.00,1322.50,1298.00,1316.40,6842100,0,500'
+    'symbol,exchange,trade_date,timeframe,open,high,low,close,volume,open_interest,lot_size'
   );
   const [csvSource, setCsvSource] = useState('MANUAL_CSV');
   const [importingCsv, setImportingCsv] = useState(false);
 
   const loadStats = async () => {
     setLoadingStats(true);
+    setStats(null);
     try {
       const r = await fetch('/api/db/stats');
       const d = await r.json();
-      if (d.ok) setStats(d);
+      if (!r.ok || !d.ok) throw new Error(d.error || 'Could not load local database statistics.');
+      setStats(d);
     } catch {
-      // ignore
+      setStats(null);
     } finally {
       setLoadingStats(false);
     }
@@ -89,6 +94,9 @@ export default function MarketDatabaseTab({
 
   const loadCandles = async () => {
     setLoadingQuery(true);
+    setCandles([]);
+    setInstruments([]);
+    setQueryError(null);
     try {
       const qs = new URLSearchParams();
       if (symbolFilter.trim()) qs.set('symbol', symbolFilter.trim());
@@ -98,7 +106,11 @@ export default function MarketDatabaseTab({
       qs.set('limit', '200');
       const r = await fetch(`/api/db/candles?${qs.toString()}`);
       const d = await r.json();
-      if (d.ok) setCandles(d.candles || []);
+      if (!r.ok || !d.ok) throw new Error(d.error || 'Could not query stored candles.');
+      setCandles(d.candles || []);
+    } catch (e: any) {
+      setCandles([]);
+      setQueryError(e?.message || 'Could not query stored candles.');
     } finally {
       setLoadingQuery(false);
     }
@@ -106,25 +118,34 @@ export default function MarketDatabaseTab({
 
   const loadInstruments = async () => {
     setLoadingQuery(true);
+    setCandles([]);
+    setInstruments([]);
+    setQueryError(null);
     try {
       const qs = new URLSearchParams();
       if (symbolFilter.trim()) qs.set('search', symbolFilter.trim());
       qs.set('limit', '150');
       const r = await fetch(`/api/db/instruments?${qs.toString()}`);
       const d = await r.json();
-      if (d.ok) setInstruments(d.instruments || []);
+      if (!r.ok || !d.ok) throw new Error(d.error || 'Could not query stored instruments.');
+      setInstruments(d.instruments || []);
+    } catch (e: any) {
+      setInstruments([]);
+      setQueryError(e?.message || 'Could not query stored instruments.');
     } finally {
       setLoadingQuery(false);
     }
   };
 
   const loadDdl = async (d: DbDialect) => {
+    setDdlText('');
     try {
       const r = await fetch(`/api/db/ddl?dialect=${d}`);
       const res = await r.json();
-      if (res.ok) setDdlText(res.ddl || '');
+      if (!r.ok || !res.ok) throw new Error(res.error || 'Could not load schema DDL.');
+      setDdlText(res.ddl || '');
     } catch {
-      // ignore
+      setDdlText('');
     }
   };
 
@@ -160,7 +181,11 @@ export default function MarketDatabaseTab({
     setTestingOracle(true);
     setActionMsg(null);
     try {
-      const r = await fetch('/api/db/oracle/test', { method: 'POST' });
+      const r = await fetch('/api/db/oracle/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ connectionMode: oracleConnectionMode })
+      });
       const d = await r.json();
       if (!r.ok || !d.ok) throw new Error(d.error || 'Oracle connection test failed');
       setActionMsg({
@@ -212,6 +237,10 @@ export default function MarketDatabaseTab({
   };
 
   const handleImportCsv = async () => {
+    if (csvText.trim().split(/\r?\n/).filter(Boolean).length < 2) {
+      setActionMsg({ type: 'err', text: 'Add at least one candle data row below the CSV header before importing.' });
+      return;
+    }
     setImportingCsv(true);
     setActionMsg(null);
     try {
@@ -257,21 +286,36 @@ export default function MarketDatabaseTab({
         <div className="space-y-1">
           <div className="flex items-center gap-2.5">
             <Database className="w-6 h-6 text-emerald-400" />
-            <h2 className="text-xl font-bold text-white">Market Candle SQLite Vault</h2>
+            <h2 className="text-xl font-bold text-white">Market Candle Database</h2>
           </div>
           <p className="text-xs text-slate-400 max-w-2xl">
-            Stores daily (<code className="text-cyan-300">1D</code>) &amp; intraday (<code className="text-cyan-300">1M</code>) OHLCV+OI candles alongside daily ScripMaster snapshots so expired contracts remain queryable. Schema is strict ANSI SQL for 1:1 migration to <strong>PostgreSQL</strong> or <strong>Oracle</strong>.
+            Browse local SQLite market data, capture Nifty 50 daily candles, import historical CSVs, or export schema and data for PostgreSQL or Oracle.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div role="group" aria-label="Oracle connection security mode" className="flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-950 p-1">
+            {(['tls', 'mtls'] as OracleConnectionMode[]).map(mode => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setOracleConnectionMode(mode)}
+                aria-pressed={oracleConnectionMode === mode}
+                className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                  oracleConnectionMode === mode ? 'bg-cyan-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {mode === 'tls' ? 'TLS' : 'mTLS wallet'}
+              </button>
+            ))}
+          </div>
           <button
             onClick={handleTestOracleConnection}
             disabled={testingOracle}
             className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold border border-amber-500/30 transition disabled:opacity-50"
           >
             <PlugZap className={`w-3.5 h-3.5 ${testingOracle ? 'animate-pulse' : ''}`} />
-            {testingOracle ? 'Testing Oracle...' : 'Test Oracle Connection'}
+            {testingOracle ? 'Testing Oracle...' : `Test Oracle (${oracleConnectionMode === 'mtls' ? 'mTLS' : 'TLS'})`}
           </button>
           <button
             onClick={handleSyncCache}
@@ -287,9 +331,17 @@ export default function MarketDatabaseTab({
             className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium border border-slate-700 transition"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingStats ? 'animate-spin' : ''}`} />
-            Refresh
+            {loadingStats ? 'Refreshing…' : 'Refresh stats'}
           </button>
         </div>
+      </div>
+
+      <p className="-mt-4 text-[11px] text-slate-500">
+        This tests connectivity only; database browsing and imports still use local SQLite. mTLS uses <code className="text-cyan-300">ORACLE_WALLET_DIR</code> and <code className="text-cyan-300">ORACLE_WALLET_PASSWORD</code> from the server environment. The wallet password is never sent to the browser.
+      </p>
+
+      <div role="note" className="rounded-xl border border-slate-700 bg-slate-900/60 px-4 py-3 text-xs text-slate-300">
+        <strong className="text-cyan-300">Stored-data source:</strong> Explorer rows are historical records from local SQLite, not live quotes. Candle timestamps and source tags are shown per row; imported source tags are user supplied and are not independently authenticated by this app.
       </div>
 
       {actionMsg && (
@@ -314,37 +366,37 @@ export default function MarketDatabaseTab({
         <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
           <div className="text-[11px] text-slate-400">Stored Candles</div>
           <div className="text-xl font-bold text-white mt-1">
-            {(stats?.counts?.candles ?? 0).toLocaleString()}
+            {loadingStats ? 'Loading…' : stats ? stats.counts.candles.toLocaleString() : 'Unavailable'}
           </div>
           <div className="text-[10px] text-slate-500 mt-1">
-            {stats?.dateRange?.minDate ? `${stats.dateRange.minDate} → ${stats.dateRange.maxDate}` : 'No candles yet'}
+            {stats ? stats.dateRange?.minDate ? `${stats.dateRange.minDate} → ${stats.dateRange.maxDate}` : 'No candles yet' : 'Local DB stats unavailable'}
           </div>
         </div>
         <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
           <div className="text-[11px] text-slate-400">Instruments Master</div>
           <div className="text-xl font-bold text-emerald-400 mt-1">
-            {(stats?.counts?.instruments ?? 0).toLocaleString()}
+            {loadingStats ? 'Loading…' : stats ? stats.counts.instruments.toLocaleString() : 'Unavailable'}
           </div>
           <div className="text-[10px] text-slate-500 mt-1">Retained across expiries</div>
         </div>
         <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
           <div className="text-[11px] text-slate-400">Daily Snapshots</div>
           <div className="text-xl font-bold text-cyan-400 mt-1">
-            {(stats?.counts?.snapshots ?? 0).toLocaleString()}
+            {loadingStats ? 'Loading…' : stats ? stats.counts.snapshots.toLocaleString() : 'Unavailable'}
           </div>
           <div className="text-[10px] text-slate-500 mt-1">Token &amp; lot-size history</div>
         </div>
         <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
           <div className="text-[11px] text-slate-400">Ingestion Runs</div>
           <div className="text-xl font-bold text-white mt-1">
-            {(stats?.counts?.ingestionRuns ?? 0).toLocaleString()}
+            {loadingStats ? 'Loading…' : stats ? stats.counts.ingestionRuns.toLocaleString() : 'Unavailable'}
           </div>
           <div className="text-[10px] text-slate-500 mt-1">Audit trail records</div>
         </div>
         <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4 col-span-2 lg:col-span-1">
           <div className="text-[11px] text-slate-400">SQLite File Size</div>
           <div className="text-xl font-bold text-amber-400 mt-1">
-            {formatBytes(stats?.fileSizeBytes ?? 0)}
+            {loadingStats ? 'Loading…' : stats ? formatBytes(stats.fileSizeBytes) : 'Unavailable'}
           </div>
           <div className="text-[10px] text-slate-500 mt-1 truncate" title={stats?.dbPath || 'data/market_history.db'}>
             data/market_history.db
@@ -353,9 +405,10 @@ export default function MarketDatabaseTab({
       </div>
 
       {/* Sub-Navigation */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
+      <div role="group" aria-label="Market database views" className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
         <button
           onClick={() => setSubView('explorer')}
+          aria-pressed={subView === 'explorer'}
           className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition ${
             subView === 'explorer'
               ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
@@ -363,10 +416,11 @@ export default function MarketDatabaseTab({
           }`}
         >
           <Search className="w-3.5 h-3.5" />
-          Candle &amp; Instrument Explorer
+          Explorer
         </button>
         <button
           onClick={() => setSubView('import')}
+          aria-pressed={subView === 'import'}
           className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition ${
             subView === 'import'
               ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
@@ -374,10 +428,11 @@ export default function MarketDatabaseTab({
           }`}
         >
           <Calendar className="w-3.5 h-3.5" />
-          Capture Daily &amp; Import CSV
+          Capture &amp; Import
         </button>
         <button
           onClick={() => setSubView('migration')}
+          aria-pressed={subView === 'migration'}
           className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition ${
             subView === 'migration'
               ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
@@ -385,13 +440,13 @@ export default function MarketDatabaseTab({
           }`}
         >
           <FileCode2 className="w-3.5 h-3.5" />
-          Oracle / PostgreSQL Migration &amp; DDL
+          Migration &amp; Export
         </button>
       </div>
 
       {/* View 1: Explorer */}
       {subView === 'explorer' && (
-        <div className="space-y-4">
+        <div className="space-y-4" aria-busy={loadingQuery}>
           <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-end gap-3">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">Symbol / Underlying</label>
@@ -400,7 +455,8 @@ export default function MarketDatabaseTab({
                 value={symbolFilter}
                 onChange={e => setSymbolFilter(e.target.value)}
                 placeholder="RELIANCE, COALINDIA..."
-                className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white w-44"
+                aria-label="Filter by symbol or underlying"
+                className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white w-full sm:w-44"
               />
             </div>
             <div>
@@ -408,6 +464,7 @@ export default function MarketDatabaseTab({
               <select
                 value={timeframeFilter}
                 onChange={e => setTimeframeFilter(e.target.value)}
+                aria-label="Filter by timeframe"
                 className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white"
               >
                 <option value="">All (1D + 1M)</option>
@@ -423,6 +480,7 @@ export default function MarketDatabaseTab({
                 type="date"
                 value={startDate}
                 onChange={e => setStartDate(e.target.value)}
+                aria-label="Filter from date"
                 className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white"
               />
             </div>
@@ -432,15 +490,16 @@ export default function MarketDatabaseTab({
                 type="date"
                 value={endDate}
                 onChange={e => setEndDate(e.target.value)}
+                aria-label="Filter to date"
                 className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white"
               />
             </div>
             <button
-              onClick={() => (explorerMode === 'instruments' ? loadInstruments() : loadCandles())}
-              disabled={loadingQuery}
-              className="px-4 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition"
+              onClick={() => (explorerMode === 'instruments' ? loadInstruments() : explorerMode === 'runs' ? loadStats() : loadCandles())}
+              disabled={loadingQuery || loadingStats}
+              className="px-4 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition disabled:opacity-50"
             >
-              {loadingQuery ? 'Querying...' : 'Query SQLite'}
+              {loadingQuery || loadingStats ? 'Querying…' : 'Run query'}
             </button>
 
             <div className="ml-auto flex gap-1.5">
@@ -449,8 +508,10 @@ export default function MarketDatabaseTab({
                   key={mode}
                   onClick={() => {
                     setExplorerMode(mode);
+                    setQueryError(null);
                     if (mode === 'instruments' && instruments.length === 0) loadInstruments();
                   }}
+                  aria-pressed={explorerMode === mode}
                   className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold capitalize ${
                     explorerMode === mode
                       ? 'bg-slate-700 text-white'
@@ -462,6 +523,12 @@ export default function MarketDatabaseTab({
               ))}
             </div>
           </div>
+
+          {queryError && (
+            <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+              {queryError}
+            </div>
+          )}
 
           {explorerMode === 'candles' && (
             <div className="bg-slate-900/70 border border-slate-800 rounded-2xl overflow-x-auto">
@@ -484,7 +551,7 @@ export default function MarketDatabaseTab({
                   {candles.length === 0 ? (
                     <tr>
                       <td colSpan={10} className="px-4 py-8 text-center text-slate-500">
-                        No stored candles match this filter yet. Click <strong>Sync Disk Cache → SQLite</strong>, capture Nifty 50 daily bars, or run a backtest to populate.
+                        {loadingQuery ? 'Loading candle rows…' : queryError ? 'Candle rows could not be loaded.' : 'No stored candles match these filters. Sync the disk cache, capture daily bars, or import a CSV to add data.'}
                       </td>
                     </tr>
                   ) : (
@@ -527,7 +594,7 @@ export default function MarketDatabaseTab({
                   {instruments.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
-                        No instruments stored yet.
+                        {loadingQuery ? 'Loading instruments…' : queryError ? 'Instruments could not be loaded.' : 'No instruments match this search yet. Sync the disk cache or capture daily bars to add instrument records.'}
                       </td>
                     </tr>
                   ) : (
@@ -606,7 +673,7 @@ export default function MarketDatabaseTab({
               Capture Nifty 50 Daily Candles (1D) from MStock
             </h3>
             <p className="text-xs text-slate-400">
-              Fetches and persists daily <code className="text-cyan-300">1D</code> bars for all 50 Nifty constituents into <code className="text-cyan-300">MARKET_CANDLES</code> alongside ScripMaster metadata.
+              Fetches daily <code className="text-cyan-300">1D</code> bars for all 50 Nifty constituents from the connected MStock session and stores them with ScripMaster metadata.
             </p>
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -651,7 +718,7 @@ export default function MarketDatabaseTab({
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
                 <Upload className="w-4 h-4 text-cyan-400" />
-                Import Daily / Historical Candle CSV
+                Import Candle CSV
               </h3>
               <label className="cursor-pointer px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 border border-slate-700">
                 Load .csv File
@@ -668,6 +735,7 @@ export default function MarketDatabaseTab({
               />
               <span className="text-[11px] text-slate-500">e.g. NSE_BHAV, ANGELONE, DHAN</span>
             </div>
+            <p className="text-[11px] text-amber-300">The source tag is recorded as entered; the app does not verify the CSV publisher or certify its market data.</p>
             <textarea
               value={csvText}
               onChange={e => setCsvText(e.target.value)}
@@ -676,7 +744,7 @@ export default function MarketDatabaseTab({
             />
             <button
               onClick={handleImportCsv}
-              disabled={importingCsv}
+              disabled={importingCsv || csvText.trim().split(/\r?\n/).filter(Boolean).length < 2}
               className="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold transition disabled:opacity-50"
             >
               {importingCsv ? 'Importing Rows...' : 'Import CSV Rows into SQLite'}
@@ -696,7 +764,7 @@ export default function MarketDatabaseTab({
                   Target Database Schema DDL (1:1 Migration)
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  All table, column, and constraint names are &le; 30 characters with portable ANSI/ISO types and zero SQLite-specific <code className="text-cyan-300">AUTOINCREMENT</code> or <code className="text-cyan-300">ROWID</code> dependencies.
+                  Portable ANSI/ISO schema for PostgreSQL or Oracle; it avoids SQLite-only features such as <code className="text-cyan-300">AUTOINCREMENT</code> and <code className="text-cyan-300">ROWID</code>.
                 </p>
               </div>
               <div className="flex flex-wrap gap-1.5">

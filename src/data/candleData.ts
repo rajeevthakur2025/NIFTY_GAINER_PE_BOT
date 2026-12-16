@@ -126,7 +126,7 @@ function generateTicksForCandle(
 }
 
 // 46 granular 1-minute candles from 09:15:00 to 10:00:00 IST
-export const targeted45MinCandles: Candle[] = [
+const legacyIllustrativeCandles: Candle[] = [
   // 09:15 - 09:30: The Initial 15-Minute Window
   {
     time: "09:15:00",
@@ -732,8 +732,10 @@ export const targeted45MinCandles: Candle[] = [
   }
 ];
 
-// Flat array of all ticks across the entire 45-minute window
-export const allSessionTicks: TickData[] = targeted45MinCandles.flatMap(c => c.ticks);
+// Legacy example candles are intentionally not exposed as market data.
+void legacyIllustrativeCandles;
+export const targeted45MinCandles: Candle[] = [];
+export const allSessionTicks: TickData[] = [];
 
 // Format waitMinutes (from 09:15 AM) into HH:MM:00 IST string
 export function formatExitTimeFromWaitMinutes(waitMinutes: number): string {

@@ -46,10 +46,13 @@ export interface PaperBreakoutTrade {
   id: string;
   symbol: string;
   signalTime: string;
+  marketDate?: string;
+  lastCandleTime?: string;
   category: BreakoutSignalCategory;
   signalPrice: number;
   breakoutLevel: number;
   currentPrice: number;
+  currentPriceAsOfMs?: number;
   highestPriceSinceSignal: number;
   lowestPriceSinceSignal: number;
   mfe: number; // Maximum Favorable Excursion %
@@ -72,7 +75,7 @@ export interface PaperBreakoutTrade {
     volAccel: number;
     rsi: number;
     momentum: number;
-    relativeStrengthVsNifty: number;
+    relativeStrengthVsNifty: number | null;
     bidAskImbalance: number | null;
   };
 }
@@ -82,17 +85,20 @@ export interface LiveBreakoutScanItem {
   name: string;
   sector: string;
   instrumentToken: string;
+  dataSource: 'MSTOCK_INTRADAY';
+  marketDate: string;
+  lastCandleTime: string;
+  lastCandleTimestamp: number;
+  dataReceivedAt: string;
   currentPrice: number;
   open: number;
   high: number;
   low: number;
-  prevClose: number;
-  changePct: number;
   vwap: number;
   rvol: number;
   volumeAcceleration: number;
   rsi: number;
-  relativeStrength: number;
+  relativeStrength: number | null;
   breakoutLevel: number;
   category: BreakoutSignalCategory;
   score: number;

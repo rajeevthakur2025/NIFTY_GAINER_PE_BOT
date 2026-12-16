@@ -47,7 +47,7 @@
 | Phase | Name | Status | Verification / Artifacts |
 |---|---|---|---|
 | DB-0 | Architecture Audit & DB Selection | **Completed** | Audited `server.ts`, `marketDb.ts`, `serverCache.ts` |
-| DB-1 | Reusable Oracle Client & `.env` Config | **Completed** | Created `src/db/oracleLakehouseDb.ts`, `scripts/oracle_lakehouse_db.py`, `DB_IMPLEMENTATION_GUIDE.md`; updated `.env.example`, `DECISIONS.md`; `py_compile` & `tsc --noEmit` (0 errors in new TS file) |
+| DB-1 | Reusable Oracle Client & `.env` Config | **Completed** | Added selectable TLS/mTLS wallet connectivity test; wallet credentials stay server-side; `.env.example` and `DB_IMPLEMENTATION_GUIDE.md` document setup. Actual database connectivity remains unverified. |
 | DB-2 | Driver Install & Connectivity Test | **Pending** | See `DB_IMPLEMENTATION_GUIDE.md` |
 | DB-3 | Schema Provisioning & Partitioning | **Pending** | See `DB_IMPLEMENTATION_GUIDE.md` |
 | DB-4 | `marketDb.ts` / `server.ts` Integration | **Pending** | See `DB_IMPLEMENTATION_GUIDE.md` |

@@ -10,7 +10,8 @@ import {
   CheckCircle2,
   Filter,
   ArrowRight,
-  Sliders
+  Sliders,
+  RefreshCw
 } from 'lucide-react';
 import janHistoricalData from '../../backtest_jan_full.json';
 import {
@@ -67,6 +68,7 @@ export default function HistoricMatrixTab({
   const [matrixEndDate, setMatrixEndDate] = useState('2024-01-01');
   const [selectedRanks, setSelectedRanks] = useState<number[]>([1, 2, 3]);
   const [selectedWindows, setSelectedWindows] = useState<number[]>(ALL_TIME_WINDOWS);
+  const [isRunning, setIsRunning] = useState(false);
   const [hasRun, setHasRun] = useState(false);
   const [runs, setRuns] = useState<MatrixCombinationRun[]>([]);
   const [missingNotice, setMissingNotice] = useState<string | null>(null);
@@ -152,9 +154,11 @@ export default function HistoricMatrixTab({
     };
   };
 
-  const runCombinationMatrix = async (overrideStart?: string, overrideEnd?: string) => {
+  const executeCombinationMatrix = async (overrideStart?: string, overrideEnd?: string) => {
     const startStr = overrideStart ?? matrixStartDate;
     const endStr = overrideEnd ?? matrixEndDate;
+    setRuns([]);
+    setHasRun(false);
     setMissingNotice(null);
     setMissingDateError(null);
     setActiveCell(null);
@@ -169,7 +173,16 @@ export default function HistoricMatrixTab({
 
     const generatedRuns: MatrixCombinationRun[] = [];
 
-    if (matched.length > 0) {
+    if (matched.length > 0 && !isLiveConfigured) {
+      setRuns([]);
+      setHasRun(true);
+      setMissingDateError(
+        'Combination Matrix results are withheld for this archive: date-specific underlying and option candles are unavailable, and modeled candle curves are not used as market data.'
+      );
+      return;
+    }
+
+    if (matched.length > 0 && !isLiveConfigured) {
       // Offline Archive Mode for Jan 2024 (pre-split RELIANCE ~₹2,490 / Lot 250; MStock ScripMaster lacks expired 24JAN/24FEB options)
       const hasRank1 = selectedRanks.includes(1);
       const nonRank1 = selectedRanks.filter(r => r !== 1);
@@ -263,12 +276,12 @@ export default function HistoricMatrixTab({
       setRuns([]);
       setHasRun(true);
       setMissingDateError(
-        `No historical data found in offline archive for ${startStr} to ${endStr}. The verified offline archive covers January 2024 (2024-01-01 to 2024-01-31). Select January 2024 dates or connect an active authenticated MStock session in Configuration (Zero-Mock policy disables synthetic quotes).`
+        `No date-verified source candles are available for ${startStr} to ${endStr}. Offline January 2024 archive results are withheld because underlying and option candles cannot be validated; connect an authenticated MStock session.`
       );
       return;
     }
 
-    // Live MStock API Mode: Fetch real LTP-verified & ScripMaster-verified matrix combinations from backend
+    // Live MStock API mode: request date-validated spot and option candle combinations.
     try {
       const resp = await fetch('/api/mstock/pe-backtest', {
         method: 'POST',
@@ -292,13 +305,13 @@ export default function HistoricMatrixTab({
       }
 
       if (Array.isArray(data.missingDates) && data.missingDates.length > 0) {
-        setMissingNotice(`Skipped dates failing MStock data/LTP check: ${data.missingDates.join(', ')}`);
+        setMissingNotice(`Dates/combos omitted because required date-matched candles were missing or failed validation: ${data.missingDates.join(', ')}`);
       }
 
       const realRuns: MatrixCombinationRun[] = data.matrixRuns;
       setRuns(realRuns);
       setHasRun(true);
-      logAppAction('MATRIX', 'RUN_LTP_VERIFIED_MATRIX', {
+      logAppAction('MATRIX', 'RUN_DATE_VERIFIED_MATRIX', {
         startDate: startStr,
         endDate: endStr,
         selectedRanks,
@@ -310,6 +323,16 @@ export default function HistoricMatrixTab({
       setRuns([]);
       setHasRun(true);
       setMissingDateError(err?.message || 'Network error fetching verified MStock matrix combinations.');
+    }
+  };
+
+  const runCombinationMatrix = async (overrideStart?: string, overrideEnd?: string) => {
+    if (isRunning) return;
+    setIsRunning(true);
+    try {
+      await executeCombinationMatrix(overrideStart, overrideEnd);
+    } finally {
+      setIsRunning(false);
     }
   };
 
@@ -455,7 +478,7 @@ export default function HistoricMatrixTab({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" aria-busy={isRunning}>
       {/* Header & Controls Card */}
       <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-800 pb-4">
@@ -471,31 +494,34 @@ export default function HistoricMatrixTab({
 
           <div className="flex flex-wrap items-center gap-2">
             <button
+              disabled={isRunning}
               onClick={() => {
                 setMatrixStartDate('2024-01-01');
                 setMatrixEndDate('2024-01-01');
                 runCombinationMatrix('2024-01-01', '2024-01-01');
               }}
-              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition whitespace-nowrap"
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition whitespace-nowrap disabled:opacity-50"
             >
               Preset: 2024-01-01 (1 Day)
             </button>
             <button
+              disabled={isRunning}
               onClick={() => {
                 setMatrixStartDate('2024-01-01');
                 setMatrixEndDate('2024-01-31');
                 runCombinationMatrix('2024-01-01', '2024-01-31');
               }}
-              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition whitespace-nowrap"
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition whitespace-nowrap disabled:opacity-50"
             >
               Preset: Full Jan 2024 (20 Days)
             </button>
             <button
               onClick={() => runCombinationMatrix()}
-              className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition flex items-center gap-1.5 whitespace-nowrap shadow-lg shadow-emerald-500/20"
+              disabled={isRunning}
+              className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition flex items-center gap-1.5 whitespace-nowrap shadow-lg shadow-emerald-500/20 disabled:opacity-50"
             >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              Run All Combinations
+              {isRunning ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+              {isRunning ? 'Evaluating selected combinations…' : 'Run Selected Combinations'}
             </button>
           </div>
         </div>
@@ -561,7 +587,7 @@ export default function HistoricMatrixTab({
             <p className="text-[11px] text-slate-500">
               {isLiveConfigured
                 ? 'Live MStock API active: evaluates Ranks #1–#4 across custom date ranges.'
-                : 'Offline Jan 2024 archive provides verified Rank #1; Ranks #2–#4 require Live MStock API.'}
+                : 'January 2024 archive results are withheld until their underlying and option candles can be independently validated.'}
             </p>
           </div>
 
@@ -603,8 +629,19 @@ export default function HistoricMatrixTab({
         <div className="bg-amber-500/10 border border-amber-500/30 p-3.5 rounded-2xl text-xs text-amber-200 flex items-start gap-2.5">
           <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
           <p>
-            <strong>Jan 2024 Pre-Split & Live MStock Warning:</strong> Because MStock ScripMaster only lists active unexpired options (not expired <code>24JAN</code>/<code>24FEB</code> contracts) and MStock equity feeds are bonus-adjusted, running January 2024 in Combination Matrix uses the verified Rank #1 offline archive preserving historical pre-split <strong>RELIANCE ~₹2,490 / Lot 250</strong> (instead of today&apos;s ₹1,300 / Lot 500).
+            <strong>January 2024 source limitation:</strong> The local archive does not contain independently verifiable, date-matched underlying and option candles for these combinations. Results for that period are withheld rather than estimated; use a date range for which MStock supplies the required historical candles.
           </p>
+        </div>
+      )}
+
+      <div role="note" className="rounded-xl border border-slate-700 bg-slate-900/60 px-4 py-3 text-xs text-slate-300">
+        <strong className="text-cyan-300">Historical source:</strong> Matrix results use date-matched MStock underlying and option candles. Each result includes its data provenance; provider timestamps are not independently exchange-certified. No modeled or sample prices are substituted.
+      </div>
+
+      {isRunning && (
+        <div role="status" className="flex items-center gap-2 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-4 py-3 text-xs text-cyan-200">
+          <RefreshCw className="w-4 h-4 animate-spin text-cyan-400" />
+          Evaluating the selected date range, ranks, and exit windows…
         </div>
       )}
 
@@ -655,15 +692,16 @@ export default function HistoricMatrixTab({
           <div className="max-w-lg mx-auto space-y-1.5">
             <h3 className="text-base font-bold text-white">Ready to Scan Historic Strategy Combinations</h3>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Click <strong>Run All Combinations</strong> above to evaluate all 5-minute exit windows from 09:20 AM (5m) through 10:00 AM (45m) across your selected Top Gainer ranks and compare profitability side by side.
+              Click <strong>Run Selected Combinations</strong> above to evaluate the selected 5-minute exit windows and Top Gainer ranks, then compare profitability side by side.
             </p>
           </div>
           <button
             onClick={() => runCombinationMatrix()}
-            className="px-6 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition inline-flex items-center gap-2"
+            disabled={isRunning}
+            className="px-6 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition inline-flex items-center gap-2 disabled:opacity-50"
           >
-            <Play className="w-4 h-4 fill-current" />
-            Run Matrix for {matrixStartDate}
+            {isRunning ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
+            {isRunning ? 'Evaluating…' : 'Run Selected Matrix'}
           </button>
         </div>
       )}

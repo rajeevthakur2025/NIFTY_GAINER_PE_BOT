@@ -1,0 +1,95 @@
+export class OracleLakehouseDb {
+  private readonly config: OracleLakehouseConfig;
+  private oracledbMod: any = null;
+  private pool: any = null;
+  private poolInitPromise: Promise<any> | null = null;
+
+  constructor(config?: Partial<OracleLakehouseConfig>) {
+    this.config = loadOracleConfigFromEnv(config);
+  }
+
+  private async loadDriver(): Promise<any> {
+    if (this.oracledbMod) return this.oracledbMod;
+    let mod: any;
+    try {
+      // Dynamic import keeps `tsc --noEmit` clean even before `npm install oracledb`
+      const pkgName = 'oracledb';
+      mod = await import(pkgName);
+    } catch {
+      throw new Error('Package "oracledb" is not installed. Run: npm install oracledb');
+    }
+    const oracledb = mod.default ?? mod;
+    if (this.config.thickMode && typeof oracledb.initOracleClient === 'function') {
+      oracledb.initOracleClient();
+    }
+    oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
+    this.oracledbMod = oracledb;
+    return oracledb;
+  }
+
+  async initPool(): Promise<any> {
+    if (this.pool) return this.pool;
+    if (this.poolInitPromise) return this.poolInitPromise;
+
+    this.poolInitPromise = (async () => {
+      const oracledb = await this.loadDriver();
+      const poolOpts = buildOraclePoolOptions(this.config);
+      this.pool = await oracledb.createPool(poolOpts);
+      return this.pool;
+    })();
+
+    try {
+      return await this.poolInitPromise;
+    } finally {
+      this.poolInitPromise = null;
+    }
+  }
+
+  async withConnection<T>(fn: (connection: any, oracledb: any) => Promise<T>): Promise<T> {
+    const pool = await this.initPool();
+    const connection = await pool.getConnection();
+    try {
+      return await fn(connection, this.oracledbMod);
+    } finally {
+      await connection.close();
+    }
+  }
+
+  async healthCheck(): Promise<boolean> {
+    return this.withConnection(async conn => {
+      const res = await conn.execute('SELECT 1 AS OK FROM DUAL');
+      return Array.isArray(res?.rows) && res.rows.length > 0;
+    });
+  }
+
+  async query<T = Record<string, any>>(sql: string, binds: Record<string, any> | any[] = {}): Promise<T[]> {
+    return this.withConnection(async conn => {
+      const res = await conn.execute(sql, binds);
+      return (res?.rows ?? []) as T[];
+    });
+  }
+
+  async execute(
+    sql: string,
+    binds: Record<string, any> | any[] = {},
+    autoCommit = true
+  ): Promise<number> {
+    return this.withConnection(async conn => {
+      const res = await conn.execute(sql, binds, { autoCommit });
+      return Number(res?.rowsAffected ?? 0);
+    });
+  }
+
+  /**
+   * Idempotent batch upsert into MARKET_CANDLES (aligned with marketDb.ts Oracle DDL).
+   */
+  async upsertCandles(candles: OracleCandleRow[]): Promise<number> {
+    if (!candles.length) return 0;
+    const nowUtc = new Date().toISOString();
+    const sql = `
+      MERGE INTO MARKET_CANDLES tgt
+      USING (
+        SELECT
+          :instrumentId  AS instrument_id,
+          :timeframe     AS timeframe,
+          :candleTsIst   AS cand

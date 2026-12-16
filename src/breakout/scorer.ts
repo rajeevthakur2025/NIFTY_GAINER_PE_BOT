@@ -101,7 +101,9 @@ export function calculateBreakoutScore(
     normalized: Math.round(rsNorm * 100),
     weight: Math.round(wRs * 10) / 10,
     points: rsPoints,
-    reason: `Outperforming Nifty by ${snap.relativeStrengthVsNifty}% points.`
+    reason: weights.relativeStrength <= 0
+      ? 'Nifty benchmark candles unavailable; excluded from this score.'
+      : `Outperforming Nifty by ${snap.relativeStrengthVsNifty}% points.`
   });
 
   // 5. Resistance Breakout Proximity
@@ -137,7 +139,9 @@ export function calculateBreakoutScore(
       normalized: 50,
       weight: 0,
       points: 0,
-      reason: 'Order book depth unavailable (historical backtest mode; weight renormalized).'
+      reason: weights.orderBookImbalance <= 0
+        ? 'Verified order-book depth unavailable; excluded from this score.'
+        : 'Order book depth unavailable (historical backtest mode; weight renormalized).'
     });
   }
 

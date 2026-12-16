@@ -1,5 +1,87 @@
 # Changelog
 
+## [2026-12-15] - Oracle TLS and mTLS Connection Test
+### Added
+- Added TLS and wallet-based mTLS choices to the Oracle connection smoke test. The server reads wallet location/password only from `.env`, validates required mTLS configuration, and never receives the wallet password from the browser.
+- Added configuration tests for TLS options, mTLS wallet options, and missing or unsupported connection settings; no Oracle connection was attempted during validation.
+
+## [2026-12-15] - MStock Market Data Downloader
+### Added
+- Added a dedicated Data Downloader tab for authenticated Type B intraday candles, historical candles, and LTP/OHLC quotes for NSE/NFO instruments selected from MStock ScripMaster.
+- Added server-side allowlisting, instrument-token verification, interval/date/range validation, request/response inspection, and CSV/JSON exports. Order endpoints and arbitrary URLs are not available.
+- Added a date-verified previous trading-session close beside each candle date and in candle CSV exports, sourced from an additional read-only MStock daily-history request; unavailable closes are left blank and the lookup request is exposed separately.
+- Added focused tests for safe request construction and invalid parameters; no live MStock session or broker order was used for validation.
+
+## [2026-12-15] - Historical Nifty 50 Opening-Gain Verification
+### Added
+- Added a date-selectable Live Monitor audit that fetches MStock Type B historical daily and one-minute candles for the configured 50-symbol universe and displays the 09:15 opening gap and full-day change as separate rankings.
+- Included partial/unavailable statuses and CSV export for all 50 symbols; invalid, missing, wrong-date, future, or incomplete current-session values are not substituted. Historical constituent membership and provider timestamp certification remain limitations.
+- Added focused coverage for gain calculations, candle validation, missing opening bars, and incomplete current-day sessions.
+
+## [2026-12-15] - Type B-Only MStock Connection UI
+### Changed
+- Removed the unused Type A API selector from Configuration; MStock login and access-token flows now explicitly use Type B, which is also the only API type shown in Live Monitor.
+- Updated the User Guide to reflect the Type B-only connection flow.
+
+## [2026-12-15] - Configurable PE Opening-Drop Threshold
+### Added
+- Added a saved opening-drop threshold in Configuration, defaulting to `0.20%` and limited to `0.01–5.00%`.
+- Applied the selected value consistently to PE Backtest, Live Monitor automatic paper entries, and server-side live-entry validation; each backtest result and CSV records the threshold used.
+- Added custom-threshold boundary tests. No real broker orders were submitted.
+
+## [2026-12-15] - PE Opening-Drop Trigger Adjustment
+### Changed
+- Lowered the shared underlying first-candle PE entry trigger from `0.50%` to `0.20%` for PE Backtest, Live Monitor paper entries, and server-side live-entry verification.
+- Updated Live Monitor labels and user guidance; the separate option bid–ask spread limit remains `0.50%`.
+
+## [2026-12-15] - Timestamped Live PE Depth Validation
+### Changed
+- Replaced the REST spread lookup in Live Monitor's live-entry path with a one-shot authenticated MStock Type B WebSocket Snap Quote subscription for the exact NFO PE token.
+- Parse the documented binary Snap Quote packet and require a matching token, NFO exchange type, positive two-sided depth, a current-IST-date exchange timestamp no more than 5 seconds old, and a midpoint spread no greater than `0.50%`; the quote must still be fresh immediately before order submission.
+- Keep `MSTOCK_LIVE_TRADING_ENABLED` disabled by default and fail closed on connection errors, timeouts, malformed packets, stale data, or missing depth. Existing position reconciliation and exit management are unchanged.
+### Safety / Validation
+- Updated Live Monitor status and setup guidance to explain the server gate, provider-supplied timestamp limitation, and possible market-order slippage.
+- Added six focused Snap Quote packet and freshness tests. No authenticated MStock WebSocket session or broker order was used for validation.
+
+## [2026-12-15] - Market Data Provenance Display and Stale-Value Hiding
+### Changed
+- Added persistent source/freshness notes to Live Monitor, Breakout Scanner, historical PE Backtest, Stock Short, Combination Matrix, and Market Database views; imported CSV source tags are explicitly identified as user supplied.
+- Clear live candidate and rank displays when their latest validated candle is missing, from another IST date, future dated, or older than 120 seconds. Stale open-position marks and paper P&L are hidden and excluded from exports; stale paper square-off is rejected server-side.
+- Corrected Live Monitor freshness validation to apply the age limit only to the latest candle, while still requiring every included candle to match the requested market date.
+- PE Backtest now stops before archive calculations without an authenticated MStock session; missing provenance and price inputs are shown as unavailable instead of guessed zeroes/default symbols.
+- Removed the prefilled example market-candle row from CSV import; failed queries and backtests clear old results rather than leaving them on screen.
+### Validation
+- Added freshness boundary tests for valid, expired, missing, future, and wrong-date timestamps; no broker order or destructive database operation was used.
+- MStock provider timestamps cannot be independently certified by this app; source labels do not imply exchange certification.
+
+## [2026-12-15] - Fail-Closed Market Data Validation
+### Changed
+- Breakout Scanner now uses current-date MStock Type B one-minute candles only, requires the 09:15 opening bar and at least 21 valid bars, rejects bars older than 120 seconds, and omits symbols without valid source data.
+- Live Monitor ranks from dated daily/minute candles, labels market dates and candle times, validates selected spot/PE candle dates and freshness, and clears old rows on failed refreshes.
+- PE Backtest and Stock Short use date-filtered candles and exact source exit/checkpoint bars; missing data is omitted rather than replaced with entry/previous prices. Offline archive and hard-coded Replay fixture data are no longer displayed.
+- Breakout Historical Backtest is temporarily unavailable (`503`) until it can run on verified historical candles; older saved PE results are invalidated.
+### Safety
+- New real Live Monitor entries are blocked (`503`) until timestamped MStock WebSocket Snap Quote depth can be validated. `MSTOCK_LIVE_TRADING_ENABLED=true` does not bypass this gate.
+- Live-order position marks use fresh current-date PE candles. Stale paper marks are labeled unavailable and cannot be manually closed using an old price.
+- MStock REST timestamps remain provider supplied and cannot be independently certified by this app; absolute exchange-time certainty is not claimed.
+
+## [2026-12-15] - Configurable PE Entry Windows
+### Added
+- Added one configurable IST start/end window to PE Backtest and Live Monitor, defaulting to `09:15–09:30`; End stops new entries and is a hard exit.
+- PE Backtest now enforces the same first-opening-candle `0.50%` drop gate as Live Monitor and enters at the first valid PE candle inside the selected window.
+- PE exits can occur at the profit target, maximum hold duration measured from entry/fill, or window-end hard exit—whichever happens first; Live Monitor retains the `+10%` target.
+- Added browser-close warnings and server-side confirmation before disconnecting MStock with unresolved live positions; added IST window, boundary, trigger, and exit-deadline tests.
+- The January 2024 option archive lacks underlying 09:15 OHLC, so those legacy rows are excluded from gated PE Backtest results.
+
+## [2026-12-15] - Opt-in Live Monitor PE Strategy Orders
+> Historical implementation note: this feature is currently superseded by the fail-closed data-integrity gate above. New real entries return HTTP 503 until timestamped WebSocket depth is available; setting the environment flag does not enable them.
+### Added
+- Added optional real MStock Type B execution for Live Monitor, disabled unless `MSTOCK_LIVE_TRADING_ENABLED=true` is set on the server and **Auto LIVE MStock Orders** is explicitly enabled in the UI.
+- Live orders use the existing `0.5%` opening-drop signal and buy one verified NFO lot per symbol per day; entry fill and order status are reconciled against the broker order book.
+- Before a live PE market buy, checks the MStock option quote's best bid/ask spread against a `0.5%` midpoint limit; missing depth or a wider spread blocks that attempt and is retried while the signal remains active.
+- Added automatic market exits when the PE premium reaches `+10%` from the average fill, the configured wait after fill expires, or the selected entry-window hard exit is reached; pending entries are cancelled at the window cutoff.
+- Generic order routes and Breakout Scanner trading remain blocked. No stop-loss is configured, and live broker execution was not tested as part of this enhancement.
+
 ## [2026-12-14] - Oracle Lakehouse Prep, Single MStock Auth & UI Consolidation
 ### Added
 - Created reusable Oracle Cloud Autonomous Lakehouse clients reading credentials from `.env`:

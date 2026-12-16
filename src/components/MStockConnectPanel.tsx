@@ -14,11 +14,9 @@ export default function MStockConnectPanel({
     envConfigured: boolean;
     hasEnvTotp: boolean;
     envClientCodeMasked: string;
-    envApiType: 'typea' | 'typeb';
   } | null>(null);
 
   const [authMode, setAuthMode] = useState<'credentials' | 'token'>('credentials');
-  const [apiType, setApiType] = useState<'typea' | 'typeb'>('typeb');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [clientCodeInput, setClientCodeInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
@@ -44,10 +42,8 @@ export default function MStockConnectPanel({
         setEnvStatus({
           envConfigured: Boolean(data.envConfigured),
           hasEnvTotp: Boolean(data.hasEnvTotp),
-          envClientCodeMasked: data.envClientCodeMasked || '',
-          envApiType: data.envApiType === 'typeb' ? 'typeb' : 'typea'
+          envClientCodeMasked: data.envClientCodeMasked || ''
         });
-        if (data.envApiType) setApiType(data.envApiType);
         if (data.sessionClientCodeMasked) setMaskedClient(data.sessionClientCodeMasked);
       }
     } catch {
@@ -69,14 +65,14 @@ export default function MStockConnectPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
           useEnvOnly
-            ? { apiType }
+            ? { apiType: 'typeb' }
             : {
                 apiKey: apiKeyInput.trim() || undefined,
                 clientCode: clientCodeInput.trim() || undefined,
                 password: passwordInput.trim() || undefined,
                 totpCode: /^\d{6}$/.test(totpInput.trim()) ? totpInput.trim() : undefined,
                 totpSecret: !/^\d{6}$/.test(totpInput.trim()) && totpInput.trim() ? totpInput.trim() : undefined,
-                apiType
+                apiType: 'typeb'
               }
         )
       });
@@ -142,7 +138,7 @@ export default function MStockConnectPanel({
           apiKey: apiKeyInput.trim() || undefined,
           accessToken: directAccessToken.trim().replace(/^Bearer\s+/i, ''),
           clientCode: clientCodeInput.trim() || undefined,
-          apiType
+          apiType: 'typeb'
         })
       });
       const json = await resp.json();
@@ -161,11 +157,34 @@ export default function MStockConnectPanel({
   };
 
   const handleDisconnect = async () => {
+    setAuthError(null);
+    const hasUnresolvedAppPosition = localStorage.getItem('mstock_unresolved_positions') === 'true';
+    if (hasUnresolvedAppPosition && !window.confirm('The app reports an unresolved paper/live position. Disconnecting can stop live exit management and pauses paper monitoring. Confirm it is closed or that you are taking over monitoring before disconnecting.')) return;
     if (sessionToken) {
-      await fetch('/api/mstock/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${sessionToken}` }
-      }).catch(() => {});
+      try {
+        let response = await fetch('/api/mstock/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirmPositionHandoff: hasUnresolvedAppPosition })
+        });
+        if (response.status === 409) {
+          const warning = await response.json();
+          if (!window.confirm(warning.error || 'An unresolved live position exists. Confirm you have taken over monitoring before disconnecting.')) return;
+          response = await fetch('/api/mstock/logout', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${sessionToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ confirmPositionHandoff: true })
+          });
+        }
+        if (!response.ok) {
+          const result = await response.json().catch(() => ({}));
+          setAuthError(result.error || 'Could not disconnect the MStock session.');
+          return;
+        }
+      } catch (error: any) {
+        setAuthError(error?.message || 'Could not disconnect the MStock session.');
+        return;
+      }
     }
     onSessionTokenChange(null);
   };
@@ -176,12 +195,13 @@ export default function MStockConnectPanel({
         <div className="space-y-1">
           <div className="text-sm font-bold text-emerald-300 flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-            MStock Read-Only Session Active ({maskedClient || 'Connected'})
+            MStock Session Active ({maskedClient || 'Connected'})
           </div>
           <p className="text-xs text-emerald-200/80 flex items-center gap-1.5">
             <Lock className="w-3.5 h-3.5" />
-            Shared across Live Monitor, Stock Short PE, Combination Matrix, Breakout Scanner, and Market Candle DB.
+            Shared across the app. Live orders are only available through the separately gated Live Monitor strategy when server and Type B session requirements are met.
           </p>
+          {authError && <p role="alert" className="text-xs text-rose-300">{authError}</p>}
         </div>
         <button
           onClick={handleDisconnect}
@@ -199,30 +219,15 @@ export default function MStockConnectPanel({
         <div>
           <h3 className="text-base font-bold text-white flex items-center gap-2">
             <Key className="w-4 h-4 text-cyan-400" />
-            Connect Live MStock Read-Only Session
+            Connect MStock Session
           </h3>
           <p className="text-xs text-slate-400 mt-0.5">
-            Connect once here—every tab shares this server-side session. Order placement endpoints remain blocked.
+            Connect once for market data across tabs. Live orders, if enabled, are limited to the separately gated Live Monitor strategy route.
           </p>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-slate-950 rounded-xl border border-slate-800 text-xs">
-          <button
-            onClick={() => setApiType('typeb')}
-            className={`px-3 py-1.5 rounded-lg font-semibold transition ${
-              apiType === 'typeb' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            Type B API (Default)
-          </button>
-          <button
-            onClick={() => setApiType('typea')}
-            className={`px-3 py-1.5 rounded-lg font-semibold transition ${
-              apiType === 'typea' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            Type A API
-          </button>
+        <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs font-semibold text-cyan-200">
+          MStock Type B API
         </div>
       </div>
 
@@ -249,26 +254,28 @@ export default function MStockConnectPanel({
         </div>
       )}
 
-      <div className="flex items-center gap-2 text-xs">
+      <div role="group" aria-label="MStock authentication method" className="flex flex-wrap items-center gap-2 text-xs">
         <button
           onClick={() => setAuthMode('credentials')}
+          aria-pressed={authMode === 'credentials'}
           className={`px-3 py-1.5 rounded-xl border font-medium transition ${
             authMode === 'credentials'
               ? 'bg-slate-800 border-cyan-500/50 text-white'
               : 'bg-slate-950 border-slate-800 text-slate-400'
           }`}
         >
-          Login with API Key + Password / TOTP
+          Credentials + OTP/TOTP
         </button>
         <button
           onClick={() => setAuthMode('token')}
+          aria-pressed={authMode === 'token'}
           className={`px-3 py-1.5 rounded-xl border font-medium transition ${
             authMode === 'token'
               ? 'bg-slate-800 border-cyan-500/50 text-white'
               : 'bg-slate-950 border-slate-800 text-slate-400'
           }`}
         >
-          Paste Existing Daily Access Token
+          Existing access token
         </button>
       </div>
 
@@ -321,7 +328,7 @@ export default function MStockConnectPanel({
             disabled={authLoading}
             className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-xl text-xs transition disabled:opacity-50"
           >
-            {authLoading ? 'Authenticating with MStock...' : 'Authenticate Live Session'}
+            {authLoading ? 'Connecting...' : 'Connect MStock session'}
           </button>
         </div>
       )}
@@ -355,7 +362,7 @@ export default function MStockConnectPanel({
             disabled={authLoading || !directAccessToken.trim()}
             className="px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold rounded-xl text-xs transition disabled:opacity-50"
           >
-            Activate Live Read-Only Token
+            Connect with access token
           </button>
         </div>
       )}

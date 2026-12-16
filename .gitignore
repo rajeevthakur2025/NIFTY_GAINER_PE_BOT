@@ -21,6 +21,13 @@ config.local.yaml
 .env
 .env.*
 
+# Oracle mTLS wallet files contain private connection credentials
+Wallet_PROD1TRADEBOT/
+Wallet_PROD1TRADEBOT.zip
+**/ewallet.pem
+**/cwallet.sso
+**/ewallet.p12
+
 # Logs
 logs/
 *.log

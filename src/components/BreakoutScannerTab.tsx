@@ -29,6 +29,7 @@ import {
   HardDrive
 } from 'lucide-react';
 import { PaperBreakoutTrade, LiveBreakoutScanItem } from '../breakout/types';
+import { isFreshMStockCandle } from '../breakout/liveQuote';
 
 interface BreakoutScannerTabProps {
   sessionToken?: string | null;
@@ -47,17 +48,29 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
 
   // Phase 7: Live Paper Trading Blotter State
   const [paperTrades, setPaperTrades] = useState<PaperBreakoutTrade[]>([]);
-  const [paperSummary, setPaperSummary] = useState({
+  const [paperTradesLoaded, setPaperTradesLoaded] = useState(false);
+  const [paperSummary, setPaperSummary] = useState<{
+    activePositions: number;
+    closedPositions: number;
+    totalRealizedPnl: number;
+    totalUnrealizedPnl: number | null;
+    unpricedOpenPositions: number;
+    winRate: number;
+  }>({
     activePositions: 0,
     closedPositions: 0,
     totalRealizedPnl: 0,
     totalUnrealizedPnl: 0,
+    unpricedOpenPositions: 0,
     winRate: 0
   });
   const [isLiveScanning, setIsLiveScanning] = useState(false);
   const [autoScanActive, setAutoScanActive] = useState(true);
   const [liveScanTimestamp, setLiveScanTimestamp] = useState<string>('');
+  const [dataReceivedAt, setDataReceivedAt] = useState<string | null>(null);
+  const [freshnessNow, setFreshnessNow] = useState(Date.now());
   const [squaringOffId, setSquaringOffId] = useState<string | null>(null);
+  const liveScanInFlight = useRef(false);
 
   // Phase 6: Backtest state & parameters
   const [backtestSymbol, setBacktestSymbol] = useState('RELIANCE');
@@ -74,10 +87,36 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
 
   const [backtestLoading, setBacktestLoading] = useState(false);
   const [backtestReport, setBacktestReport] = useState<any>(null);
+  const [backtestError, setBacktestError] = useState<string | null>(null);
   const [tradeFilter, setTradeFilter] = useState<'ALL' | 'WIN' | 'LOSS'>('ALL');
   const [paperFilter, setPaperFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
   const [top20Only, setTop20Only] = useState<boolean>(true);
   const [confirmReset, setConfirmReset] = useState<boolean>(false);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setFreshnessNow(Date.now()), 5_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!candidates.length) return;
+    if (candidates.some(candidate => !isFreshMStockCandle(candidate.marketDate, candidate.lastCandleTimestamp, freshnessNow))) {
+      setCandidates([]);
+      setSelectedCandidate(null);
+      setIsLiveMStockData(false);
+      setScanDataNotice('The latest MStock scan candles have expired or are no longer from today; candidate prices were cleared. Scan again for fresh data.');
+      setDataReceivedAt(null);
+      setLiveScanTimestamp('Unavailable');
+    }
+  }, [candidates, freshnessNow]);
+
+  const isFreshPaperTradeMark = (trade: PaperBreakoutTrade) => {
+    if (trade.status !== 'OPEN') return true;
+    return isFreshMStockCandle(trade.marketDate, trade.currentPriceAsOfMs, freshnessNow);
+  };
+  const hasStaleOpenPaperMarks = paperTrades.some(trade => trade.status === 'OPEN' && !isFreshPaperTradeMark(trade));
+  const currentIstDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(freshnessNow));
+  const isScripMasterCurrentForToday = dataStatus?.scripMasterDate === currentIstDate;
 
   const quickSymbols = ['RELIANCE', 'TCS', 'INFY', 'HDFCBANK', 'ICICIBANK', 'TATAMOTORS'];
 
@@ -86,13 +125,21 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
 
   const fetchStatus = () => {
     setLoadingStatus(true);
+    setDataStatus(null);
     fetch('/api/breakout/data-status', { headers: authHeaders() })
-      .then(r => r.json())
+      .then(async r => {
+        const data = await r.json();
+        if (!r.ok || !data.ok) throw new Error(data.error || 'Data status unavailable.');
+        return data;
+      })
       .then(d => {
         setDataStatus(d);
         setLoadingStatus(false);
       })
-      .catch(() => setLoadingStatus(false));
+      .catch(() => {
+        setDataStatus(null);
+        setLoadingStatus(false);
+      });
   };
 
   const refreshDailyScripMaster = () => {
@@ -112,36 +159,60 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
 
   // Phase 7: Fetch live breakout scan and paper trading blotter updates
   const executeLiveScan = () => {
+    if (liveScanInFlight.current) return;
+    liveScanInFlight.current = true;
     setIsLiveScanning(true);
+    setPaperTradesLoaded(false);
+    setPaperTrades([]);
     fetch('/api/breakout/live-scan', { headers: authHeaders() })
-      .then(r => r.json())
-      .then(d => {
-        if (d.ok) {
-          setCandidates(d.candidates || []);
-          setPaperTrades(d.paperTrades || []);
-          setIsLiveMStockData(Boolean(d.isLiveMStockData));
-          setScanDataNotice(d.dataNotice || null);
-          if (d.paperSummary) setPaperSummary(d.paperSummary);
-          setLiveScanTimestamp(d.timestamp || new Date().toLocaleTimeString());
-          if (!selectedCandidate && d.candidates && d.candidates.length > 0) {
-            setSelectedCandidate(d.candidates[0]);
-          }
-        }
-        setIsLiveScanning(false);
+      .then(async r => {
+        const d = await r.json();
+        if (!r.ok || !d.ok) throw new Error(d.error || 'Live quote scan failed.');
+        return d;
       })
-      .catch(() => setIsLiveScanning(false));
+      .then(d => {
+        const nextCandidates: LiveBreakoutScanItem[] = Array.isArray(d.candidates) ? d.candidates : [];
+        setCandidates(nextCandidates);
+        setSelectedCandidate(current => current
+          ? nextCandidates.find(candidate => candidate.symbol === current.symbol) || nextCandidates[0] || null
+          : nextCandidates[0] || null);
+        const nextPaperTrades = Array.isArray(d.paperTrades) ? d.paperTrades : null;
+        setPaperTrades(nextPaperTrades || []);
+        setIsLiveMStockData(Boolean(d.isLiveMStockData));
+        setScanDataNotice(d.dataNotice || null);
+        setDataReceivedAt(d.isLiveMStockData ? d.dataReceivedAt || null : null);
+        if (d.paperSummary && nextPaperTrades) {
+          setPaperSummary(d.paperSummary);
+          setPaperTradesLoaded(true);
+        }
+        setLiveScanTimestamp(d.timestamp || new Date().toLocaleTimeString());
+      })
+      .catch(error => {
+        setCandidates([]);
+        setSelectedCandidate(null);
+        setIsLiveMStockData(false);
+        setScanDataNotice(`Scan failed: ${error instanceof Error ? error.message : 'Live quote data is unavailable.'} Previous candidate prices were cleared.`);
+        setDataReceivedAt(null);
+        setLiveScanTimestamp('Unavailable');
+        setPaperTrades([]);
+        setPaperTradesLoaded(false);
+      })
+      .finally(() => {
+        liveScanInFlight.current = false;
+        setIsLiveScanning(false);
+      });
   };
 
   // Auto-scan timer
   useEffect(() => {
     fetchStatus();
     executeLiveScan();
-    runBacktest();
   }, []);
 
   useEffect(() => {
     if (sessionToken) {
       fetchStatus();
+      executeLiveScan();
     }
   }, [sessionToken]);
 
@@ -150,10 +221,10 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
     if (autoScanActive) {
       timer = setInterval(() => {
         executeLiveScan();
-      }, 7000);
+      }, 60_000);
     }
     return () => clearInterval(timer);
-  }, [autoScanActive]);
+  }, [autoScanActive, sessionToken]);
 
   const handleSquareOff = (tradeId: string) => {
     setSquaringOffId(tradeId);
@@ -208,6 +279,8 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
 
   const runBacktest = () => {
     setBacktestLoading(true);
+    setBacktestReport(null);
+    setBacktestError(null);
     fetch('/api/breakout/backtest', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -225,12 +298,16 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
         slippageBps
       })
     })
-      .then(r => r.json())
-      .then(d => {
-        if (d.ok) setBacktestReport(d.report);
-        setBacktestLoading(false);
+      .then(async r => {
+        const data = await r.json();
+        if (!r.ok || !data.ok) throw new Error(data.error || 'Backtest data is unavailable.');
+        return data;
       })
-      .catch(() => setBacktestLoading(false));
+      .then(d => {
+        setBacktestReport(d.report);
+      })
+      .catch(error => setBacktestError(error instanceof Error ? error.message : 'Backtest data is unavailable.'))
+      .finally(() => setBacktestLoading(false));
   };
 
   const preBreakoutCount = candidates.filter(c => c.category === 'PRE_BREAKOUT').length;
@@ -277,14 +354,14 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
             </span>
             <span className="px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-xs font-semibold flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-              Phase 7: Live Paper Trading Active
+              Paper Trading Only
             </span>
             <span className="px-3 py-1 rounded-full bg-rose-500/10 text-rose-400 border border-rose-500/20 text-xs font-semibold flex items-center gap-1">
               <Shield className="w-3.5 h-3.5" />
               Live Orders Hard-Blocked (HTTP 403)
             </span>
           </div>
-          <h2 className="text-2xl font-bold tracking-tight text-white">NSE Intraday Breakout Detection & Paper Blotter</h2>
+          <h2 className="text-2xl font-bold tracking-tight text-white">NSE Intraday Breakout Scanner & Paper Trades</h2>
           <p className="text-sm text-slate-400 mt-1">
             Causal breakout state detection, explainable 0–100 scoring, simulated paper execution with MFE/MAE tracking, and statutory charges.
           </p>
@@ -293,6 +370,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
         <div className="flex items-center gap-2.5">
           <button
             onClick={() => setAutoScanActive(!autoScanActive)}
+            aria-pressed={autoScanActive}
             className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition border ${
               autoScanActive
                 ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
@@ -300,7 +378,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
             }`}
           >
             {autoScanActive ? <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" /> : <Pause className="w-3.5 h-3.5" />}
-            <span>Auto-Scan {autoScanActive ? 'ON (7s)' : 'PAUSED'}</span>
+            <span>Auto-Scan {autoScanActive ? 'ON (1m)' : 'PAUSED'}</span>
           </button>
 
           <button
@@ -323,17 +401,27 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
         </div>
       </div>
 
-      {scanDataNotice && !isLiveMStockData && (
-        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-2.5 text-xs text-amber-200 flex items-center justify-between gap-3">
-          <span><strong>Offline Baseline Mode:</strong> {scanDataNotice}</span>
-          <span className="font-mono text-[11px] text-amber-300 whitespace-nowrap">Read-Only Paper</span>
+      {scanDataNotice && (
+        <div role="status" className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3">
+          <span><strong>{isLiveMStockData ? 'MStock Candle Status:' : 'No Verified MStock Candles:'}</strong> {scanDataNotice}</span>
+          {dataReceivedAt && (
+            <span className="font-mono text-[11px] text-amber-300 whitespace-nowrap">
+              Response received {new Date(dataReceivedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST
+            </span>
+          )}
+          <span className="font-mono text-[11px] text-amber-300 whitespace-nowrap">Paper only</span>
         </div>
       )}
+
+      <div role="note" className="rounded-xl border border-slate-700 bg-slate-900/60 px-4 py-3 text-xs text-slate-300">
+        <strong className="text-cyan-300">Scanner source:</strong> Candidate prices and indicators are derived from date-matched MStock Type B one-minute candles. The latest candle expires after 120 seconds; provider timestamps are not independently exchange-certified. Paper results are simulated.
+      </div>
 
       {/* Nifty 500 Data Coverage & Category Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
         <button
           onClick={() => { setSelectedCategory('ALL'); setTop20Only(true); }}
+          aria-pressed={selectedCategory === 'ALL' && top20Only}
           className={`text-left p-3.5 rounded-xl border transition ${
             selectedCategory === 'ALL' && top20Only
               ? 'bg-emerald-500/10 border-emerald-500/40'
@@ -342,13 +430,14 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
         >
           <div className="text-[11px] text-slate-400 font-medium">Top 20 Candidates</div>
           <div className="text-xl font-bold font-mono text-white mt-1">
-            {Math.min(20, candidates.length)} <span className="text-xs text-slate-500">/ {candidates.length}</span>
+            {isLiveMStockData ? <>{Math.min(20, candidates.length)} <span className="text-xs text-slate-500">/ {candidates.length}</span></> : 'Unavailable'}
           </div>
           <div className="text-[10px] text-emerald-400 mt-0.5">Ranked by 0–100 Score</div>
         </button>
 
         <button
           onClick={() => setSelectedCategory('PRE_BREAKOUT')}
+          aria-pressed={selectedCategory === 'PRE_BREAKOUT'}
           className={`text-left p-3.5 rounded-xl border transition ${
             selectedCategory === 'PRE_BREAKOUT'
               ? 'bg-amber-500/10 border-amber-500/40'
@@ -356,12 +445,13 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
           }`}
         >
           <div className="text-[11px] text-slate-400 font-medium">Pre-Breakout Stocks</div>
-          <div className="text-xl font-bold font-mono text-amber-400 mt-1">{preBreakoutCount}</div>
+          <div className="text-xl font-bold font-mono text-amber-400 mt-1">{isLiveMStockData ? preBreakoutCount : 'Unavailable'}</div>
           <div className="text-[10px] text-slate-500 mt-0.5">Near Resistance + RVOL</div>
         </button>
 
         <button
           onClick={() => setSelectedCategory('CONFIRMED_GROUP')}
+          aria-pressed={selectedCategory === 'CONFIRMED_GROUP'}
           className={`text-left p-3.5 rounded-xl border transition ${
             selectedCategory === 'CONFIRMED_GROUP'
               ? 'bg-cyan-500/10 border-cyan-500/40'
@@ -369,12 +459,13 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
           }`}
         >
           <div className="text-[11px] text-slate-400 font-medium">Confirmed Breakouts</div>
-          <div className="text-xl font-bold font-mono text-cyan-400 mt-1">{confirmedBreakoutCount}</div>
+          <div className="text-xl font-bold font-mono text-cyan-400 mt-1">{isLiveMStockData ? confirmedBreakoutCount : 'Unavailable'}</div>
           <div className="text-[10px] text-slate-500 mt-0.5">Breakout + Sustained</div>
         </button>
 
         <button
           onClick={() => setSelectedCategory('FAILED_BREAKOUT')}
+          aria-pressed={selectedCategory === 'FAILED_BREAKOUT'}
           className={`text-left p-3.5 rounded-xl border transition ${
             selectedCategory === 'FAILED_BREAKOUT'
               ? 'bg-rose-500/10 border-rose-500/40'
@@ -382,7 +473,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
           }`}
         >
           <div className="text-[11px] text-slate-400 font-medium">Failed Breakouts</div>
-          <div className="text-xl font-bold font-mono text-rose-400 mt-1">{failedBreakoutCount}</div>
+          <div className="text-xl font-bold font-mono text-rose-400 mt-1">{isLiveMStockData ? failedBreakoutCount : 'Unavailable'}</div>
           <div className="text-[10px] text-slate-500 mt-0.5">Resistance Rejection</div>
         </button>
 
@@ -401,15 +492,16 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
             )}
           </div>
           <div className="text-xl font-bold font-mono text-white mt-1">
-            {dataStatus?.universeTotal || 500}
+            {dataStatus?.universeTotal ?? '—'}
             {dataStatus?.mappedCount > 0 && (
               <span className="text-xs text-slate-400 ml-1.5 font-normal">({dataStatus.mappedCount} mapped)</span>
             )}
           </div>
           <div className="text-[10px] mt-0.5">
             {dataStatus?.scripMasterDate ? (
-              <span className={dataStatus.scripMasterIsToday ? 'text-emerald-400' : 'text-amber-400'}>
-                ScripMaster: {dataStatus.scripMasterDate} {dataStatus.scripMasterIsToday ? '(Today)' : '(Older)'}
+              <span className={isScripMasterCurrentForToday ? 'text-emerald-400' : 'text-amber-400'}>
+                ScripMaster ({dataStatus.scripMasterSource || 'source unavailable'}): {dataStatus.scripMasterDate} {isScripMasterCurrentForToday ? '(Today)' : '(Older)'}
+                {dataStatus.scripMasterFetchedAt && <span className="text-slate-500"> · retrieved {new Date(dataStatus.scripMasterFetchedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST</span>}
               </span>
             ) : (
               <span className="text-slate-500">ScripMaster: Not Cached</span>
@@ -420,22 +512,28 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
         <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-3.5">
           <div className="text-[11px] text-slate-400 font-medium">Historical Backtest</div>
           <div className={`text-xl font-bold font-mono mt-1 ${(backtestReport?.winRate ?? 0) >= 50 ? 'text-emerald-400' : 'text-amber-400'}`}>
-            {backtestReport ? `${backtestReport.winRate.toFixed(1)}% WR` : 'Ready'}
+            {backtestReport ? `${backtestReport.winRate.toFixed(1)}% WR` : backtestLoading ? 'Checking data…' : 'Unavailable'}
           </div>
           <div className="text-[10px] text-slate-500 mt-0.5">
-            {backtestReport ? `${backtestReport.totalTrades} Trades (${backtestSymbol})` : 'Causal Simulator'}
+            {backtestReport ? `${backtestReport.totalTrades} Trades (${backtestSymbol})` : 'Verified history required'}
           </div>
         </div>
       </div>
+
+      {backtestError && (
+        <div role="alert" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <strong>Backtest results withheld:</strong> {backtestError}
+        </div>
+      )}
 
       {/* Phase 7: Live Paper Trading Blotter Metrics */}
       <div className="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Activity className="w-5 h-5 text-emerald-400" />
-            <h3 className="text-lg font-bold text-white">Live Paper Trading Blotter (Phase 7)</h3>
+            <h3 className="text-lg font-bold text-white">Paper Trade Blotter</h3>
             <span className="text-xs text-slate-400">
-              Last Tick: <strong className="font-mono text-cyan-300">{liveScanTimestamp || 'Live'}</strong>
+              Last Scan: <strong className="font-mono text-cyan-300">{liveScanTimestamp || 'Not scanned'}</strong>
             </span>
           </div>
 
@@ -453,37 +551,42 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
             </button>
           </div>
         </div>
+        <p className="text-[11px] text-slate-500">
+          Open-position prices and unrealized P&amp;L use current-session MStock one-minute candles and are hidden when the last candle is over 120 seconds old. Closed paper results are simulated, not broker fills.
+        </p>
 
         {/* Paper Blotter KPI Cards */}
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
           <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
             <div className="text-[11px] text-slate-400">Active Open Positions</div>
             <div className="text-xl font-bold font-mono text-cyan-400 mt-1">
-              {paperSummary.activePositions}
+              {paperTradesLoaded ? paperSummary.activePositions : 'Unavailable'}
             </div>
-            <div className="text-[10px] text-slate-500 mt-0.5">Monitoring in Real Time</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">Position state; mark freshness shown per row</div>
           </div>
 
           <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
             <div className="text-[11px] text-slate-400">Closed Positions</div>
             <div className="text-xl font-bold font-mono text-white mt-1">
-              {paperSummary.closedPositions}
+              {paperTradesLoaded ? paperSummary.closedPositions : 'Unavailable'}
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">SL / Target / Rejection</div>
           </div>
 
           <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
             <div className="text-[11px] text-slate-400">Unrealized P&L</div>
-            <div className={`text-xl font-bold font-mono mt-1 ${paperSummary.totalUnrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              ₹{paperSummary.totalUnrealizedPnl.toLocaleString()}
+            <div className={`text-xl font-bold font-mono mt-1 ${paperSummary.totalUnrealizedPnl !== null && paperSummary.totalUnrealizedPnl >= 0 ? 'text-emerald-400' : paperSummary.totalUnrealizedPnl === null ? 'text-slate-400' : 'text-rose-400'}`}>
+              {!paperTradesLoaded || hasStaleOpenPaperMarks || paperSummary.totalUnrealizedPnl === null
+                ? 'Unavailable (stale mark)'
+                : `₹${paperSummary.totalUnrealizedPnl.toLocaleString()}`}
             </div>
-            <div className="text-[10px] text-slate-500 mt-0.5">After Indian Taxes</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">{!paperTradesLoaded ? 'Awaiting verified blotter data' : paperSummary.unpricedOpenPositions > 0 || hasStaleOpenPaperMarks ? 'Fresh MStock mark required' : 'After Indian Taxes · paper estimate'}</div>
           </div>
 
           <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
             <div className="text-[11px] text-slate-400">Realized P&L</div>
             <div className={`text-xl font-bold font-mono mt-1 ${paperSummary.totalRealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-              ₹{paperSummary.totalRealizedPnl.toLocaleString()}
+              {paperTradesLoaded ? `₹${paperSummary.totalRealizedPnl.toLocaleString()}` : 'Unavailable'}
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">Completed Paper Orders</div>
           </div>
@@ -491,7 +594,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
           <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800">
             <div className="text-[11px] text-slate-400">Paper Win Rate</div>
             <div className="text-xl font-bold font-mono text-emerald-400 mt-1">
-              {paperSummary.winRate.toFixed(1)}%
+              {paperTradesLoaded ? `${paperSummary.winRate.toFixed(1)}%` : 'Unavailable'}
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">Closed Trades Edge</div>
           </div>
@@ -520,7 +623,9 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
 
           {displayedPaperTrades.length === 0 ? (
             <div className="bg-slate-950 rounded-xl p-8 border border-slate-800 text-center text-slate-500 text-xs">
-              No paper positions generated yet. Click "Scan Market Now" or wait for the auto-scanner to detect confirmed breakouts with Score ≥ 70.
+              {paperTradesLoaded
+                ? 'No paper positions are currently recorded. This is a verified empty blotter for the latest scan.'
+                : 'Paper blotter data is unavailable until a market scan succeeds; no zero-trade result is assumed.'}
             </div>
           ) : (
             <div className="overflow-x-auto rounded-xl border border-slate-800 max-h-72 overflow-y-auto">
@@ -546,7 +651,8 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                           {pt.symbol}
                           <ArrowUpRight className="w-3 h-3 text-cyan-400" />
                         </div>
-                        <div className="text-[10px] text-slate-500">{pt.signalTime} IST</div>
+                        <div className="text-[10px] text-slate-500">Entry: {pt.signalTime} IST</div>
+                        <div className="text-[10px] text-slate-500">Price as of: {pt.marketDate || 'unknown'} {pt.lastCandleTime || ''} IST</div>
                       </td>
                       <td className="px-3 py-2.5">
                         <span className={`px-2 py-0.5 rounded text-[10px] font-sans font-semibold ${
@@ -562,7 +668,9 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                         <div className="text-[10px] text-slate-500">BO: ₹{pt.breakoutLevel}</div>
                       </td>
                       <td className="px-3 py-2.5">
-                        <div className="font-bold text-white">₹{pt.currentPrice.toFixed(2)}</div>
+                        <div className="font-bold text-white">
+                          {pt.status === 'OPEN' && !isFreshPaperTradeMark(pt) ? 'Unavailable (stale)' : `₹${pt.currentPrice.toFixed(2)}`}
+                        </div>
                         <div className="text-[10px] text-emerald-400/80">Tgt: ₹{pt.targetPrice}</div>
                       </td>
                       <td className="px-3 py-2.5">
@@ -573,11 +681,11 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                         {pt.score}
                       </td>
                       <td className="px-3 py-2.5">
-                        <div className={`font-bold ${pt.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          ₹{pt.netPnl.toFixed(2)}
+                        <div className={`font-bold ${pt.status === 'OPEN' && !isFreshPaperTradeMark(pt) ? 'text-slate-500' : pt.netPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {pt.status === 'OPEN' && !isFreshPaperTradeMark(pt) ? 'Unavailable' : `₹${pt.netPnl.toFixed(2)}`}
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          {pt.pnlPct >= 0 ? '+' : ''}{pt.pnlPct.toFixed(2)}%
+                          {pt.status === 'OPEN' && !isFreshPaperTradeMark(pt) ? 'Stale market mark' : `${pt.pnlPct >= 0 ? '+' : ''}${pt.pnlPct.toFixed(2)}%`}
                         </div>
                       </td>
                       <td className="px-3 py-2.5">
@@ -595,7 +703,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                         {pt.status === 'OPEN' ? (
                           <button
                             onClick={() => handleSquareOff(pt.id)}
-                            disabled={squaringOffId === pt.id}
+                            disabled={squaringOffId === pt.id || !isFreshPaperTradeMark(pt)}
                             className="px-2 py-1 rounded bg-rose-600/80 hover:bg-rose-500 text-white text-[10px] font-semibold transition"
                           >
                             {squaringOffId === pt.id ? 'Exiting...' : 'Square Off'}
@@ -628,7 +736,8 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                 <Search className="w-4 h-4 absolute left-3 top-3 text-slate-400" />
                 <input
                   type="text"
-                  placeholder="Search symbol..."
+                  placeholder="Search symbol, company, or sector..."
+                  aria-label="Search candidates by symbol, company, or sector"
                   value={searchTerm}
                   onChange={e => setSearchTerm(e.target.value)}
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-4 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
@@ -651,6 +760,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                 <button
                   key={cat.id}
                   onClick={() => setSelectedCategory(cat.id)}
+                  aria-pressed={selectedCategory === cat.id}
                   className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition ${
                     selectedCategory === cat.id
                       ? 'bg-emerald-500 text-white shadow'
@@ -662,16 +772,22 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
               ))}
             </div>
 
-            <button
-              onClick={() => setTop20Only(!top20Only)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
-                top20Only
-                  ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
-                  : 'bg-slate-800 text-slate-400 border-slate-700'
-              }`}
-            >
-              {top20Only ? 'Showing Top 20' : 'Showing All'}
-            </button>
+            <div className="flex flex-col items-end gap-1">
+              <button
+                onClick={() => setTop20Only(!top20Only)}
+                aria-pressed={top20Only}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition ${
+                  top20Only
+                    ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                }`}
+              >
+                Top 20 limit: {top20Only ? 'On' : 'Off'}
+              </button>
+              <span className="text-[10px] text-slate-500 text-right">
+                Applies only when no category or search filter is active.
+              </span>
+            </div>
           </div>
 
           {/* Candidates Table */}
@@ -690,7 +806,19 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
-                {filteredCandidates.map(c => {
+                {filteredCandidates.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-10 text-center text-slate-500">
+                      {isLiveScanning
+                        ? 'Scanning the market for candidates…'
+                        : candidates.length === 0
+                        ? scanDataNotice
+                          ? 'No candidates can be calculated until valid MStock quotes are available.'
+                          : 'No scan results yet. Use Scan Market Now or wait for Auto-Scan.'
+                        : 'No candidates match these filters. Try another category or clear the search.'}
+                    </td>
+                  </tr>
+                ) : filteredCandidates.map(c => {
                   const aboveVwapPct = c.vwap > 0 ? Math.round(((c.currentPrice - c.vwap) / c.vwap) * 10000) / 100 : 0;
                   return (
                     <tr
@@ -722,8 +850,8 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                       <td className="px-3 py-3 font-mono text-cyan-400 font-semibold">
                         {c.rvol}x
                       </td>
-                      <td className={`px-3 py-3 font-mono font-semibold ${c.relativeStrength >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {c.relativeStrength >= 0 ? '+' : ''}{c.relativeStrength.toFixed(2)}%
+                      <td className="px-3 py-3 font-mono font-semibold text-slate-500">
+                        {c.relativeStrength === null ? 'Unavailable' : `${c.relativeStrength >= 0 ? '+' : ''}${c.relativeStrength.toFixed(2)}%`}
                       </td>
                       <td className="px-3 py-3">
                         <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold ${
@@ -737,6 +865,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                       </td>
                       <td className="px-3 py-3 font-mono text-slate-400">
                         {c.signalTime}
+                        <span className="block text-[9px] text-slate-500">{c.marketDate} IST · MStock candle</span>
                       </td>
                       <td className="px-3 py-3 text-right font-mono font-bold">
                         <span className={`px-2 py-1 rounded-lg ${
@@ -796,6 +925,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                 </div>
 
                 <button
+                  disabled={selectedCandidate.dataSource !== 'MSTOCK_INTRADAY'}
                   onClick={() => {
                     fetch('/api/breakout/paper-trades/buy', {
                       method: 'POST',
@@ -810,7 +940,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                       .then(r => r.json())
                       .then(() => executeLiveScan());
                   }}
-                  className="w-full mt-3 flex items-center justify-center gap-2 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white font-semibold text-xs shadow-md shadow-emerald-500/20 transition"
+                  className="w-full mt-3 flex items-center justify-center gap-2 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white font-semibold text-xs shadow-md shadow-emerald-500/20 transition disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Zap className="w-3.5 h-3.5" />
                   <span>Execute Simulated Paper Order ({selectedCandidate.symbol})</span>

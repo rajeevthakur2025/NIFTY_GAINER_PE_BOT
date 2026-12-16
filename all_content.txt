@@ -1,0 +1,560 @@
+=== TYPES.TS ===
+export type BreakoutSignalCategory =
+  | 'PRE_BREAKOUT'
+  | 'BREAKOUT'
+  | 'BREAKOUT_CONFIRMATION'
+  | 'FAILED_BREAKOUT';
+
+export interface IndicatorSnapshot {
+  rvol: number;                  // Relative volume vs baseline
+  vwap: number;                  // Volume Weighted Average Price
+  volAccel: number;              // Volume acceleration ratio
+  rsi: number;                   // RSI (14)
+  momentum: number;              // Rate of change / momentum score
+  relativeStrengthVsNifty: number; // Stock return % minus Nifty return %
+  bidAskImbalance: number | null;// (totBuy - totSell) / (totBuy + totSell) [live quote only]
+  candleRangeExpansion: number;  // (high - low) / average range
+  resistanceProximityPct: number;// Distance % to resistance level
+  pdhBreakout: boolean;          // Crossed previous day high
+  intradayHighBreakout: boolean; // Crossed session intraday high
+}
+
+export interface BreakoutScoreResult {
+  totalScore: number;            // 0 to 100
+  category: BreakoutSignalCategory;
+  breakoutLevel: number;
+  breakdown: {
+    indicator: string;
+    raw: number;
+    normalized: number; // 0 to 15/20
+    weight: number;
+    points: number;
+    reason: string;
+  }[];
+}
+
+export interface BreakoutCandleBar {
+  time: string; // "09:15", "09:16", etc.
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  vwap?: number;
+}
+
+export interface PaperBreakoutTrade {
+  id: string;
+  symbol: string;
+  signalTime: string;
+  marketDate?: string;
+  lastCandleTime?: string;
+  category: BreakoutSignalCategory;
+  signalPrice: number;
+  breakoutLevel: number;
+  currentPrice: number;
+  currentPriceAsOfMs?: number;
+  highestPriceSinceSignal: number;
+  lowestPriceSinceSignal: number;
+  mfe: number; // Maximum Favorable Excursion %
+  mae: number; // Maximum Adverse Excursion %
+  stopLossPrice: number;
+  targetPrice: number;
+  quantity: number;
+  status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'FAILED_BREAKOUT_EXIT' | 'SQUARED_OFF';
+  exitPrice?: number;
+  exitTime?: string;
+  exitReason?: string;
+  grossPnl: number;
+  netPnl: number;
+  pnlPct: number;
+  commission: number;
+  score: number;
+  indicators: {
+    rvol: number;
+    vwap: number;
+    volAccel: number;
+    rsi: number;
+    momentum: number;
+    relativeStrengthVsNifty: number | null;
+    bidAskImbalance: number | null;
+  };
+}
+
+export interface LiveBreakoutScanItem {
+  symbol: string;
+  name: string;
+  sector: string;
+  instrumentToken: string;
+  dataSource: 'MSTOCK_INTRADAY';
+  marketDate: string;
+  lastCandleTime: string;
+  lastCandleTimestamp: number;
+  dataReceivedAt: string;
+  currentPrice: number;
+  open: number;
+  high: number;
+  low: number;
+  vwap: number;
+  rvol: number;
+  volumeAcceleration: number;
+  rsi: number;
+  relativeStrength: number | null;
+  breakoutLevel: number;
+  category: BreakoutSignalCategory;
+  score: number;
+  scoreBreakdown: Record<string, { weight: number; points: number; explanation: string }>;
+  signalTime: string;
+  bidAskImbalance: number | null;
+}
+
+
+
+=== ORACLELAKEHOUSEDB.TS ===
+import { resolve } from 'node:path';
+
+/**
+ * Reusable Oracle Cloud Autonomous Database / Lakehouse client for Node.js/TypeScript.
+ *
+ * Uses the official `oracledb` driver in Thin mode (no Instant Client required).
+ * Reads credentials from `.env` / `process.env` (`ORACLE_DB_*`).
+ *
+ * Install driver when ready:
+ *   npm install oracledb
+ */
+
+export interface OracleLakehouseConfig {
+  user: string;
+  password: string;
+  connectString: string;
+  connectionMode: OracleConnectionMode;
+  walletDir?: string;
+  walletPassword?: string;
+  poolMin?: number;
+  poolMax?: number;
+  poolIncrement?: number;
+  thickMode?: boolean;
+}
+
+export type OracleConnectionMode = 'tls' | 'mtls';
+
+export interface OracleCandleRow {
+  instrumentId: string;
+  timeframe: string;
+  candleTsIst: string;
+  tradeDate: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  openInterest?: number;
+  dataSource: string;
+  ingestedAtUtc?: string;
+}
+
+export function loadOracleConfigFromEnv(
+  overrides: Partial<OracleLakehouseConfig> = {}
+): OracleLakehouseConfig {
+  const user = (overrides.user ?? process.env.ORACLE_DB_USER ?? '').trim();
+  const password = overrides.password ?? process.env.ORACLE_DB_PASSWORD ?? '';
+  const connectString = (
+    overrides.connectString ??
+    process.env.ORACLE_DB_DSN ??
+    process.env.ORACLE_CONNECT_STRING ??
+    ''
+  ).trim();
+  const walletDirValue = (overrides.walletDir ?? process.env.ORACLE_WALLET_DIR ?? '').trim();
+  const walletDir = walletDirValue ? resolve(walletDirValue) : undefined;
+  const walletPassword = overrides.walletPassword ?? (process.env.ORACLE_WALLET_PASSWORD || undefined);
+  const requestedMode = String(
+    overrides.connectionMode ?? (walletDir && walletPassword ? 'mtls' : 'tls')
+  ).trim().toLowerCase();
+
+  if (!user || !password || !connectString) {
+    throw new Error(
+      'Missing Oracle DB credentials. Set ORACLE_DB_USER, ORACLE_DB_PASSWORD, and ORACLE_DB_DSN in .env'
+    );
+  }
+  if (requestedMode !== 'tls' && requestedMode !== 'mtls') {
+    throw new Error('Oracle connection mode must be "tls" or "mtls".');
+  }
+  if (requestedMode === 'mtls' && (!walletDir || !walletPassword)) {
+    throw new Error('mTLS requires ORACLE_WALLET_DIR and ORACLE_WALLET_PASSWORD in the server .env file.');
+  }
+
+  return {
+    user,
+    password,
+    connectString,
+    connectionMode: requestedMode,
+    walletDir,
+    walletPassword,
+    poolMin: overrides.poolMin ?? Number(process.env.ORACLE_POOL_MIN || 1),
+    poolMax: overrides.poolMax ?? Number(process.env.ORACLE_POOL_MAX || 5),
+    poolIncrement: overrides.poolIncrement ?? 1,
+    thickMode: overrides.thickMode ?? process.env.ORACLE_THICK_MODE === 'true'
+  };
+}
+
+export function buildOraclePoolOptions(config: OracleLakehouseConfig): Record<string, any> {
+  const poolOpts: Record<string, any> = {
+    user: config.user,
+    password: config.password,
+    connectString: config.connectString,
+    poolMin: config.poolMin ?? 1,
+    poolMax: config.poolMax ?? 5,
+    poolIncrement: config.poolIncrement ?? 1
+  };
+
+  if (config.connectionMode === 'mtls') {
+    if (!config.walletDir || !config.walletPassword) {
+      throw new Error('mTLS requires ORACLE_WALLET_DIR and ORACLE_WALLET_PASSWORD in the server .env file.');
+    }
+    poolOpts.configDir = config.walletDir;
+    poolOpts.walletLocation = config.walletDir;
+    poolOpts.walletPassword = config.walletPassword;
+  }
+
+  return poolOpts;
+}
+
+export class OracleLakehouseDb {
+  private readonly config: OracleLakehouseConfig;
+  private oracledbMod: any = null;
+  private pool: any = null;
+  private poolInitPromise: Promise<any> | null = null;
+
+  constructor(config?: Partial<OracleLakehouseConfig>) {
+    this.config = loadOracleConfigFromEnv(config);
+  }
+
+  private async loadDriver(): Promise<any> {
+    if (this.oracledbMod) return this.oracledbMod;
+    let mod: any;
+    try {
+      // Dynamic import keeps `tsc --noEmit` clean even before `npm install oracledb`
+      const pkgName = 'oracledb';
+      mod = await import(pkgName);
+    } catch {
+      throw new Error('Package "oracledb" is not installed. Run: npm install oracledb');
+    }
+    const oracledb = mod.default ?? mod;
+    if (this.config.thickMode && typeof oracledb.initOracleClient === 'function') {
+      oracledb.initOracleClient();
+    }
+    oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
+    this.oracledbMod = oracledb;
+    return oracledb;
+  }
+
+  async initPool(): Promise<any> {
+    if (this.pool) return this.pool;
+    if (this.poolInitPromise) return this.poolInitPromise;
+
+    this.poolInitPromise = (async () => {
+      const oracledb = await this.loadDriver();
+      const poolOpts = buildOraclePoolOptions(this.config);
+      this.pool = await oracledb.createPool(poolOpts);
+      return this.pool;
+    })();
+
+    try {
+      return await this.poolInitPromise;
+    } finally {
+      this.poolInitPromise = null;
+    }
+  }
+
+  async withConnection<T>(fn: (connection: any, oracledb: any) => Promise<T>): Promise<T> {
+    const pool = await this.initPool();
+    const connection = await pool.getConnection();
+    try {
+      return await fn(connection, this.oracledbMod);
+    } finally {
+      await connection.close();
+    }
+  }
+
+  async healthCheck(): Promise<boolean> {
+    return this.withConnection(async conn => {
+      const res = await conn.execute('SELECT 1 AS OK FROM DUAL');
+      return Array.isArray(res?.rows) && res.rows.length > 0;
+    });
+  }
+
+  async query<T = Record<string, any>>(sql: string, binds: Record<string, any> | any[] = {}): Promise<T[]> {
+    return this.withConnection(async conn => {
+      const res = await conn.execute(sql, binds);
+      return (res?.rows ?? []) as T[];
+    });
+  }
+
+  async execute(
+    sql: string,
+    binds: Record<string, any> | any[] = {},
+    autoCommit = true
+  ): Promise<number> {
+    return this.withConnection(async conn => {
+      const res = await conn.execute(sql, binds, { autoCommit });
+      return Number(res?.rowsAffected ?? 0);
+    });
+  }
+
+  /**
+   * Idempotent batch upsert into MARKET_CANDLES (aligned with marketDb.ts Oracle DDL).
+   */
+  async upsertCandles(candles: OracleCandleRow[]): Promise<number> {
+    if (!candles.length) return 0;
+    const nowUtc = new Date().toISOString();
+    const sql = `
+      MERGE INTO MARKET_CANDLES tgt
+      USING (
+        SELECT
+          :instrumentId  AS instrument_id,
+          :timeframe     AS timeframe,
+          :candleTsIst   AS candle_ts_ist,
+          :tradeDate     AS trade_date,
+          :openPrice     AS open_price,
+          :highPrice     AS high_price,
+          :lowPrice      AS low_price,
+          :closePrice    AS close_price,
+          :volume        AS volume,
+          :openInterest  AS open_interest,
+          :dataSource    AS data_source,
+          :ingestedAtUtc AS ingested_at_utc
+        FROM DUAL
+      ) src
+      ON (
+        tgt.instrument_id = src.instrument_id
+        AND tgt.timeframe = src.timeframe
+        AND tgt.candle_ts_ist = src.candle_ts_ist
+      )
+      WHEN MATCHED THEN UPDATE SET
+        tgt.trade_date      = src.trade_date,
+        tgt.open_price      = src.open_price,
+        tgt.high_price      = src.high_price,
+        tgt.low_price       = src.low_price,
+        tgt.close_price     = src.close_price,
+        tgt.volume          = src.volume,
+        tgt.open_interest   = src.open_interest,
+        tgt.data_source     = src.data_source,
+        tgt.ingested_at_utc = src.ingested_at_utc
+      WHEN NOT MATCHED THEN INSERT (
+        instrument_id, timeframe, candle_ts_ist, trade_date,
+        open_price, high_price, low_price, close_price,
+        volume, open_interest, data_source, ingested_at_utc
+      ) VALUES (
+        src.instrument_id, src.timeframe, src.candle_ts_ist, src.trade_date,
+        src.open_price, src.high_price, src.low_price, src.close_price,
+        src.volume, src.open_interest, src.data_source, src.ingested_at_utc
+      )`;
+
+    const binds = candles.map(c => ({
+      instrumentId: c.instrumentId,
+      timeframe: c.timeframe,
+      candleTsIst: c.candleTsIst,
+      tradeDate: c.tradeDate,
+      openPrice: c.open,
+      highPrice: c.high,
+      lowPrice: c.low,
+      closePrice: c.close,
+      volume: c.volume ?? 0,
+      openInterest: c.openInterest ?? 0,
+      dataSource: c.dataSource,
+      ingestedAtUtc: c.ingestedAtUtc ?? nowUtc
+    }));
+
+    return this.withConnection(async conn => {
+      const res = await conn.executeMany(sql, binds, { autoCommit: true });
+      return Number(res?.rowsAffected ?? candles.length);
+    });
+  }
+
+  async close(): Promise<void> {
+    if (this.pool) {
+      await this.pool.close(5);
+      this.pool = null;
+    }
+  }
+}
+
+let sharedOracleDb: OracleLakehouseDb | null = null;
+
+export function getOracleLakehouseDb(): OracleLakehouseDb {
+  if (!sharedOracleDb) {
+    sharedOracleDb = new OracleLakehouseDb();
+  }
+  return sharedOracleDb;
+}
+
+
+=== CANDLEDATA.TS (first 5000) ===
+export interface TickData {
+  time: string; // e.g. "09:16:12"
+  minute: string; // e.g. "09:16"
+  spot_ltp: number;
+  spot_bid: number;
+  spot_ask: number;
+  put_ltp: number;
+  put_bid: number;
+  put_ask: number;
+  spread: number;
+  volume: number;
+  aggressor: 'BUY' | 'SELL';
+}
+
+export interface Candle {
+  time: string; // "09:15:00", "09:16:00", etc.
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  put_open: number;
+  put_high: number;
+  put_low: number;
+  put_close: number;
+  ticks: TickData[];
+}
+
+export interface TimingStrategy {
+  id: '15m' | '30m' | '45m';
+  name: string;
+  exitTime: string;
+  durationMinutes: number;
+  tagline: string;
+  description: string;
+  pros: string[];
+  cons: string[];
+}
+
+export const TIMING_STRATEGIES: TimingStrategy[] = [
+  {
+    id: '15m',
+    name: '15-Min Quick Scalp',
+    exitTime: '09:30:00',
+    durationMinutes: 14,
+    tagline: 'Standard Fast Exit (Anti-Theta)',
+    description: 'Squares off at 09:30 AM sharp to eliminate post-opening time decay and avoid intraday volatility whipsaws.',
+    pros: ['Completely shields position from intraday theta decay', 'Locks quick profits on rapid opening momentum dips', 'Highest trade turnaround and capital recycling'],
+    cons: ['Exits before secondary breakdown waves develop', 'May miss multi-legged morning trend continuations']
+  },
+  {
+    id: '30m',
+    name: '30-Min Trend Extension',
+    exitTime: '09:45:00',
+    durationMinutes: 29,
+    tagline: 'Momentum Continuation (+30 Min Extension)',
+    description: 'Extends holding window till 09:45 AM to capture secondary breakdown waves when morning low is breached.',
+    pros: ['Captures the largest daily Put option price expansions', 'Exploits institutional sell flows following morning retests', 'Highest average gross P&L on strong trending breakdown days'],
+    cons: ['Exposes option to 15 extra minutes of theta decay if stock chops', 'Requires strict stop-loss if opening low is not broken']
+  },
+  {
+    id: '45m',
+    name: '45-Min Full Session',
+    exitTime: '10:00:00',
+    durationMinutes: 44,
+    tagline: 'Complete Opening Session (10:00 AM Close)',
+    description: 'Maintains position through the entire opening hour up to 10:00 AM IST before midday liquidity drought sets in.',
+    pros: ['Captures full morning trend cycles and large intraday extensions', 'Allows volatile stocks ample room to complete mean-reversion waves', 'Full-session clarity on pre-noon order flow'],
+    cons: ['Noticeable options premium erosion from time decay and IV contraction', 'Reversal risk if institutions initiate morning short-covering rallies']
+  }
+];
+
+// Helper to generate realistic ticks for a given 1-minute candle
+function generateTicksForCandle(
+  minuteStr: string,
+  spotO: number,
+  spotH: number,
+  spotL: number,
+  spotC: number,
+  putO: number,
+  putH: number,
+  putL: number,
+  putC: number
+): TickData[] {
+  const seconds = ['08', '19', '31', '44', '57'];
+  const ticks: TickData[] = [];
+
+  const spotPoints = [
+    spotO,
+    spotO + (spotH - spotO) * 0.7,
+    spotL + (spotH - spotL) * 0.3,
+    spotL,
+    spotC
+  ];
+
+  const putPoints = [
+    putO,
+    putO + (putH - putO) * 0.3,
+    putH,
+    putL + (putH - putL) * 0.4,
+    putC
+  ];
+
+  for (let i = 0; i < 5; i++) {
+    const sPrice = Math.round(spotPoints[i] * 100) / 100;
+    const pPrice = Math.round(putPoints[i] * 100) / 100;
+    const spread = 0.25;
+    const aggressor: 'BUY' | 'SELL' = i % 2 === 0 ? 'BUY' : 'SELL';
+
+    ticks.push({
+      time: `${minuteStr}:${seconds[i]}`,
+      minute: minuteStr,
+      spot_ltp: sPrice,
+      spot_bid: Math.round((sPrice - 0.15) * 100) / 100,
+      spot_ask: Math.round((sPrice + 0.15) * 100) / 100,
+      put_ltp: pPrice,
+      put_bid: Math.round((pPrice - spread / 2) * 100) / 100,
+      put_ask: Math.round((pPrice + spread / 2) * 100) / 100,
+      spread: spread,
+      volume: 850 + (i * 240) + ((sPrice * 10) % 500),
+      aggressor
+    });
+  }
+
+  return ticks;
+}
+
+// 46 granular 1-minute candles from 09:15:00 to 10:00:00 IST
+const legacyIllustrativeCandles: Candle[] = [
+  // 09:15 - 09:30: The Initial 15-Minute Window
+  {
+    time: "09:15:00",
+    open: 1280.0,
+    high: 1295.0,
+    low: 1278.0,
+    close: 1290.0,
+    volume: 145000,
+    put_open: 155.0,
+    put_high: 158.0,
+    put_low: 152.0,
+    put_close: 154.5,
+    ticks: generateTicksForCandle("09:15", 1280.0, 1295.0, 1278.0, 1290.0, 155.0, 158.0, 152.0, 154.5)
+  },
+  {
+    time: "09:16:00",
+    open: 1290.0,
+    high: 1292.0,
+    low: 1272.5,
+    close: 1275.0,
+    volume: 220000,
+    put_open: 154.5,
+    put_high: 165.0,
+    put_low: 154.0,
+    put_close: 162.97,
+    ticks: generateTicksForCandle("09:16", 1290.0, 1292.0, 1272.5, 1275.0, 154.5, 165.0, 154.0, 162.97)
+  },
+  {
+    time: "09:17:00",
+    open: 1275.0,
+    high: 1278.0,
+    low: 1268.0,
+    close: 1270.5,
+    volume: 190000,
+    put_open: 162.97,
+    put_high: 170.0,
+    put_low: 160.0,
+    put_close: 167.5,
+    ticks: generateTicksForCan

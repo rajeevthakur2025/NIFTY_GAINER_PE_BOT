@@ -2,122 +2,104 @@
 
 ## Overview
 The **Nifty Top Gainer PE Bot** is an algorithmic trading system that implements the momentum breakdown strategy:
-> **Buy Put Option (PE) on the Nifty 50 Top Gainer when opening candles break down, evaluated across an extended 45-minute window from 09:15 to 10:00 AM IST.**
+> **Buy a Put Option (PE) on a selected Nifty 50 opening gainer when its first spot candle drops at least the configured threshold (default 0.20%) below its open, during one configurable IST entry window.**
+
+Market-data panels label whether values are current-session MStock data, historical candles, or locally stored/imported records. These labels include dates/times where available but do not independently certify provider timestamps against the exchange; current-session values are cleared when their latest validated candle exceeds the 120-second freshness limit.
 
 ---
 
 ## 🎯 Top Gainer Opening Selection Logic
 
 ### Formula
-At market open (09:15:00 AM IST), the bot evaluates **all 50 Nifty constituents simultaneously** using the opening percentage gap formula:
+At market open (09:15:00 AM IST), the bot ranks Nifty constituents with valid, date-matched previous-session close and current-session opening data using:
 
 $$\text{Opening Gap \%} = \frac{\text{Open} - \text{PrevClose}}{\text{PrevClose}} \times 100$$
 
-All 50 stocks are ranked in descending order. By default, **Rank #1** (highest opening percentage gain) is traded, and you can also configure the engine to trade **Rank #2, #3, or #4** (individually or together) from the **Backtest Runner** or **Configuration → Strategy Rules & Gainer Ranking** card.
-- *Zero-Mock Archive Notice*: The offline January 2024 archive contains verified **Rank #1** records only. If you select Ranks #2–#4 without Live MStock API credentials, the dashboard explicitly warns you instead of fabricating offline Rank #2–#4 trades.
+Only symbols with valid daily ranking inputs for the requested market date are ranked. Live Monitor ranks from MStock date-stamped previous-session daily closes and current-session minute candles; symbols missing either input are omitted. The timestamp is provider-supplied, not independently exchange-certified.
+- *Zero-Mock Archive Notice*: The January 2024 option archive lacks underlying 09:15 candle OHLC, so those legacy rows cannot verify the configured opening-drop threshold (default 0.20%) and are withheld. Connect MStock for date-matched spot and PE candles.
 
-### Why You Must Compare All 50 Stocks
-A single stock cannot be evaluated in isolation. For example:
-- On **2024-01-01**:
-  - `TECHM`: $\text{PrevClose} = ₹1,250.00$, $\text{Open} = ₹1,301.50 \rightarrow \mathbf{+4.12\%}$ **(Rank #1 Winner)**
-  - `INDUSINDBK`: $\text{PrevClose} = ₹1,550.00$, $\text{Open} = ₹1,600.00 \rightarrow \mathbf{+3.23\%}$ **(Rank #4)**
-  - `RELIANCE`: $\text{PrevClose} = ₹2,500.00$, $\text{Open} = ₹2,525.00 \rightarrow \mathbf{+1.00\%}$
-- Because **+4.12% > +3.23%**, Tech Mahindra won Rank #1 on January 1, 2024 (`TECHM24JAN3150PE`), while IndusInd Bank ranked #4 (`+3.23%`).
-- IndusInd Bank won Rank #1 on **2024-01-19** with a **+4.55%** gap (`INDUSINDBK24JAN2500PE`).
+### Ranking Coverage
+
+Rank is calculated as `((Open - PrevClose) / PrevClose) × 100` from date-stamped inputs. Results can include fewer than 50 symbols when MStock candles are missing or fail validation; omitted symbols are not filled with cached, offline, or estimated prices.
 
 ---
 
-## ⏱️ Configurable Wait Duration (5–45 Min) & Timing Benchmarks
+## ⏱️ PE Entry Window and Exit Rules
 
-In the **Backtest Runner** or **Configuration** tab, adjust the **Wait Duration From Open** slider (`5–45` minutes from `09:15 AM`, or click quick presets `10m`, `15m`, `20m`, `30m`, `45m`):
-- **10m Wait** → Exit at `09:25 AM IST`
-- **15m Wait (Default)** → Exit at `09:30 AM IST`
-- **20m Wait** → Exit at `09:35 AM IST`
-- **30m Wait** → Exit at `09:45 AM IST`
-- **45m Wait** → Exit at `10:00 AM IST`
+In **PE Backtest** and **Live Monitor**, configure one `Start` / `End` window in IST (default `09:15–09:30`). The Start is inclusive; End is an exclusive entry cutoff and a hard exit. For example, with `09:15–09:30`, new entries are allowed from `09:15` until just before `09:30`, and any open position is hard-exited at `09:30`.
 
-Your saved wait duration is highlighted as a quick-jump milestone in the **45-Min Replay** tab and can be compared live against the 3 standard exit windows in **Backtest Results**:
+Set the shared opening-drop threshold in **Configuration** (default `0.20%`; allowed range `0.01–5.00%`). The first spot candle must have a low at least that configured percentage below its open: `((Open - Low) / Open) × 100 ≥ threshold`. PE Backtest then selects the first valid PE candle within the window; Live Monitor only submits new automatic entries while the window is open.
 
-Understanding when to exit is the critical determinant of profitability in intraday options trading:
-
-### 1. Strategy A: 15-Min Quick Scalp (Exit @ 09:30 AM)
-- **Holding Period**: 14 minutes (09:16 to 09:30 AM).
-- **Core Philosophy**: Anti-Theta Shield. Capture the initial morning panic drop as the opening gap gets filled, then exit before intraday time decay sets in.
-- **When to Use**: High implied volatility days or choppy market conditions where stocks quickly form a morning base.
-
-### 2. Strategy B: 30-Min Trend Extension (Exit @ 09:45 AM)
-- **Holding Period**: 29 minutes (09:16 to 09:45 AM).
-- **Core Philosophy**: Momentum Continuation. If the stock breaks below its opening low around 09:30 AM, heavy institutional stop-loss triggers follow, sending the Put option to its peak intraday valuation.
-- **When to Use**: Strong market trend days where the top gainer experiences high volume breakdown below the 09:20 AM low.
-
-### 3. Strategy C: 45-Min Full Session (Exit @ 10:00 AM)
-- **Holding Period**: 44 minutes (09:16 to 10:00 AM).
-- **Core Philosophy**: Complete Opening Cycle. Holds through secondary pullbacks up to the 10:00 AM institutional settlement period.
-- **When to Use**: Deep secular downtrends. On typical days, option values suffer from volatility crush (IV drop) and short-covering bounces by 10:00 AM.
+Open PE positions exit at the first applicable condition: the profit target (`+10%` in Live Monitor), the selected `5–45` minute maximum hold measured from entry/fill, or the window-end hard exit. The backtest's `15m`, `30m`, and `45m` comparisons are also measured from the actual entry and capped by End. There is no stop-loss.
 
 ---
 
-## ⚡ Microsecond & Sub-Minute Level-2 Tick Data
+## ⏱️ Replay Data Availability
 
-The Replay Simulator provides a dedicated **Tick-by-Tick Feed Drawer**:
-1. **Synchronized Feeds**: For every single minute between 09:15 and 10:00 AM, inspect both underlying spot prices and Put option premiums.
-2. **Order Book Microstructure**: View Best Bid, Best Ask, Spread, and Tick Trade Volume.
-3. **Aggressor Flow**: Green tags represent Buyer Aggressor (trades executed at the ask), while red tags represent Seller Aggressor (trades executed at the bid).
-4. **CSV Exports (Both Stock & PE)**: In the **Tick-by-Tick Feed** drawer, use **Download 1-Min Candles CSV (Stock & PE)** for minute-by-minute OHLCV data or **Download Ticks CSV (Stock & PE)** for the full 230-tick microstructure stream.
+Replay displays date-specific minute candles only when a selected trade contains them. The old hard-coded reference candles are disabled. The app does not currently store exchange tick streams or order-book depth; it never infers ticks, bid/ask, spreads, volumes, or aggressor labels from OHLC candles. Tick CSVs contain rows only if actual exchange ticks were recorded.
 
 ---
 
 ## 🛡️ Zero Mock Policy & CSV Data Verification
 
-1. **No Black-Scholes Synthetic Pricing**: All synthetic option pricing models have been completely removed.
-2. **Verified Archive Records**: The application uses authentic MStock historical archive records (`backtest_jan_full.json`).
-3. **Explicit Missing Data Handling**: If dates outside the January 2024 archive or Ranks #2–#4 are selected without live broker credentials, the system explicitly reports what data is missing rather than generating fake or mocked trades.
-4. **3 CSV Export Formats for Traded PE & Underlying Stock**:
-   - **Download Trades CSV (PE + Stock)** *(Backtest Results)*: Includes Gainer Rank, Underlying Stock (`PrevClose`, `Open`, `09:16 Spot`, `Exit Spot`), Traded PE Contract, PE Entry/Exit, Configured Wait Time/Exit, 09:30/09:45/10:00 comparisons, and rationales.
-   - **Download 1-Min Candle CSV (Stock & PE)** *(Backtest Results, Replay Drawer, and Deep Trade Explainer Modal)*: Synchronized 1-minute Stock OHLCV and PE OHLC bars from `09:15` to `10:00 AM`.
-   - **Download Ticks CSV (Stock & PE)** *(Replay Tick Feed)*: Sub-minute Spot LTP/Bid/Ask paired with PE LTP/Bid/Ask, spread, volume, and aggressor flow.
-5. **Deep Trade Explainer Modal**: Clicking "Explain Trade 🔍" on any trade row displays a 5-part breakdown (plus a one-click per-trade Stock & PE Candle CSV export):
+1. **Current-session scanner gate**: Breakout Scanner candidates require current-date MStock Type B minute candles, at least 21 valid bars, and a latest bar no more than 120 seconds old. Missing symbols are omitted; no offline fallback prices are displayed.
+2. **Source timestamp limitation**: Each market-data panel identifies its source and date/time where available. MStock REST timestamps are provider supplied and cannot be independently certified here; labels are not absolute proof that a feed reflects the exchange at that exact instant. CSV source tags are user supplied and are not authenticated.
+3. **Gate Verification**: PE Backtest requires a date-matched 09:15 underlying spot candle that meets the configured opening-drop threshold and the first valid PE candle inside the configured entry window. January 2024 archive rows missing the spot candle are withheld.
+4. **Explicit Missing Data Handling**: Missing dates, candles, or exact exit bars are reported or omitted; the app does not repeat a prior price as a substitute.
+5. **CSV Export Availability**:
+   - **Download Trades CSV (PE + Stock)** *(Backtest Results)*: Includes Gainer Rank, actual opening-drop percentage, configured threshold, entry window, entry/exit times, underlying and PE prices, hold duration, benchmark exits, data provenance, and rationales; missing values are left blank rather than represented as zero.
+   - **Download 1-Min Candle CSV (Stock & PE)** *(when the trade has source candles)*: Exports only recorded OHLC bars; the Replay tab does not fill missing candles with reference values.
+   - **Download Ticks CSV (Stock & PE)** *(when recorded ticks exist)*: Exports raw stored exchange ticks only; no tick simulation is generated.
+6. **Deep Trade Explainer Modal**: Clicking "Explain Trade 🔍" on a trade with verified source candles displays its source date and trade details:
    - *Why the stock was selected*: Explains the 09:15 AM opening gap calculation vs all 49 other stocks.
-   - *Why the Put trade entered at that price*: Explains the 09:16 AM 1-minute breakdown trigger (`Low < Open`) and exchange midpoint execution price.
-   - *Why the trade exited at that price*: Explains the 09:30 AM 15-minute square-off rule or target trigger.
-   - *Timing Strategy Comparison*: Shows side-by-side performance at 09:30, 09:45, and 10:00 AM with optimal recommendation.
+   - *Why the Put trade entered at that price*: Explains the 0.20% opening-drop gate and first valid PE candle within the selected entry window.
+   - *Why the trade exited at that price*: Explains the profit target, entry-relative hold limit, or window-end hard exit.
+   - *Timing Strategy Comparison*: Shows side-by-side 15m, 30m, and 45m holds from the actual entry, capped at the hard exit.
    - *Complete financial breakdown*: Displays lot quantity, deployed capital, gross P&L, commission, and net realized P&L.
-6. **Interactive Position Sizing & Maximum Risk Calculator**:
-   - Located in the **Configuration tab**, this widget dynamically computes the optimal lot size based on account capital (e.g. ₹5,00,000), risk tolerance per trade (e.g. 2.0%), and market volatility (India VIX).
-   - **Volatility Adjustment**: Downscales position sizes during high volatility (VIX > 16) or extreme event volatility (VIX > 22) to protect capital against wide opening swings.
-   - **Safety Limits**: Alerts traders if a single contract lot exceeds the allowed risk budget or consumes > 50% of portfolio liquidity.
-   - **One-Click Sync**: Click "Save & Sync Risk Parameters to Trading Engine" to apply the calibrated capital and risk levels across the backtesting and live execution suites.
-7. **Historic Combination Matrix Tester (`Combination Matrix` tab)**:
-   - Test a single date (e.g. `2024-01-01`) or full multi-day range across Gainer Ranks (`#1 Top`, `#2 2nd`, `#3 3rd`, `#4 4th`) and every 5-minute exit interval (`5m` @ `09:20`, `10m` @ `09:25`, `15m` @ `09:30`, `20m` @ `09:35`, `25m` @ `09:40`, `30m` @ `09:45`, `35m` @ `09:50`, `40m` @ `09:55`, `45m` @ `10:00 AM`).
-   - Identify the most profitable and highest win-rate combination in the heatmap, click any cell to inspect underlying stock and PE prices, export the matrix CSV, or click **Apply Setup** to adopt the winning parameters.
-8. **Read-Only Live Market Paper Trading (`Live Monitor` tab)**:
-   - Uses a backend Express proxy (`server.ts`) to talk to `api.mstock.trade` securely without browser CORS issues. **Live broker trading is hard-blocked** (order routes return HTTP `403`, and outbound calls pass a strict read-only market-data allowlist).
-   - Defaults to **MStock Type B API** (with Type A option available), supporting `.env` auto-login, 2-step **6-digit TOTP / SMS OTP verification**, or pasting a daily access token.
-   - Polls live Nifty 50 OHLC quotes (`((Open - PrevClose) / PrevClose) * 100`), streams live 1-minute Stock & ATM PE candles, evaluates the `Low < Open` first-candle breakdown trigger, and tracks simulated paper P&L with CSV export.
+7. **Interactive Position Sizing Scenario**:
+   - Uses account/risk settings, a manually entered PE premium, and a current-day MStock lot size when available. It does not fetch or certify the manual premium; lot-based calculations are unavailable without today's Scrip Master lot.
+   - No preset VIX value is used because the app has no verified VIX feed. The output is a sizing scenario, not a quote, broker order, or recommendation.
+8. **Historic Combination Matrix Tester (`Combination Matrix` tab)**:
+   - Uses date-specific source candles only. The legacy January 2024 modeled curve is withheld when underlying or option candles cannot be verified; missing exit bars are omitted.
+9. **Live Market Monitor (`Live Monitor` tab)**:
+   - Uses a backend Express proxy to fetch current-date Type B minute candles; the screen labels its source, each rank row includes the date and latest candle time, and previous close includes its source date. Old rows are cleared if a refresh fails validation or the newest candle becomes older than 120 seconds.
+   - **Historical Nifty 50 Opening-Gain Verification**: choose a market date and load the 50 symbols in the app’s configured Nifty list. The table shows each available previous close/date, exact 09:15 candle open and opening-gap percentage, session daily close, full-day change, ranks for both percentages, verification status, and a CSV export. Missing candles remain unavailable; today’s full-day percentage is withheld until 15:30 IST. This uses MStock Type B historical candles and does not independently reconstruct historical Nifty membership or certify provider timestamps against the exchange.
+   - Uses **MStock Type B API** only, supporting `.env` auto-login, 2-step **6-digit TOTP / SMS OTP verification**, or pasting a daily access token.
+   - Polls only current-date spot/PE candles that pass source-date and freshness checks. A persistent source note explains that MStock timestamps are provider supplied. Configure one IST Start/End window; automatic entries use the shared opening-drop threshold from **Configuration** (default `0.20%`). Manual paper entry and mark/exit updates require a fresh PE candle.
+   - **Real orders are disabled by default**. New entries require both `MSTOCK_LIVE_TRADING_ENABLED=true` on the server and the separate Live Monitor auto-order opt-in, plus an authenticated Type B session. Before each buy, the server subscribes to MStock's WebSocket Snap Quote for the exact PE token and requires a current-IST-date exchange timestamp no more than 5 seconds old, valid two-sided depth, and a midpoint spread ≤`0.50%`; unavailable or invalid data fails closed. The timestamp is MStock supplied, not independently exchange-certified, and a market order can slip after the snapshot.
+   - Existing positions are reconciled using fresh date-checked PE candles; time-based and window exits remain managed by the server while it and the authenticated MStock session are active. If price candles are stale, target checks are not made using the old mark. There is no stop-loss.
+   - **Closing or disconnecting:** Closing the browser shows a warning when unresolved positions exist. Server-side exits continue only while the server is running and the MStock session remains authenticated. Disconnecting from Live Monitor or Configuration requires confirmation when live orders are unresolved; confirm that the position is closed or that you are taking over monitoring in MStock.
 9. **Configurable Application Action Logger (`Configuration` tab & `.env`)**:
-   - Every server endpoint call, outbound MStock API quote/candle response, backtest, combination matrix run, paper trade entry/exit, and CSV export is logged in structured JSON lines (with API keys, passwords, TOTP secrets, and tokens automatically `[REDACTED]`).
-   - Configure `APP_LOG_PATH` (e.g. `D:\MStockLogs\mstock-app.log` on Windows to save space on `C:` drive) and `APP_LOG_MAX_MB` (auto-rotation cap, default `10` MB) in `.env` or in **Configuration → Application Action Logger & Disk Storage Path**.
+   - Every server endpoint call, outbound MStock response, backtest, combination matrix run, paper/live trade event, and CSV export is logged in structured JSON lines (with API keys, passwords, TOTP secrets, and tokens automatically `[REDACTED]`).
+   - Configure `APP_LOG_PATH` (e.g. `D:\MStockLogs\mstock-app.log` on Windows to save space on `C:` drive) and `APP_LOG_MAX_MB` (auto-rotation cap, default `10` MB) in `.env` or in **Configuration → Application logs**.
+
+## MStock Data Downloader (`Data Downloader` tab)
+
+- Connect an authenticated **Type B** MStock session, choose NSE or NFO, search for a symbol/contract in the MStock ScripMaster, and select the returned token before requesting data. The page never accepts an arbitrary URL or token that is not revalidated against ScripMaster.
+- Supported read-only endpoints are **Intraday Candles** (current market date; 1-minute or 5-minute), **Historical Candles** (1-minute, 5-minute, or daily; choose a date range), and **Market Quote** (LTP or OHLC). Historical requests are limited to 31 calendar days for minute candles or 366 days for daily candles and request the 09:15–15:30 IST session.
+- The page shows the exact upstream method, path, safe request parameters, MStock HTTP status, response-received time, provider error message, and raw response. Candle rows also show the latest earlier date-stamped MStock daily close for each candle session; historical daily rows are matched to their preceding trading-session candle, so weekends and holidays are skipped. The close and its source date are included in candle CSV exports; when no valid prior daily candle is returned, the value remains unavailable. The additional read-only daily-history lookup and its status/parameters are shown separately, while the original provider response remains unchanged in JSON.
+- Market values shown here are returned by MStock for that request; the page does not substitute cached or synthetic prices. REST timestamps are provider supplied and cannot be independently certified by the exchange. Quotes may not include a timestamp, so a response-received time is not proof of quote freshness. This page cannot place, modify, or cancel orders.
 
 ---
 
 ## ⚡ Using the NSE Intraday Breakout Scanner (`Breakout Scanner` Tab)
 
 1. **Live Scanner & Top 20 Focus**:
-   - Open the **Breakout Scanner** tab and click **Scan Market** (or enable **Auto-Poll 1m**) to evaluate Nifty 500 breakout candidates.
-   - Use the **Top 20** toggle and category filters (**All**, **Confirmed**, **Pre-Breakout**, **Failed**) to inspect **Price / VWAP**, **Breakout Level**, **RVOL**, **RS vs Nifty**, **Signal Time**, and the **0–100 Breakout Score**.
-   - Click any row to expand the **Explainable Score Breakdown** (10 indicator metrics + active weight renormalization) and configure custom weights in the **Scoring Config** drawer.
-2. **Historical Backtest & In-Sample / Out-of-Sample Check**:
-   - Switch to the **Historical Backtest** sub-view, configure **Days**, **Min Score**, **Stop-Loss Mode** (`Fixed %`, `Trailing Stop`, or `Candle Low`), **Target %**, and **Position Capital**, then click **Run Backtest**.
-   - Review net metrics after Indian statutory charges, **Time-of-Day performance** (Morning / Midday / Afternoon), **70/30 In-Sample vs Out-of-Sample** comparison, and click **Export Backtest CSV** to download the full execution blotter.
+   - Open **Breakout Scanner** and click **Scan Market** (or wait for the 1-minute auto-scan). Candidates require current-date MStock Type B candles, at least 21 valid bars, and a latest bar no more than 120 seconds old.
+   - Use the **Top 20** toggle and category filters to inspect prices and scores. Each candidate shows its market date and last candle time; symbols without validated candles are omitted.
+   - Relative strength and order-book depth are unavailable and excluded from live scoring until verified benchmark/depth feeds are implemented.
+   - Click a row to expand the score breakdown. The manual paper action uses the server-side candidate price, not a browser-supplied or default price.
+2. **Historical Backtest**:
+   - Temporarily unavailable (`503`); it remains disabled until its synthetic-candle implementation is replaced by date-verified historical MStock candles.
 3. **Read-Only Paper Trading Blotter**:
-   - Click **Buy Paper** on any candidate (or allow auto-entry for score ≥ 65 breakouts) to track open positions with live **Unrealized P&L**, **MFE/MAE**, and **SL/Target** triggers.
+   - Manual/automatic paper entries require a fresh server-side candidate. Paper marks show their last candle date/time; stale mark prices and P&L are hidden.
    - Use **Square Off** to close an active trade or double-click **Reset Blotter** to clear paper trades. Real broker orders remain permanently blocked (`HTTP 403`).
 
 ---
 
 ## 📊 Two Backtesting Modes: Unexpired PE Contracts vs. Expired Contracts (Stock 1-Min Proxy)
 
-Because MStock's historical API only serves **1-minute option candles for active (unexpired) NFO contracts**, the dashboard provides two distinct backtesting workflows depending on the date range you want to test.
+Because MStock's historical API only serves **1-minute option candles for active (unexpired) NFO contracts**, the dashboard provides two distinct backtesting workflows. The configurable PE entry window and shared opening-drop threshold (default `0.20%`) apply to **PE Backtest** and Live Monitor; **Stock Short (PE Proxy)** retains its own entry settings.
 
 ### Step 0: Connect MStock Once (Shared Across All Tabs)
 1. Click **Configuration** in the left sidebar (or click the **Offline · Connect MStock** / **Env Ready · Connect MStock** pill in the top navbar).
@@ -132,17 +114,19 @@ Use this when testing **recent / current-expiry dates** where the ATM Put (`PE`)
 **Example**:
 - **Start Date / End Date**: `2026-12-10` to `2026-12-14` (active expiry cycle)
 - **Initial Capital**: `500000`
-- **Wait Duration From Open**: `15m` (Exit at `09:30 AM IST`)
+- **Entry Window**: `09:15–09:30 IST` (End is the hard exit)
+- **Maximum Hold After Entry**: `15m`
+- **PE Profit Target**: `+10%`
 - **Gainer Ranks**: `#1 Top`
 
 **What Happens When You Click Each Button**:
-- **`Run Backtest (15m Wait | Ranks #1)`**:
-  - Sends the date range, capital, rank selection, and wait duration to the backend.
-  - Fetches Nifty 50 daily + 1-minute equity candles for each trading day, ranks stocks by opening gap `((Open - PrevClose) / PrevClose) * 100`, resolves the active ATM `PE` contract from `OpenAPIScripMaster`, and fetches real 1-minute `PE` option candles.
-  - Displays the **Summary KPI cards** and **Backtest Trades table** directly below the form. *(If a contract in that range has already expired, MStock will return no option candles—use Test Case 2 for those dates.)*
-- **`Explain Trade 🔍`** *(on any row)*: Opens the 5-part trade explainer modal (gap rank vs. Nifty 50, `09:16` breakdown trigger, `PE` entry/exit prices, `09:30 / 09:45 / 10:00` timing comparison, and net P&L after charges).
-- **`Download Trades CSV (PE + Stock)`**: Downloads a CSV with both underlying stock metrics (`PrevClose`, `Open`, `09:16 Spot`, `Exit Spot`) and `PE` contract entry/exit/P&L.
-- **`45-Min Replay`**: Jumps to the **45-Min Tick & Replay** tab to inspect minute-by-minute candles and ticks.
+- **`Run Backtest`**:
+  - Sends the date range, capital, rank selection, one entry window, hold duration, and profit target to the backend.
+  - Fetches Nifty 50 daily + 1-minute equity candles for each trading day, ranks stocks by opening gap `((Open - PrevClose) / PrevClose) * 100`, requires the 09:15 spot candle to meet the configured opening-drop threshold, resolves the active ATM `PE` contract, and selects the first valid PE candle inside the window.
+  - Exits at the profit target, maximum hold after entry, or window-end hard exit—whichever happens first. *(If an archived date lacks underlying 09:15 OHLC, the app cannot verify the gate and excludes those legacy rows; expired option contracts may also be unavailable from MStock.)*
+- **`Explain Trade 🔍`** *(on any row)*: Shows the gainer rank, opening-drop percentage, selected entry window, entry/exit times and prices, timing comparisons measured from entry, and net P&L after charges.
+- **`Download Trades CSV (PE + Stock)`**: Downloads underlying opening-drop data, window boundaries, PE entry/exit timestamps, hold duration, and results.
+- **`45-Min Replay`**: Opens Replay. It shows date-specific minute candles only when available; this app does not currently store exchange ticks or order-book depth.
 
 ---
 
@@ -160,7 +144,7 @@ Use this for **older / expired contract dates** (e.g., last month or last year) 
 - **`Run Historical Equity Short Backtest`**:
   - Calls `POST /api/mstock/stock-short-backtest` using your active MStock session.
   - Fetches daily + 1-minute NSE equity candles for the selected universe & date range and **automatically saves them to local SQLite (`data/market_history.db`)** so repeat runs are near-instant.
-  - Ranks the top opening gap gainers each morning, checks the `09:16` breakdown trigger (`Low < Open`), simulates shorting the equity at the entry candle and covering after `Wait Duration`, and renders **Triggered Signals**, **Win Rate**, **Open-Break Correlation**, and the trade-by-trade equity table.
+  - Ranks only from date-stamped daily candles, cross-checks the daily open against the 09:15 minute candle, and uses exact source candles for entry, exit, and checkpoints. If any required bar is missing, that result is omitted instead of carrying forward a prior price.
 - **`Connect MStock Session in Configuration First`** *(shown if not connected)*: Takes you straight to the **Configuration** tab to authenticate your single shared MStock session.
 
 ---

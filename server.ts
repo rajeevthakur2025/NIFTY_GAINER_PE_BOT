@@ -16,7 +16,57 @@ import {
 import { runBreakoutBacktest, aggregateBacktestReport, BacktestOptions, calculateIndianIntradayCharges } from './src/breakout/backtester.ts';
 import { PaperBreakoutTrade, LiveBreakoutScanItem } from './src/breakout/types.ts';
 import { detectBreakoutState } from './src/breakout/detector.ts';
-import { calculateBreakoutScore } from './src/breakout/scorer.ts';
+import { calculateBreakoutScore, DEFAULT_SCORER_WEIGHTS } from './src/breakout/scorer.ts';
+import {
+  getIstDateString,
+  getMStockCandleIstDate,
+  formatMStockProviderError,
+  LIVE_CANDLE_MAX_AGE_MS,
+  LIVE_SCANNER_MIN_CANDLES,
+  validateMStockIntradayCandles
+} from './src/breakout/liveQuote.ts';
+import {
+  DEFAULT_OPENING_DROP_THRESHOLD_PCT,
+  getOpeningDropPct,
+  isQualifyingOpeningDrop,
+  isValidOpeningDropThresholdPct
+} from './src/utils/livePaperEntry.ts';
+import { getLivePeExitReason, LIVE_PE_PROFIT_TARGET_PCT } from './src/utils/livePeExit.ts';
+import { getLivePeSpread, isLivePeSpreadWithinLimit, LIVE_PE_MAX_SPREAD_PCT } from './src/utils/livePeSpread.ts';
+import { getMStockTypeBExchangeCode, getMStockTypeBHistoricalExchangeName } from './src/utils/mstockExchange.ts';
+import {
+  getMStockScanCandleRows,
+  getMStockProviderFailure,
+  summarizeMStockScanFailures
+} from './src/utils/mstockScanDiagnostics.ts';
+import {
+  isFreshMStockSnapQuote,
+  MStockSnapQuote,
+  parseMStockSnapQuoteFrame
+} from './src/utils/mstockSnapQuote.ts';
+import {
+  DEFAULT_ENTRY_END,
+  DEFAULT_ENTRY_START,
+  findFirstQualifyingPeEntry,
+  getEntryExitDeadlineMs,
+  getIstWindowEndMs,
+  isValidEntryTimeWindow,
+  isWithinEntryTimeWindow
+} from './src/utils/entryTimeWindow.ts';
+import {
+  buildNifty50HistoryAuditRow,
+  isValidNiftyHistoryAuditDate
+} from './src/utils/nifty50HistoryAudit.ts';
+import {
+  buildMStockDataDownloadRequest,
+  MStockDataDownloadInput,
+  validateMStockDataDownloadInput
+} from './src/utils/mstockDataDownloader.ts';
+import {
+  buildPreviousCloseByCandleDate,
+  getMStockCandleRows,
+  getMStockPreviousCloseLookupRange
+} from './src/utils/mstockPreviousClose.ts';
 import {
   ALLOWED_TABLES,
   AllowedTable,
@@ -32,7 +82,7 @@ import {
   queryStoredInstruments,
   recordIngestionRun
 } from './marketDb';
-import { getOracleLakehouseDb } from './src/db/oracleLakehouseDb.ts';
+import { OracleLakehouseDb, type OracleConnectionMode } from './src/db/oracleLakehouseDb.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,10 +110,13 @@ if (fs.existsSync(envPath)) {
 appLogger.reloadFromEnv();
 
 const MSTOCK_BASE_URL = 'https://api.mstock.trade';
+const MSTOCK_WEBSOCKET_URL = 'wss://ws.mstock.trade';
 const READ_ONLY_PAPER_TRADING = true;
-const LIVE_TRADING_BLOCKED = true;
+const LIVE_TRADING_ENABLED = process.env.MSTOCK_LIVE_TRADING_ENABLED?.toLowerCase() === 'true';
+const LIVE_ORDER_FRESH_DEPTH_SUPPORTED = typeof globalThis.WebSocket === 'function';
+const LIVE_PE_SNAP_QUOTE_TIMEOUT_MS = 8_000;
 
-// Strict outbound endpoint allowlist: blocks any broker order placement, modification, or cancellation endpoint
+// Read-only market-data allowlist; strategy orders use a separate exact Type B endpoint allowlist.
 const ALLOWED_READONLY_PATH_PREFIXES = [
   '/openapi/typea/connect/login',
   '/openapi/typeb/connect/login',
@@ -92,6 +145,22 @@ function assertReadOnlyMStockUrl(targetUrl: string): URL {
   return parsed;
 }
 
+function assertLiveTradingMStockUrl(targetUrl: string, method: 'GET' | 'POST' | 'DELETE'): URL {
+  if (!LIVE_TRADING_ENABLED) {
+    throw new Error('LIVE TRADING DISABLED: Set MSTOCK_LIVE_TRADING_ENABLED=true on the server to enable strategy orders.');
+  }
+  const parsed = new URL(targetUrl);
+  const allowed =
+    parsed.origin === MSTOCK_BASE_URL &&
+    ((method === 'GET' && parsed.pathname === '/openapi/typeb/orders') ||
+      (method === 'POST' && parsed.pathname === '/openapi/typeb/orders/regular') ||
+      (method === 'DELETE' && /^\/openapi\/typeb\/orders\/regular\/[A-Za-z0-9_-]+$/.test(parsed.pathname)));
+  if (!allowed) {
+    throw new Error(`Blocked live MStock endpoint ${method} ${parsed.pathname}.`);
+  }
+  return parsed;
+}
+
 function maskHeadersForLog(headers: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers || {})) {
@@ -115,14 +184,21 @@ function maskHeadersForLog(headers: Record<string, string>): Record<string, stri
   return out;
 }
 
-// Supports HTTP GET/POST with JSON body and logs every outbound MStock endpoint call, masked headers & response
+// Supports GET/POST/DELETE with JSON bodies and logs MStock calls with masked headers and responses.
 function httpsJsonRequest(
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'DELETE',
   targetUrl: string,
   headers: Record<string, string>,
-  bodyObj?: unknown
+  bodyObj?: unknown,
+  allowLiveTrading = false
 ): Promise<{ status: number; ok: boolean; data: any }> {
-  const parsed = assertReadOnlyMStockUrl(targetUrl);
+  const parsed = allowLiveTrading
+    ? assertLiveTradingMStockUrl(targetUrl, method)
+    : method !== 'DELETE'
+    ? assertReadOnlyMStockUrl(targetUrl)
+    : (() => {
+        throw new Error('DELETE is not allowed for read-only MStock requests.');
+      })();
   const startedAt = Date.now();
   const bodyStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : '';
   const reqHeaders: Record<string, string> = { ...headers };
@@ -285,8 +361,535 @@ interface ScripRecord {
   exchange: string;
 }
 
+type LivePeTradeStatus =
+  | 'ENTRY_SUBMITTING'
+  | 'ENTRY_UNCONFIRMED'
+  | 'ENTRY_PENDING'
+  | 'ENTRY_CANCEL_PENDING'
+  | 'ENTRY_REJECTED'
+  | 'ENTRY_CANCELLED'
+  | 'OPEN'
+  | 'EXIT_UNCONFIRMED'
+  | 'EXIT_PENDING'
+  | 'EXIT_REJECTED'
+  | 'CLOSED';
+
+interface LivePeTrade {
+  id: string;
+  clientCodeHash: string;
+  sessionId: string | null;
+  tradeDate: string;
+  underlyingSymbol: string;
+  rank: number;
+  peSymbol: string;
+  peToken: string;
+  lotSize: number;
+  quantity: number;
+  openingDropPct: number;
+  waitMinutes: number;
+  targetProfitPct: number;
+  entryStartTime: string;
+  entryEndTime: string;
+  entryAtMs: number;
+  entryFilledAtMs: number | null;
+  exitAtMs: number;
+  hardExitAtMs: number;
+  entryOrderId: string | null;
+  entryOrderTag: string;
+  entryFilledQty: number;
+  entryAveragePrice: number | null;
+  currentPrice: number | null;
+  currentPriceAsOfMs?: number | null;
+  exitOrderId: string | null;
+  exitOrderTag: string;
+  exitFilledQty: number;
+  exitAveragePrice: number | null;
+  status: LivePeTradeStatus;
+  exitReason: string | null;
+  error: string | null;
+  isManaging: boolean;
+}
+
 const sessions = new Map<string, MStockSession>();
 let cachedScripMaster: { fetchedAt: number; dateStr: string; records: ScripRecord[] } | null = null;
+const livePeTrades = new Map<string, LivePeTrade>();
+const livePeEntryReservations = new Set<string>();
+const liveRankCache = new Map<string, { expiresAt: number; response: any }>();
+const liveRankInFlight = new Map<string, Promise<{ response: any; validUntil: number }>>();
+const livePeTradeStorePath = path.resolve(__dirname, 'data', 'mstock_live_pe_trades.json');
+
+function getClientCodeHash(clientCode: string): string {
+  return crypto.createHash('sha256').update(clientCode.trim().toUpperCase()).digest('hex');
+}
+
+function persistLivePeTrades(): void {
+  try {
+    fs.mkdirSync(path.dirname(livePeTradeStorePath), { recursive: true });
+    const records = Array.from(livePeTrades.values()).map(({ sessionId: _sessionId, isManaging: _isManaging, ...trade }) => trade);
+    fs.writeFileSync(livePeTradeStorePath, JSON.stringify(records, null, 2), 'utf-8');
+  } catch (err: any) {
+    appLogger.log('LIVE_TRADING', 'TRADE_STATE_PERSIST_FAILED', { error: err?.message || 'Unknown error' }, 'ERROR');
+  }
+}
+
+function restoreLivePeTrades(): void {
+  try {
+    if (!fs.existsSync(livePeTradeStorePath)) return;
+    const records = JSON.parse(fs.readFileSync(livePeTradeStorePath, 'utf-8'));
+    if (!Array.isArray(records)) return;
+    for (const record of records) {
+      if (!record?.id || !record?.clientCodeHash || !record?.underlyingSymbol || !record?.peToken) continue;
+      const restoredStatus = record.status === 'ENTRY_SUBMITTING' ? 'ENTRY_UNCONFIRMED' : record.status;
+      livePeTrades.set(String(record.id), {
+        ...record,
+        entryStartTime: record.entryStartTime || DEFAULT_ENTRY_START,
+        entryEndTime: record.entryEndTime || DEFAULT_ENTRY_END,
+        entryFilledAtMs: Number.isFinite(record.entryFilledAtMs)
+          ? record.entryFilledAtMs
+          : Number(record.entryFilledQty) > 0 ? Number(record.entryAtMs) : null,
+        hardExitAtMs: Number.isFinite(record.hardExitAtMs) ? record.hardExitAtMs : Number(record.exitAtMs),
+        status: restoredStatus,
+        sessionId: null,
+        isManaging: false
+      } as LivePeTrade);
+    }
+  } catch (err: any) {
+    appLogger.log('LIVE_TRADING', 'TRADE_STATE_RESTORE_FAILED', { error: err?.message || 'Unknown error' }, 'ERROR');
+  }
+}
+
+restoreLivePeTrades();
+
+function attachLivePeTradesToSession(session: MStockSession): void {
+  if (!LIVE_TRADING_ENABLED || session.apiType !== 'typeb' || !session.accessToken) return;
+  const clientCodeHash = getClientCodeHash(session.clientCode);
+  let attached = false;
+  for (const trade of livePeTrades.values()) {
+    if (trade.clientCodeHash !== clientCodeHash || trade.status === 'CLOSED') continue;
+    trade.sessionId = session.sessionId;
+    attached = true;
+  }
+  if (attached) {
+    persistLivePeTrades();
+    appLogger.log('LIVE_TRADING', 'ACTIVE_TRADES_REATTACHED', { clientCodeMasked: maskClientCode(session.clientCode) });
+  }
+}
+
+function getIstClock(date = new Date()): { date: string; time: string } {
+  return {
+    date: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(date),
+    time: new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).format(date)
+  };
+}
+
+function getPublicLivePeTrade(trade: LivePeTrade) {
+  const { clientCodeHash: _clientCodeHash, sessionId: _sessionId, isManaging: _isManaging, ...publicTrade } = trade;
+  if (
+    publicTrade.status === 'OPEN' &&
+    (!publicTrade.currentPriceAsOfMs ||
+      publicTrade.currentPriceAsOfMs > Date.now() ||
+      Date.now() - publicTrade.currentPriceAsOfMs > LIVE_CANDLE_MAX_AGE_MS ||
+      publicTrade.tradeDate !== getIstDateString())
+  ) {
+    publicTrade.currentPrice = null;
+    publicTrade.currentPriceAsOfMs = null;
+  }
+  return publicTrade;
+}
+
+function isMStockSuccess(data: any): boolean {
+  const status = String(data?.status ?? '').toLowerCase();
+  return data?.status === true || status === 'true' || status === 'success' || status === 'ok';
+}
+
+function getMStockOrderList(data: any): any[] {
+  return Array.isArray(data?.data) ? data.data : Array.isArray(data?.data?.orders) ? data.data.orders : [];
+}
+
+function getMStockOrderStatus(order: any): string {
+  return String(order?.orderstatus || order?.status || '').trim().toUpperCase();
+}
+
+function getMStockFilledQuantity(order: any): number {
+  return Number(order?.filledshares ?? order?.filledquantity ?? order?.filled_qty ?? 0) || 0;
+}
+
+function getMStockAveragePrice(order: any): number {
+  return Number(order?.averageprice ?? order?.averagePrice ?? order?.avgprice ?? 0) || 0;
+}
+
+function isMStockOrderComplete(order: any, quantity: number): boolean {
+  const status = getMStockOrderStatus(order);
+  return getMStockFilledQuantity(order) >= quantity || ['COMPLETE', 'COMPLETED', 'FILLED', 'TRADED'].includes(status);
+}
+
+function isMStockOrderRejectedOrCancelled(order: any): boolean {
+  const status = getMStockOrderStatus(order);
+  return status.includes('REJECT') || status.includes('CANCEL');
+}
+
+async function fetchMStockOrderBook(session: MStockSession): Promise<any[]> {
+  const url = `${MSTOCK_BASE_URL}/openapi/typeb/orders`;
+  const response = await httpsJsonRequest('GET', url, buildMStockAuthHeaders(session), undefined, true);
+  if (!response.ok || !isMStockSuccess(response.data)) {
+    throw new Error(formatMStockError(response.data, `MStock order book failed (HTTP ${response.status}).`));
+  }
+  return getMStockOrderList(response.data);
+}
+
+async function fetchMStockOrder(session: MStockSession, orderId: string | null, orderTag: string): Promise<any | null> {
+  const orders = await fetchMStockOrderBook(session);
+  return orders.find(order => String(order?.orderid || order?.orderId || '') === String(orderId || '')) ||
+    orders.find(order => String(order?.ordertag || '') === orderTag) ||
+    null;
+}
+
+async function fetchMStockOptionCandleMark(session: MStockSession, token: string): Promise<{ price: number; timestamp: number } | null> {
+  if (session.apiType !== 'typeb') return null;
+  const response = await httpsJsonRequest(
+    'POST',
+    `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`,
+    buildMStockAuthHeaders(session),
+    { exchange: getMStockTypeBExchangeCode('NFO'), symboltoken: token, interval: 'ONE_MINUTE' }
+  );
+  if (!response.ok || !isMStockSuccess(response.data)) return null;
+  const payload = response.data?.data;
+  const rawCandles = Array.isArray(payload?.candles) ? payload.candles : Array.isArray(payload) ? payload : null;
+  const validated = validateMStockIntradayCandles(rawCandles, getIstDateString(), Date.now());
+  if (validated.error || !validated.lastCandle) return null;
+  return { price: validated.lastCandle.close, timestamp: validated.lastCandle.timestamp };
+}
+
+async function getMStockWebSocketBinaryData(data: unknown): Promise<ArrayBuffer | ArrayBufferView | null> {
+  if (data instanceof ArrayBuffer) return data;
+  if (ArrayBuffer.isView(data)) return data;
+  if (typeof Blob !== 'undefined' && data instanceof Blob) return data.arrayBuffer();
+  return null;
+}
+
+function fetchMStockOptionSnapQuote(session: MStockSession, token: string): Promise<MStockSnapQuote | null> {
+  if (session.apiType !== 'typeb' || !session.apiKey || !session.accessToken || !token || !LIVE_ORDER_FRESH_DEPTH_SUPPORTED) {
+    return Promise.resolve(null);
+  }
+
+  const endpoint = new URL(MSTOCK_WEBSOCKET_URL);
+  endpoint.searchParams.set('API_KEY', session.apiKey);
+  endpoint.searchParams.set('ACCESS_TOKEN', session.accessToken);
+
+  let socket: WebSocket;
+  try {
+    socket = new globalThis.WebSocket(endpoint.toString());
+    socket.binaryType = 'arraybuffer';
+  } catch {
+    return Promise.resolve(null);
+  }
+
+  return new Promise(resolve => {
+    let settled = false;
+    const timeout = setTimeout(() => finish(null), LIVE_PE_SNAP_QUOTE_TIMEOUT_MS);
+    const finish = (quote: MStockSnapQuote | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      try {
+        socket.close();
+      } catch {
+        // A failed or already-closed socket is still a fail-closed quote result.
+      }
+      resolve(quote);
+    };
+
+    socket.addEventListener('open', () => {
+      if (settled) {
+        try {
+          socket.close();
+        } catch {
+          // The socket may already have closed after the quote timeout.
+        }
+        return;
+      }
+      try {
+        socket.send(`LOGIN:${session.accessToken}`);
+        socket.send(JSON.stringify({
+          correlationID: `live-pe-${crypto.randomBytes(6).toString('hex')}`,
+          action: 1,
+          params: {
+            mode: 3,
+            tokenList: [{ exchangeType: 2, tokens: [token] }]
+          }
+        }));
+      } catch {
+        finish(null);
+      }
+    }, { once: true });
+
+    socket.addEventListener('message', event => {
+      void getMStockWebSocketBinaryData(event.data).then(binaryData => {
+        if (!binaryData || settled) return;
+        const quote = parseMStockSnapQuoteFrame(binaryData, token);
+        if (isFreshMStockSnapQuote(quote, Date.now())) finish(quote);
+      }).catch(() => {
+        // Ignore unsupported frames and continue waiting for a valid Snap Quote.
+      });
+    });
+
+    socket.addEventListener('error', () => finish(null), { once: true });
+    socket.addEventListener('close', () => finish(null), { once: true });
+  });
+}
+
+async function submitMStockPeOrder(
+  session: MStockSession,
+  contract: ScripRecord,
+  transactionType: 'BUY' | 'SELL',
+  quantity: number,
+  orderTag: string
+): Promise<any> {
+  const url = `${MSTOCK_BASE_URL}/openapi/typeb/orders/regular`;
+  const response = await httpsJsonRequest(
+    'POST',
+    url,
+    buildMStockAuthHeaders(session),
+    {
+      variety: 'NORMAL',
+      tradingsymbol: contract.symbol,
+      symboltoken: contract.token,
+      exchange: 'NFO',
+      transactiontype: transactionType,
+      ordertype: 'MARKET',
+      quantity: String(quantity),
+      producttype: 'INTRADAY',
+      price: '0',
+      triggerprice: '0',
+      squareoff: '0',
+      stoploss: '0',
+      trailingStopLoss: '',
+      disclosedquantity: '0',
+      duration: 'DAY',
+      ordertag: orderTag
+    },
+    true
+  );
+  if (!response.ok || !isMStockSuccess(response.data)) {
+    throw new Error(formatMStockError(response.data, `MStock ${transactionType} order failed (HTTP ${response.status}).`));
+  }
+  return response.data;
+}
+
+async function cancelMStockPeOrder(session: MStockSession, orderId: string): Promise<void> {
+  const url = `${MSTOCK_BASE_URL}/openapi/typeb/orders/regular/${encodeURIComponent(orderId)}`;
+  const response = await httpsJsonRequest(
+    'DELETE',
+    url,
+    buildMStockAuthHeaders(session),
+    { variety: 'NORMAL', orderid: orderId },
+    true
+  );
+  if (!response.ok || !isMStockSuccess(response.data)) {
+    throw new Error(formatMStockError(response.data, `MStock order cancellation failed (HTTP ${response.status}).`));
+  }
+}
+
+function makeLivePeOrderTag(prefix: string, tradeDate: string, symbol: string): string {
+  const datePart = tradeDate.replace(/-/g, '').slice(2);
+  const symbolPart = symbol.replace(/[^A-Z0-9]/g, '').slice(0, 4);
+  const randomPart = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `${prefix}${datePart}${symbolPart}${randomPart}`.slice(0, 20);
+}
+
+function getLivePeTradesForSession(session: MStockSession): LivePeTrade[] {
+  const clientCodeHash = getClientCodeHash(session.clientCode);
+  return Array.from(livePeTrades.values())
+    .filter(trade => trade.clientCodeHash === clientCodeHash)
+    .sort((a, b) => b.entryAtMs - a.entryAtMs);
+}
+
+async function manageLivePeTrade(trade: LivePeTrade): Promise<void> {
+  if (!LIVE_TRADING_ENABLED || trade.isManaging || !trade.sessionId) return;
+  const session = sessions.get(trade.sessionId);
+  if (!session?.authenticated || !session.accessToken || session.apiType !== 'typeb') return;
+
+  trade.isManaging = true;
+  try {
+    if (trade.status === 'ENTRY_UNCONFIRMED') {
+      const order = await fetchMStockOrder(session, null, trade.entryOrderTag);
+      if (!order) return;
+      trade.entryOrderId = String(order?.orderid || order?.orderId || '') || null;
+      trade.status = trade.entryOrderId ? 'ENTRY_PENDING' : 'ENTRY_UNCONFIRMED';
+      persistLivePeTrades();
+    }
+
+    if (trade.status === 'ENTRY_PENDING' || trade.status === 'ENTRY_CANCEL_PENDING') {
+      const order = await fetchMStockOrder(session, trade.entryOrderId, trade.entryOrderTag);
+      if (!order) return;
+      const filledQty = getMStockFilledQuantity(order);
+      const averagePrice = getMStockAveragePrice(order);
+      const previousFilledQty = trade.entryFilledQty;
+      trade.entryFilledQty = Math.max(trade.entryFilledQty, Math.min(trade.quantity, filledQty));
+      if (averagePrice > 0) trade.entryAveragePrice = averagePrice;
+      if (previousFilledQty === 0 && trade.entryFilledQty > 0) {
+        trade.entryFilledAtMs = Date.now();
+        trade.entryAtMs = trade.entryFilledAtMs;
+        trade.exitAtMs = getEntryExitDeadlineMs(trade.entryFilledAtMs, trade.waitMinutes, trade.hardExitAtMs);
+      }
+
+      if (isMStockOrderRejectedOrCancelled(order)) {
+        if (trade.entryFilledQty > 0 && trade.entryAveragePrice && trade.entryAveragePrice > 0) {
+          trade.status = 'OPEN';
+        } else {
+          trade.status = getMStockOrderStatus(order).includes('REJECT') ? 'ENTRY_REJECTED' : 'ENTRY_CANCELLED';
+        }
+        trade.error = String(order?.text || '') || null;
+        persistLivePeTrades();
+      } else if (
+        trade.entryFilledQty >= trade.quantity &&
+        trade.entryAveragePrice !== null &&
+        trade.entryAveragePrice > 0
+      ) {
+        trade.status = 'OPEN';
+        trade.error = null;
+        persistLivePeTrades();
+      } else if (trade.status === 'ENTRY_PENDING' && Date.now() >= trade.exitAtMs && trade.entryOrderId) {
+        trade.status = 'ENTRY_CANCEL_PENDING';
+        trade.error = 'Entry order remained unfilled at the entry-window cutoff; cancellation requested.';
+        persistLivePeTrades();
+        try {
+          await cancelMStockPeOrder(session, trade.entryOrderId);
+        } catch (err: any) {
+          trade.error = `Entry cancellation could not be confirmed: ${err?.message || 'Unknown error'}`;
+          persistLivePeTrades();
+          appLogger.log('LIVE_TRADING', 'ENTRY_CANCEL_FAILED', { tradeId: trade.id, orderId: trade.entryOrderId, error: trade.error }, 'ERROR');
+        }
+        return;
+      } else {
+        return;
+      }
+    }
+
+    if (trade.status === 'EXIT_UNCONFIRMED') {
+      const order = await fetchMStockOrder(session, null, trade.exitOrderTag);
+      if (!order) return;
+      trade.exitOrderId = String(order?.orderid || order?.orderId || '') || null;
+      trade.status = trade.exitOrderId ? 'EXIT_PENDING' : 'EXIT_UNCONFIRMED';
+      persistLivePeTrades();
+    }
+
+    if (trade.status === 'EXIT_PENDING') {
+      const order = await fetchMStockOrder(session, trade.exitOrderId, trade.exitOrderTag);
+      if (!order) return;
+      trade.exitFilledQty = Math.max(trade.exitFilledQty, Math.min(trade.entryFilledQty, getMStockFilledQuantity(order)));
+      const averagePrice = getMStockAveragePrice(order);
+      if (averagePrice > 0) trade.exitAveragePrice = averagePrice;
+      if (trade.exitFilledQty >= trade.entryFilledQty && trade.entryFilledQty > 0) {
+        trade.status = 'CLOSED';
+        trade.error = null;
+        appLogger.log('LIVE_TRADING', 'PE_POSITION_CLOSED', {
+          tradeId: trade.id,
+          exitOrderId: trade.exitOrderId,
+          quantity: trade.exitFilledQty,
+          averageExitPrice: trade.exitAveragePrice,
+          exitReason: trade.exitReason
+        });
+        persistLivePeTrades();
+      } else if (isMStockOrderRejectedOrCancelled(order)) {
+        trade.status = 'EXIT_REJECTED';
+        trade.error = String(order?.text || 'Broker rejected or cancelled the exit; check the remaining open quantity in MStock.');
+        appLogger.log('LIVE_TRADING', 'PE_EXIT_REJECTED', {
+          tradeId: trade.id,
+          exitOrderId: trade.exitOrderId,
+          filledQty: trade.exitFilledQty,
+          openQty: Math.max(0, trade.entryFilledQty - trade.exitFilledQty),
+          error: trade.error
+        }, 'ERROR');
+        persistLivePeTrades();
+      }
+      return;
+    }
+
+    if (trade.status === 'OPEN' && trade.entryAveragePrice && trade.entryFilledQty > 0) {
+      let currentPrice: number | null = null;
+      try {
+        const marketMark = await fetchMStockOptionCandleMark(session, trade.peToken);
+        if (marketMark) {
+          currentPrice = marketMark.price;
+          trade.currentPrice = marketMark.price;
+          trade.currentPriceAsOfMs = marketMark.timestamp;
+          trade.error = null;
+        } else {
+          trade.error = 'Fresh current-date PE candle unavailable; target-based exit cannot be evaluated from stale prices.';
+        }
+      } catch (err: any) {
+        trade.error = `Fresh current-date PE candle unavailable: ${err?.message || 'Unknown error'}`;
+      }
+      const exitReason = getLivePeExitReason(
+        trade.entryAveragePrice,
+        currentPrice ?? 0,
+        trade.exitAtMs,
+        Date.now(),
+        trade.targetProfitPct
+      );
+      persistLivePeTrades();
+      if (!exitReason) return;
+
+      trade.exitReason =
+        exitReason === 'PROFIT_TARGET'
+          ? `PE premium reached +${trade.targetProfitPct}% from average fill.`
+          : trade.hardExitAtMs <= (trade.entryFilledAtMs ?? trade.entryAtMs) + trade.waitMinutes * 60 * 1000
+          ? `Entry-window hard exit reached (${trade.entryEndTime} IST).`
+          : `Maximum ${trade.waitMinutes}-minute hold after entry reached (${getIstClock(new Date(trade.exitAtMs)).time} IST).`;
+      trade.exitOrderTag = makeLivePeOrderTag('PX', trade.tradeDate, trade.underlyingSymbol);
+      trade.status = 'EXIT_UNCONFIRMED';
+      trade.error = null;
+      persistLivePeTrades();
+      try {
+        const orderResponse = await submitMStockPeOrder(
+          session,
+          { token: trade.peToken, symbol: trade.peSymbol, name: trade.peSymbol, exchange: 'NFO', lotSize: trade.lotSize, strike: 0, expiry: '', instrumentType: 'OPTSTK' },
+          'SELL',
+          trade.entryFilledQty,
+          trade.exitOrderTag
+        );
+        trade.exitOrderId = String(orderResponse?.data?.orderid || orderResponse?.data?.orderId || orderResponse?.orderid || '') || null;
+        trade.status = trade.exitOrderId ? 'EXIT_PENDING' : 'EXIT_UNCONFIRMED';
+        if (!trade.exitOrderId) trade.error = 'Broker response did not contain an exit order ID; order-book reconciliation is pending.';
+        appLogger.log('LIVE_TRADING', 'PE_EXIT_SUBMITTED', {
+          tradeId: trade.id,
+          exitOrderId: trade.exitOrderId,
+          quantity: trade.entryFilledQty,
+          exitReason: trade.exitReason
+        });
+        persistLivePeTrades();
+      } catch (err: any) {
+        trade.error = `Exit submission outcome is uncertain; order-book reconciliation required: ${err?.message || 'Unknown error'}`;
+        appLogger.log('LIVE_TRADING', 'PE_EXIT_SUBMISSION_UNCERTAIN', { tradeId: trade.id, orderTag: trade.exitOrderTag, error: trade.error }, 'ERROR');
+        persistLivePeTrades();
+      }
+    }
+  } catch (err: any) {
+    trade.error = err?.message || 'Live position monitor failed.';
+    appLogger.log('LIVE_TRADING', 'PE_POSITION_MONITOR_FAILED', { tradeId: trade.id, error: trade.error }, 'ERROR');
+  } finally {
+    trade.isManaging = false;
+  }
+}
+
+let livePeTradeMonitorTimer: ReturnType<typeof setInterval> | null = null;
+
+function startLivePeTradeMonitor(): void {
+  if (livePeTradeMonitorTimer) return;
+  livePeTradeMonitorTimer = setInterval(() => {
+    for (const trade of livePeTrades.values()) {
+      if (trade.sessionId && !['CLOSED', 'ENTRY_REJECTED', 'ENTRY_CANCELLED', 'EXIT_REJECTED'].includes(trade.status)) {
+        void manageLivePeTrade(trade);
+      }
+    }
+  }, 5000);
+}
 
 function getServerEnvCreds() {
   return {
@@ -773,6 +1376,13 @@ async function createServer() {
 
   // Phase 6: Historical Breakout Backtest API
   app.post('/api/breakout/backtest', async (req: Request, res: Response) => {
+    res.status(503).json({
+      ok: false,
+      error: 'Breakout backtesting is temporarily unavailable: this route previously generated synthetic candles and must use date-verified historical MStock candles before it can return results.'
+    });
+  });
+
+  /* Disabled legacy implementation retained temporarily for reference; it generated synthetic candles.
     const symbol = String(req.body?.symbol || 'RELIANCE').trim().toUpperCase();
     const startDate = String(req.body?.startDate || '2024-01-01');
     const endDate = String(req.body?.endDate || '2024-01-19');
@@ -977,23 +1587,14 @@ async function createServer() {
       res.status(502).json({ ok: false, error: err?.message || 'Backtest execution failed.' });
     }
   });
+  */
 
   // Phase 7: Live Breakout Scan & Paper Trading Blotter
   const livePaperTrades: PaperBreakoutTrade[] = [];
-
-  function getSymbolPriceReference(sym: string): number {
-    if (sym === 'RELIANCE') return 1300;
-    if (sym === 'TCS') return 3850;
-    if (sym === 'INFY') return 1520;
-    if (sym === 'HDFCBANK') return 1640;
-    if (sym === 'ICICIBANK') return 1020;
-    if (sym === 'TATAMOTORS') return 810;
-    if (sym === 'SBIN') return 620;
-    if (sym === 'BHARTIARTL') return 1200;
-    if (sym === 'LT') return 3500;
-    if (sym === 'TITAN') return 3600;
-    return 500 + (Math.abs(sym.charCodeAt(0) * 41) % 2800);
-  }
+  const verifiedScanCandidates = new Map<string, {
+    candidate: LiveBreakoutScanItem;
+    candleTimestamp: number;
+  }>();
 
   app.get('/api/breakout/live-scan', async (req: Request, res: Response) => {
     try {
@@ -1001,171 +1602,124 @@ async function createServer() {
       const candidates: LiveBreakoutScanItem[] = [];
       const now = new Date();
       const istTime = now.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
+      const marketDate = getIstDateString(now.getTime());
 
       // Core universe selection for live scan (top liquid Nifty 500 constituents)
       const scanUniverse = NIFTY_500_UNIVERSE.slice(0, 30);
 
-      let mstockQuotesMap = new Map<string, any>();
-      if (session && session.authenticated) {
+      const mstockCandlesMap = new Map<string, {
+        token: string;
+        candles: ReturnType<typeof validateMStockIntradayCandles>['candles'];
+        lastCandle: NonNullable<ReturnType<typeof validateMStockIntradayCandles>['lastCandle']>;
+        receivedAt: string;
+      }>();
+      let quoteFetchError: string | null = null;
+      const symbolFetchErrors = new Map<string, number>();
+      if (session?.authenticated && session.accessToken && session.apiType === 'typeb') {
         try {
           const scrip = await getOrFetchScripMaster(session);
-          const tokenToSym = new Map<string, string>();
+          const mappedSymbols: Array<{ symbol: string; token: string }> = [];
           for (const item of scanUniverse) {
             const found = scrip.find(
-              r => r.exchange === 'NSE' && r.instrumentType.toUpperCase() === 'EQ' && (r.symbol === item.symbol || r.name === `${item.symbol}-EQ`)
+              r => r.exchange === 'NSE' && String(r.instrumentType).toUpperCase() === 'EQ' && (r.symbol === item.symbol || r.name === `${item.symbol}-EQ`)
             );
-            if (found) tokenToSym.set(found.token, item.symbol);
+            if (found?.token) mappedSymbols.push({ symbol: item.symbol, token: found.token });
           }
-          const tokens = Array.from(tokenToSym.keys());
-          for (let i = 0; i < tokens.length; i += 25) {
-            const batch = tokens.slice(i, i + 25);
-            const quoteResp = await httpsJsonRequest(
-              'POST',
-              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
-              buildMStockAuthHeaders(session),
-              { mode: 'FULL', exchangeTokens: { NSE: batch } }
-            );
-            if (quoteResp.ok && Array.isArray(quoteResp.data?.data?.fetched)) {
-              for (const q of quoteResp.data.data.fetched) {
-                const sym = tokenToSym.get(String(q.symbolToken || ''));
-                if (sym) mstockQuotesMap.set(sym, q);
+          if (mappedSymbols.length === 0) {
+            quoteFetchError = 'No NSE equity instruments from the MStock Scrip Master matched the scan universe.';
+          }
+
+          for (let i = 0; i < mappedSymbols.length; i += 5) {
+            const batch = mappedSymbols.slice(i, i + 5);
+            const results = await Promise.all(batch.map(async ({ symbol, token }) => {
+              let response;
+              try {
+                response = await httpsJsonRequest(
+                  'POST',
+                  `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`,
+                  buildMStockAuthHeaders(session),
+                  { exchange: getMStockTypeBExchangeCode('NSE'), symboltoken: token, interval: 'ONE_MINUTE' }
+                );
+              } catch (error) {
+                const message = error instanceof Error ? error.message : 'Network error';
+                return { symbol, error: `MStock intraday request failed: ${message}` };
+              }
+              if (!response.ok) {
+                const providerError = formatMStockProviderError(response.data);
+                return {
+                  symbol,
+                  error: `MStock rejected intraday request (HTTP ${response.status}${providerError ? `; ${providerError}` : ''}).`
+                };
+              }
+              const payload = response?.data?.data;
+              const rawCandles = Array.isArray(payload?.candles)
+                ? payload.candles
+                : Array.isArray(payload)
+                  ? payload
+                  : null;
+              const validated = validateMStockIntradayCandles(rawCandles, marketDate, Date.now());
+              if (validated.error || !validated.lastCandle) {
+                return { symbol, error: validated.error || 'MStock intraday candle request failed.' };
+              }
+              if (validated.candles[0]?.time !== '09:15:00') {
+                return { symbol, error: 'The current-session 09:15 IST opening candle is missing.' };
+              }
+              if (validated.candles.length < LIVE_SCANNER_MIN_CANDLES) {
+                return { symbol, error: `Only ${validated.candles.length} current-session candles are available; ${LIVE_SCANNER_MIN_CANDLES} are required for indicators.` };
+              }
+              return {
+                symbol,
+                data: {
+                  token,
+                  candles: validated.candles,
+                  lastCandle: validated.lastCandle,
+                  receivedAt: new Date().toISOString()
+                }
+              };
+            }));
+
+            for (const result of results) {
+              if ('data' in result && result.data) {
+                mstockCandlesMap.set(result.symbol, result.data);
+              } else {
+                const message = 'error' in result ? result.error : 'MStock candles were unavailable.';
+                symbolFetchErrors.set(message, (symbolFetchErrors.get(message) || 0) + 1);
               }
             }
           }
+          if (symbolFetchErrors.size > 0) {
+            quoteFetchError = `Some symbols were omitted: ${Array.from(symbolFetchErrors, ([message, count]) =>
+              `${message} (${count} ${count === 1 ? 'symbol' : 'symbols'})`
+            ).join('; ')}.`;
+          }
         } catch (err: any) {
-          appLogger.log('PAPER_TRADING', 'Live Quote Fetch Failed, using local quotes', { error: err?.message }, 'WARN');
+          quoteFetchError = 'The MStock intraday candle request failed. No fallback prices will be shown.';
+          appLogger.log('PAPER_TRADING', 'Live Intraday Fetch Failed; unverified data disabled', { error: err?.message }, 'WARN');
         }
+      } else if (session?.authenticated) {
+        quoteFetchError = 'Date-verified Live Breakout data requires an authenticated MStock Type B session.';
+      } else {
+        quoteFetchError = 'Connect an authenticated MStock Type B session to load date-verified current-session candles. No offline or synthetic prices are shown.';
       }
 
-      const universeChanges: number[] = [];
-      for (const [, q] of mstockQuotesMap.entries()) {
-        const ltpVal = Number(q.ltp || q.last_price || 0);
-        const prevVal = Number(q.close || q.ohlc?.close || ltpVal);
-        if (ltpVal > 0 && prevVal > 0) {
-          universeChanges.push(((ltpVal - prevVal) / prevVal) * 100);
-        }
-      }
-      const benchmarkChangePct =
-        universeChanges.length > 0
-          ? universeChanges.reduce((a, b) => a + b, 0) / universeChanges.length
-          : 0.25;
+      const dataReceivedAt = mstockCandlesMap.size > 0 ? new Date().toISOString() : null;
 
-      for (let idx = 0; idx < scanUniverse.length; idx++) {
-        const item = scanUniverse[idx];
+      for (const item of scanUniverse) {
         const sym = item.symbol;
-        const liveQ = mstockQuotesMap.get(sym);
-
-        let currentPrice = 0;
-        let open = 0;
-        let high = 0;
-        let low = 0;
-        let prevClose = 0;
-        let volume = 0;
-        let vwap = 0;
-        let rvol = 1.0;
-        let volAccel = 1.0;
-        let rsi = 50;
-        let relativeStrength = 0;
-        let bidAskImbalance: number | null = null;
-
-        if (liveQ) {
-          currentPrice = Number(liveQ.ltp || liveQ.last_price || 0);
-          open = Number(liveQ.open || liveQ.ohlc?.open || currentPrice);
-          high = Number(liveQ.high || liveQ.ohlc?.high || currentPrice);
-          low = Number(liveQ.low || liveQ.ohlc?.low || currentPrice);
-          prevClose = Number(liveQ.close || liveQ.ohlc?.close || currentPrice);
-          volume = Number(liveQ.volume || liveQ.traded_quantity || 0);
-          vwap = Number(liveQ.averagePrice || liveQ.vwap || (high + low + currentPrice) / 3);
-
-          if (liveQ.depth && liveQ.depth.totBuyQuan !== undefined && liveQ.depth.totSellQuan !== undefined) {
-            const totBuy = Number(liveQ.depth.totBuyQuan);
-            const totSell = Number(liveQ.depth.totSellQuan);
-            if (totBuy + totSell > 0) {
-              bidAskImbalance = Math.round(((totBuy - totSell) / (totBuy + totSell)) * 100) / 100;
-            }
-          }
-          const stockPct = prevClose > 0 ? ((currentPrice - prevClose) / prevClose) * 100 : 0;
-          const dayRange = Math.max(0.01, high - low);
-          const rangePos = (currentPrice - low) / dayRange;
-          rvol = volume > 0 ? Math.round((volume / 150000) * 10) / 10 : 0;
-          volAccel = Math.round(Math.max(0.5, Math.min(4.0, rvol * (0.8 + Math.abs(stockPct) * 0.25))) * 10) / 10;
-          rsi = Math.round(Math.max(20, Math.min(85, 35 + rangePos * 40 + stockPct * 4)));
-          relativeStrength = Math.round((stockPct - benchmarkChangePct) * 100) / 100;
-        } else {
-          const base = getSymbolPriceReference(sym);
-          prevClose = base;
-          const mode = idx % 4;
-
-          if (mode === 0) {
-            // Strong BREAKOUT
-            open = Math.round(prevClose * 1.004 * 100) / 100;
-            currentPrice = Math.round(open * 1.018 * 100) / 100;
-            high = Math.round(currentPrice * 1.003 * 100) / 100;
-            low = open;
-            volume = 320000;
-            rvol = 2.5;
-            volAccel = 2.1;
-            rsi = 68;
-            relativeStrength = 2.2;
-            bidAskImbalance = 0.45;
-          } else if (mode === 2) {
-            // BREAKOUT CONFIRMATION
-            open = Math.round(prevClose * 1.008 * 100) / 100;
-            currentPrice = Math.round(open * 1.022 * 100) / 100;
-            high = Math.round(currentPrice * 1.004 * 100) / 100;
-            low = open;
-            volume = 410000;
-            rvol = 2.9;
-            volAccel = 2.4;
-            rsi = 72;
-            relativeStrength = 2.6;
-            bidAskImbalance = 0.52;
-          } else if (mode === 3) {
-            // FAILED BREAKOUT
-            open = Math.round(prevClose * 1.002 * 100) / 100;
-            high = Math.round(open * 1.012 * 100) / 100;
-            currentPrice = Math.round(open * 0.993 * 100) / 100;
-            low = currentPrice;
-            volume = 240000;
-            rvol = 1.9;
-            volAccel = 0.8;
-            rsi = 44;
-            relativeStrength = -0.9;
-            bidAskImbalance = -0.38;
-          } else {
-            // PRE_BREAKOUT
-            open = Math.round(prevClose * 1.001 * 100) / 100;
-            currentPrice = Math.round(open * 1.007 * 100) / 100;
-            high = Math.round(open * 1.009 * 100) / 100;
-            low = open;
-            volume = 190000;
-            rvol = 1.6;
-            volAccel = 1.4;
-            rsi = 59;
-            relativeStrength = 1.1;
-            bidAskImbalance = 0.22;
-          }
-
-          vwap = Math.round(((open + high + low + 2 * currentPrice) / 5) * 100) / 100;
-        }
-
-        const breakoutLevel = Math.round((prevClose * 1.01) * 100) / 100;
-
-        const midPrice = Math.round(((open + currentPrice) / 2) * 100) / 100;
-        const sampleBars = [
-          { time: '09:15', open, high: Math.max(open, midPrice), low: Math.min(open, low), close: open, volume: Math.round(volume * 0.25) },
-          { time: '09:16', open, high: Math.max(open, midPrice), low, close: midPrice, volume: Math.round(volume * 0.25) },
-          { time: '09:17', open: midPrice, high, low: Math.min(midPrice, currentPrice), close: currentPrice, volume: Math.round(volume * 0.25) },
-          { time: '09:18', open: midPrice, high, low, close: currentPrice, volume: Math.round(volume * 0.25) }
-        ];
-        const niftyBars = sampleBars.map((b, bIdx) => ({
-          ...b,
-          open: 100,
-          close: bIdx === sampleBars.length - 1 ? 100 * (1 + benchmarkChangePct / 100) : 100
-        }));
-
-        const detection = detectBreakoutState(sampleBars, niftyBars, breakoutLevel, bidAskImbalance);
-        const scoreResult = calculateBreakoutScore(detection);
+        const marketData = mstockCandlesMap.get(sym);
+        if (!marketData) continue;
+        const candles = marketData.candles;
+        const currentPrice = marketData.lastCandle.close;
+        const open = candles[0].open;
+        const high = Math.max(...candles.map(candle => candle.high));
+        const low = Math.min(...candles.map(candle => candle.low));
+        const detection = detectBreakoutState(candles, [], 0, null);
+        const scoreResult = calculateBreakoutScore(detection, {
+          ...DEFAULT_SCORER_WEIGHTS,
+          relativeStrength: 0,
+          orderBookImbalance: 0
+        });
+        const bidAskImbalance: number | null = null;
 
         const scoreBreakdown: Record<string, { weight: number; points: number; explanation: string }> = {};
         for (const bd of scoreResult.breakdown) {
@@ -1176,36 +1730,38 @@ async function createServer() {
           };
         }
 
-        const changePct = prevClose > 0 ? Math.round(((currentPrice - prevClose) / prevClose) * 10000) / 100 : 0;
-
-        candidates.push({
+        const candidate: LiveBreakoutScanItem = {
           symbol: sym,
           name: item.name,
           sector: item.sector,
-          instrumentToken: `TOK_${sym}`,
+          instrumentToken: marketData.token,
+          dataSource: 'MSTOCK_INTRADAY',
+          marketDate,
+          lastCandleTime: marketData.lastCandle.time,
+          lastCandleTimestamp: marketData.lastCandle.timestamp,
+          dataReceivedAt: marketData.receivedAt,
           currentPrice,
           open,
           high,
           low,
-          prevClose,
-          changePct,
-          vwap,
-          rvol,
-          volumeAcceleration: volAccel,
-          rsi,
-          relativeStrength,
-          breakoutLevel,
+          vwap: detection.snapshot.vwap,
+          rvol: detection.snapshot.rvol,
+          volumeAcceleration: detection.snapshot.volAccel,
+          rsi: detection.snapshot.rsi,
+          relativeStrength: null,
+          breakoutLevel: detection.breakoutLevel,
           category: scoreResult.category,
           score: scoreResult.totalScore,
           scoreBreakdown,
-          signalTime: istTime,
-          bidAskImbalance,
-          dataSource: liveQ ? 'MSTOCK_LIVE' : 'OFFLINE_BASELINE'
-        } as any);
+          signalTime: marketData.lastCandle.time,
+          bidAskImbalance
+        };
+        candidates.push(candidate);
+        verifiedScanCandidates.set(sym, { candidate, candleTimestamp: marketData.lastCandle.timestamp });
 
-        // AUTO-ENTER PAPER TRADE ONLY on verified live MStock quotes (prevents synthetic offline baseline trades in blotter)
+        // AUTO-ENTER PAPER TRADE ONLY on fresh, current-date MStock candles.
         if (
-          liveQ &&
+          marketData &&
           (scoreResult.category === 'BREAKOUT' || scoreResult.category === 'BREAKOUT_CONFIRMATION') &&
           scoreResult.totalScore >= 65
         ) {
@@ -1220,9 +1776,12 @@ async function createServer() {
               id: `PAPER_${sym}_${Date.now()}`,
               symbol: sym,
               signalTime: istTime,
+              marketDate,
+              lastCandleTime: marketData.lastCandle.time,
+              currentPriceAsOfMs: marketData.lastCandle.timestamp,
               category: scoreResult.category,
               signalPrice: currentPrice,
-              breakoutLevel,
+              breakoutLevel: detection.breakoutLevel,
               currentPrice,
               highestPriceSinceSignal: currentPrice,
               lowestPriceSinceSignal: currentPrice,
@@ -1238,12 +1797,12 @@ async function createServer() {
               commission: charges.totalCharges,
               score: scoreResult.totalScore,
               indicators: {
-                rvol,
-                vwap,
-                volAccel,
-                rsi,
+                rvol: detection.snapshot.rvol,
+                vwap: detection.snapshot.vwap,
+                volAccel: detection.snapshot.volAccel,
+                rsi: detection.snapshot.rsi,
                 momentum: detection.snapshot.momentum,
-                relativeStrengthVsNifty: relativeStrength,
+                relativeStrengthVsNifty: detection.snapshot.relativeStrengthVsNifty,
                 bidAskImbalance
               }
             };
@@ -1271,6 +1830,9 @@ async function createServer() {
 
         const cp = matchingCand.currentPrice;
         pt.currentPrice = cp;
+        pt.marketDate = matchingCand.marketDate;
+        pt.lastCandleTime = matchingCand.lastCandleTime;
+        pt.currentPriceAsOfMs = matchingCand.lastCandleTimestamp;
         if (cp > pt.highestPriceSinceSignal) pt.highestPriceSinceSignal = cp;
         if (cp < pt.lowestPriceSinceSignal) pt.lowestPriceSinceSignal = cp;
 
@@ -1326,18 +1888,33 @@ async function createServer() {
       const activePositions = livePaperTrades.filter(t => t.status === 'OPEN').length;
       const closedTrades = livePaperTrades.filter(t => t.status !== 'OPEN');
       const totalRealizedPnl = Math.round(closedTrades.reduce((s, t) => s + t.netPnl, 0) * 100) / 100;
-      const totalUnrealizedPnl = Math.round(livePaperTrades.filter(t => t.status === 'OPEN').reduce((s, t) => s + t.netPnl, 0) * 100) / 100;
+      const openTrades = livePaperTrades.filter(t => t.status === 'OPEN');
+      const unpricedOpenPositions = openTrades.filter(t =>
+        !t.currentPriceAsOfMs ||
+        t.currentPriceAsOfMs > Date.now() ||
+        Date.now() - t.currentPriceAsOfMs > LIVE_CANDLE_MAX_AGE_MS ||
+        t.marketDate !== getIstDateString()
+      ).length;
+      const totalUnrealizedPnl = unpricedOpenPositions > 0
+        ? null
+        : Math.round(openTrades.reduce((s, t) => s + t.netPnl, 0) * 100) / 100;
       const winningClosed = closedTrades.filter(t => t.netPnl > 0).length;
       const winRate = closedTrades.length > 0 ? Math.round((winningClosed / closedTrades.length) * 10000) / 100 : 0;
+      const missingCandleCount = scanUniverse.length - mstockCandlesMap.size;
+      const candleDateNotice = `Only MStock Type B one-minute candles dated ${marketDate} IST, within regular market hours, no more than 120 seconds old, and with at least ${LIVE_SCANNER_MIN_CANDLES} bars are eligible. MStock timestamps are provider-supplied and are not independently certified by the exchange.`;
+      const dataNotice = mstockCandlesMap.size === 0
+        ? `${quoteFetchError || 'No valid current-date MStock candles were returned.'} No synthetic candidates are shown. ${candleDateNotice}`
+        : missingCandleCount > 0
+          ? `Showing ${mstockCandlesMap.size} of ${scanUniverse.length} symbols with verified current-date candles; all other symbols are omitted. ${quoteFetchError ? `${quoteFetchError} ` : ''}${candleDateNotice}`
+          : candleDateNotice;
 
       res.json({
         ok: true,
         timestamp: istTime,
-        isLiveMStockData: mstockQuotesMap.size > 0,
-        dataNotice:
-          mstockQuotesMap.size === 0
-            ? 'Offline baseline prices shown (connect MStock session in Configuration for real-time NSE LTP quotes).'
-            : null,
+        marketDate,
+        dataReceivedAt,
+        isLiveMStockData: mstockCandlesMap.size > 0,
+        dataNotice,
         totalScanned: candidates.length,
         candidates,
         paperTrades: livePaperTrades,
@@ -1346,6 +1923,7 @@ async function createServer() {
           closedPositions: closedTrades.length,
           totalRealizedPnl,
           totalUnrealizedPnl,
+          unpricedOpenPositions,
           winRate
         }
       });
@@ -1375,6 +1953,15 @@ async function createServer() {
       res.status(404).json({ ok: false, error: 'Open trade not found.' });
       return;
     }
+    if (
+      !found.currentPriceAsOfMs ||
+      found.currentPriceAsOfMs > Date.now() ||
+      Date.now() - found.currentPriceAsOfMs > LIVE_CANDLE_MAX_AGE_MS ||
+      found.marketDate !== getIstDateString()
+    ) {
+      res.status(409).json({ ok: false, error: 'Cannot square off a paper position using a stale price. Refresh the MStock scan first.' });
+      return;
+    }
     const istTime = new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
     found.status = 'SQUARED_OFF';
     found.exitPrice = found.currentPrice;
@@ -1393,11 +1980,23 @@ async function createServer() {
 
   // Manual paper buy
   app.post('/api/breakout/paper-trades/buy', (req: Request, res: Response) => {
-    const symbol = String(req.body?.symbol || 'RELIANCE').trim().toUpperCase();
-    const price = Number(req.body?.price || 1500);
-    const score = Number(req.body?.score || 75);
-    const category = (req.body?.category || 'BREAKOUT') as any;
-    const istTime = new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
+    const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+    const verified = verifiedScanCandidates.get(symbol);
+    const now = Date.now();
+    if (
+      !verified ||
+      getIstDateString(verified.candleTimestamp) !== getIstDateString(now) ||
+      now < verified.candleTimestamp ||
+      now - verified.candleTimestamp > LIVE_CANDLE_MAX_AGE_MS
+    ) {
+      res.status(409).json({ ok: false, error: 'A manual paper entry requires a fresh, current-date MStock candle scan for this symbol.' });
+      return;
+    }
+
+    const candidate = verified.candidate;
+    const price = candidate.currentPrice;
+    const score = candidate.score;
+    const category = candidate.category;
 
     const lotQty = Math.max(1, Math.floor(50000 / price));
     const stopLossPrice = Math.round(price * (1 - 0.012) * 100) / 100;
@@ -1407,10 +2006,12 @@ async function createServer() {
     const newTrade: PaperBreakoutTrade = {
       id: `PAPER_${symbol}_${Date.now()}`,
       symbol,
-      signalTime: istTime,
+      signalTime: candidate.signalTime,
+      marketDate: candidate.marketDate,
+      lastCandleTime: candidate.lastCandleTime,
       category,
       signalPrice: price,
-      breakoutLevel: Math.round(price * 0.995 * 100) / 100,
+      breakoutLevel: candidate.breakoutLevel,
       currentPrice: price,
       highestPriceSinceSignal: price,
       lowestPriceSinceSignal: price,
@@ -1426,13 +2027,13 @@ async function createServer() {
       commission: charges.totalCharges,
       score,
       indicators: {
-        rvol: 2.2,
-        vwap: price * 0.998,
-        volAccel: 1.8,
-        rsi: 65,
-        momentum: 1.5,
-        relativeStrengthVsNifty: 1.8,
-        bidAskImbalance: 0.35
+        rvol: candidate.rvol,
+        vwap: candidate.vwap,
+        volAccel: candidate.volumeAcceleration,
+        rsi: candidate.rsi,
+        momentum: 0,
+        relativeStrengthVsNifty: candidate.relativeStrength,
+        bidAskImbalance: candidate.bidAskImbalance
       }
     };
     livePaperTrades.unshift(newTrade);
@@ -1440,7 +2041,378 @@ async function createServer() {
     res.json({ ok: true, trade: newTrade });
   });
 
-  // Hard block on any order-placement or live execution endpoint (matches exact path & any subpaths across all HTTP methods)
+  app.get('/api/mstock/live-pe-trades', requireAuthenticatedSession, (req: Request, res: Response) => {
+    const session: MStockSession = (req as any).mstockSession;
+    res.json({
+      ok: true,
+      liveTradingEnabled: LIVE_TRADING_ENABLED,
+      trades: getLivePeTradesForSession(session).map(getPublicLivePeTrade)
+    });
+  });
+
+  app.post('/api/mstock/live-pe-trades/entry', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    const session: MStockSession = (req as any).mstockSession;
+    if (!LIVE_ORDER_FRESH_DEPTH_SUPPORTED) {
+      res.status(503).json({
+        ok: false,
+        liveTradingBlocked: true,
+        error: 'Live entry is blocked because this server runtime does not support the timestamped MStock WebSocket Snap Quote check.'
+      });
+      return;
+    }
+    if (!LIVE_TRADING_ENABLED) {
+      res.status(403).json({ ok: false, liveTradingBlocked: true, error: 'Live strategy orders are disabled by the server.' });
+      return;
+    }
+    if (session.apiType !== 'typeb') {
+      res.status(400).json({ ok: false, error: 'Live strategy orders currently support MStock Type B sessions only.' });
+      return;
+    }
+    if (!session.accessToken) {
+      res.status(401).json({ ok: false, error: 'A current authenticated MStock access token is required for live entry checks.' });
+      return;
+    }
+
+    const symbol = String(req.body?.symbol || '').trim().toUpperCase();
+    const rank = Number(req.body?.rank);
+    const selectedRanks: number[] = Array.isArray(req.body?.selectedRanks)
+      ? req.body.selectedRanks.map((value: unknown) => Number(value))
+      : [];
+    const requestedPeToken = String(req.body?.peToken || '').trim();
+    const requestedPeSymbol = String(req.body?.peSymbol || '').trim().toUpperCase();
+    const waitMinutes = Number(req.body?.waitMinutes);
+    const openingDropThresholdPct = req.body?.openingDropThresholdPct === undefined
+      ? DEFAULT_OPENING_DROP_THRESHOLD_PCT
+      : Number(req.body.openingDropThresholdPct);
+    const entryStartTime = String(req.body?.entryStartTime || DEFAULT_ENTRY_START);
+    const entryEndTime = String(req.body?.entryEndTime || DEFAULT_ENTRY_END);
+
+    if (!NIFTY_50_SYMBOLS.includes(symbol) || !Number.isInteger(rank) || rank < 1 || rank > 4 || !selectedRanks.includes(rank)) {
+      res.status(400).json({ ok: false, error: 'A Nifty 50 symbol and currently selected rank from #1 to #4 are required.' });
+      return;
+    }
+    if (!requestedPeToken || !Number.isInteger(waitMinutes) || waitMinutes < 5 || waitMinutes > 45) {
+      res.status(400).json({ ok: false, error: 'A PE contract token and 5–45 minute wait duration are required.' });
+      return;
+    }
+    if (!isValidOpeningDropThresholdPct(openingDropThresholdPct)) {
+      res.status(400).json({ ok: false, error: 'Opening-drop threshold must be between 0.01% and 5.00%.' });
+      return;
+    }
+    if (!isValidEntryTimeWindow(entryStartTime, entryEndTime)) {
+      res.status(400).json({ ok: false, error: 'A valid IST entry window between 09:15 and 15:30 is required.' });
+      return;
+    }
+
+    const clock = getIstClock();
+    const hardExitAtMs = getIstWindowEndMs(clock.date, entryEndTime);
+    if (!isWithinEntryTimeWindow(clock.time, entryStartTime, entryEndTime)) {
+      res.status(400).json({ ok: false, error: `Live entry is only allowed during ${entryStartTime}–${entryEndTime} IST; the end time is an exclusive entry cutoff and hard exit.` });
+      return;
+    }
+    const istWeekday = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' }).format(new Date());
+    if (istWeekday === 'Sat' || istWeekday === 'Sun') {
+      res.status(400).json({ ok: false, error: 'Live PE entries are disabled on weekends.' });
+      return;
+    }
+
+    const rankCacheKey = crypto.createHash('sha256').update(session.accessToken).digest('hex');
+    const latestRankSnapshot = liveRankCache.get(rankCacheKey);
+    const serverRank = latestRankSnapshot?.response?.ranked?.find((item: any) => item.symbol === symbol);
+    if (
+      !latestRankSnapshot ||
+      latestRankSnapshot.expiresAt <= Date.now() ||
+      latestRankSnapshot.response.marketDate !== clock.date ||
+      !serverRank ||
+      serverRank.rank !== rank ||
+      serverRank.instrumentToken === ''
+    ) {
+      res.status(409).json({ ok: false, error: 'Live order blocked: a fresh server-verified ranking for this symbol is unavailable or no longer matches.' });
+      return;
+    }
+
+    const clientCodeHash = getClientCodeHash(session.clientCode);
+    const id = `LIVE_PE_${clock.date}_${symbol}_${clientCodeHash.slice(0, 12)}`;
+    const existingTrade = livePeTrades.get(id);
+    if (existingTrade) {
+      existingTrade.sessionId = session.sessionId;
+      res.json({ ok: true, duplicate: true, trade: getPublicLivePeTrade(existingTrade) });
+      return;
+    }
+    if (livePeEntryReservations.has(id)) {
+      res.status(202).json({ ok: true, duplicate: true, status: 'ENTRY_SUBMITTING', message: 'A live entry request for this symbol is already being processed.' });
+      return;
+    }
+    livePeEntryReservations.add(id);
+
+    try {
+      const scrip = await getOrFetchScripMaster(session);
+      const spotInstrument = scrip.find(
+        record => record.exchange === 'NSE' &&
+          String(record.instrumentType).toUpperCase() === 'EQ' &&
+          (record.symbol === `${symbol}-EQ` || record.symbol === symbol || record.name === `${symbol}-EQ`)
+      );
+      if (!spotInstrument?.token) {
+        res.status(409).json({ ok: false, error: `Could not verify the current NSE equity token for ${symbol}.` });
+        return;
+      }
+      if (serverRank.instrumentToken !== spotInstrument.token) {
+        res.status(409).json({ ok: false, error: 'Live order blocked: the ranked instrument token does not match the current MStock Scrip Master.' });
+        return;
+      }
+
+      const spotCandleResponse = await httpsJsonRequest(
+        'POST',
+        `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`,
+        buildMStockAuthHeaders(session),
+        { exchange: getMStockTypeBExchangeCode('NSE'), symboltoken: spotInstrument.token, interval: 'ONE_MINUTE' }
+      ).catch(() => null);
+      const spotCandlePayload = spotCandleResponse?.data?.data;
+      const spotCandleRows = Array.isArray(spotCandlePayload?.candles)
+        ? spotCandlePayload.candles
+        : Array.isArray(spotCandlePayload)
+          ? spotCandlePayload
+          : null;
+      const verifiedSpot = validateMStockIntradayCandles(spotCandleRows, clock.date, Date.now());
+      if (!spotCandleResponse?.ok || verifiedSpot.error || !verifiedSpot.lastCandle) {
+        res.status(409).json({
+          ok: false,
+          error: `Live order blocked: current-date, fresh MStock spot candles could not be verified. ${verifiedSpot.error || ''}`.trim()
+        });
+        return;
+      }
+      const openingSpotCandle = verifiedSpot.candles[0];
+      if (!openingSpotCandle || openingSpotCandle.time !== '09:15:00') {
+        res.status(409).json({ ok: false, error: 'Live order blocked: the verified session does not include its 09:15 IST opening candle.' });
+        return;
+      }
+      const spotOpen = openingSpotCandle.open;
+      const spotLow = openingSpotCandle.low;
+      const spotPrice = verifiedSpot.lastCandle.close;
+      if (!isQualifyingOpeningDrop(spotOpen, spotLow, openingDropThresholdPct)) {
+        res.status(409).json({
+          ok: false,
+          error: `Server-verified opening drop is below ${openingDropThresholdPct.toFixed(2)}%; no live order was submitted.`,
+          openingDropPct: getOpeningDropPct(spotOpen, spotLow)
+        });
+        return;
+      }
+
+      const peCandidates = scrip.filter(record => {
+        if (record.exchange !== 'NFO') return false;
+        const instrument = record.instrumentType.toUpperCase();
+        const symbolName = record.symbol.toUpperCase();
+        const name = record.name.toUpperCase();
+        const isPut = symbolName.endsWith('PE') || name.endsWith('PE');
+        const matchesUnderlying =
+          name === symbol ||
+          symbolName === symbol ||
+          (name.startsWith(symbol) && instrument.startsWith('OPT'));
+        return isPut && matchesUnderlying && record.strike > 0 && record.token;
+      });
+      if (!peCandidates.length) {
+        res.status(404).json({ ok: false, error: `No active NFO PE contract found for ${symbol}.` });
+        return;
+      }
+
+      const todayStartMs = Date.now() - 24 * 60 * 60 * 1000;
+      const nearestExpiry = Array.from(new Set(peCandidates.map(record => record.expiry).filter(Boolean)))
+        .map(expiry => ({ expiry, ts: parseExpiryMs(expiry) }))
+        .filter(item => item.ts >= todayStartMs || item.ts === Number.MAX_SAFE_INTEGER)
+        .sort((a, b) => a.ts - b.ts)[0]?.expiry || peCandidates[0].expiry;
+      const expiryPool = peCandidates.filter(record => record.expiry === nearestExpiry);
+      const expectedContract = expiryPool.reduce((best, current) =>
+        Math.abs(normalizeOptionStrike(current.strike, spotPrice) - spotPrice) <
+        Math.abs(normalizeOptionStrike(best.strike, spotPrice) - spotPrice)
+          ? current
+          : best
+      );
+      if (expectedContract.token !== requestedPeToken) {
+        res.status(400).json({ ok: false, error: 'The submitted PE is not the current nearest-expiry ATM contract for this live spot price.' });
+        return;
+      }
+      if (requestedPeSymbol && requestedPeSymbol !== expectedContract.symbol.toUpperCase() && requestedPeSymbol !== expectedContract.name.toUpperCase()) {
+        res.status(400).json({ ok: false, error: 'The PE symbol does not match the verified MStock contract token.' });
+        return;
+      }
+
+      const lotSize = resolveNfoLotSizeFromScripMaster(scrip, symbol, expectedContract) ?? expectedContract.lotSize;
+      if (!Number.isInteger(lotSize) || lotSize < 1 || lotSize > 10000) {
+        res.status(400).json({ ok: false, error: 'MStock did not provide a valid lot size for the selected PE contract.' });
+        return;
+      }
+
+      const trade: LivePeTrade = {
+        id,
+        clientCodeHash,
+        sessionId: session.sessionId,
+        tradeDate: clock.date,
+        underlyingSymbol: symbol,
+        rank,
+        peSymbol: expectedContract.symbol,
+        peToken: expectedContract.token,
+        lotSize,
+        quantity: lotSize,
+        openingDropPct: getOpeningDropPct(spotOpen, spotLow),
+        waitMinutes,
+        targetProfitPct: LIVE_PE_PROFIT_TARGET_PCT,
+        entryStartTime,
+        entryEndTime,
+        entryAtMs: Date.now(),
+        entryFilledAtMs: null,
+        exitAtMs: hardExitAtMs,
+        hardExitAtMs,
+        entryOrderId: null,
+        entryOrderTag: makeLivePeOrderTag('PB', clock.date, symbol),
+        entryFilledQty: 0,
+        entryAveragePrice: null,
+        currentPrice: null,
+        exitOrderId: null,
+        exitOrderTag: '',
+        exitFilledQty: 0,
+        exitAveragePrice: null,
+        status: 'ENTRY_SUBMITTING',
+        exitReason: null,
+        error: null,
+        isManaging: false
+      };
+      const orderBook = await fetchMStockOrderBook(session);
+      const existingBuy = orderBook.find(order =>
+        String(order?.symboltoken || '') === expectedContract.token &&
+        String(order?.transactiontype || '').toUpperCase() === 'BUY' &&
+        !isMStockOrderRejectedOrCancelled(order)
+      );
+      if (existingBuy) {
+        trade.status = 'ENTRY_REJECTED';
+        trade.error = 'A BUY order for this PE contract is already present in the broker order book; no duplicate was sent.';
+        livePeTrades.set(id, trade);
+        persistLivePeTrades();
+        res.status(409).json({ ok: false, error: trade.error, trade: getPublicLivePeTrade(trade) });
+        return;
+      }
+
+      const snapQuote = await fetchMStockOptionSnapQuote(session, expectedContract.token).catch(() => null);
+      const spread = snapQuote
+        ? getLivePeSpread({ depth: { buy: [{ price: snapQuote.bestBid }], sell: [{ price: snapQuote.bestAsk }] } })
+        : null;
+      if (!snapQuote || !isFreshMStockSnapQuote(snapQuote, Date.now()) || !spread) {
+        const warning = 'Live PE entry skipped: a fresh, current-date MStock WebSocket Snap Quote with two-sided depth was unavailable. The app will retry while the signal remains active.';
+        appLogger.log('LIVE_TRADING', 'PE_ENTRY_SKIPPED_MISSING_DEPTH', {
+          tradeId: id,
+          symbol,
+          peSymbol: expectedContract.symbol,
+          quoteSource: 'MStock Type B WebSocket Snap Quote',
+          maxSpreadPct: LIVE_PE_MAX_SPREAD_PCT
+        }, 'WARN');
+        res.json({ ok: true, skipped: true, retryable: true, reason: 'DEPTH_UNAVAILABLE', warning });
+        return;
+      }
+      if (!isLivePeSpreadWithinLimit(spread)) {
+        const warning = `Live PE entry skipped: bid-ask spread ${spread.spreadPct.toFixed(3)}% exceeds the ${LIVE_PE_MAX_SPREAD_PCT.toFixed(2)}% maximum. The app will retry while the signal remains active.`;
+        appLogger.log('LIVE_TRADING', 'PE_ENTRY_SKIPPED_WIDE_SPREAD', {
+          tradeId: id,
+          symbol,
+          peSymbol: expectedContract.symbol,
+          bestBid: spread.bestBid,
+          bestAsk: spread.bestAsk,
+          spreadPct: spread.spreadPct,
+          quoteExchangeTimestamp: snapQuote.exchangeTimestamp,
+          quoteAgeMs: Date.now() - snapQuote.exchangeTimestamp,
+          maxSpreadPct: LIVE_PE_MAX_SPREAD_PCT
+        }, 'WARN');
+        res.json({
+          ok: true,
+          skipped: true,
+          retryable: true,
+          reason: 'SPREAD_TOO_WIDE',
+          bestBid: spread.bestBid,
+          bestAsk: spread.bestAsk,
+          spreadPct: spread.spreadPct,
+          quoteExchangeTimestamp: snapQuote.exchangeTimestamp,
+          quoteAgeMs: Date.now() - snapQuote.exchangeTimestamp,
+          maxSpreadPct: LIVE_PE_MAX_SPREAD_PCT,
+          warning
+        });
+        return;
+      }
+
+      const currentClock = getIstClock();
+      if (!isWithinEntryTimeWindow(currentClock.time, entryStartTime, entryEndTime)) {
+        res.status(409).json({
+          ok: false,
+          error: `The ${entryStartTime}–${entryEndTime} IST entry window ended while the order was being verified; no order was submitted.`
+        });
+        return;
+      }
+      if (!isFreshMStockSnapQuote(snapQuote, Date.now())) {
+        res.json({
+          ok: true,
+          skipped: true,
+          retryable: true,
+          reason: 'DEPTH_EXPIRED',
+          warning: 'Live PE entry skipped: the timestamped option depth expired before order submission. The app will retry while the signal remains active.'
+        });
+        return;
+      }
+
+      livePeTrades.set(id, trade);
+      persistLivePeTrades();
+
+      appLogger.log('LIVE_TRADING', 'PE_ENTRY_SIGNAL_ACCEPTED', {
+        tradeId: id,
+        symbol,
+        rank,
+        peSymbol: expectedContract.symbol,
+        peToken: expectedContract.token,
+        quantity: lotSize,
+        openingDropPct: trade.openingDropPct,
+        waitMinutes,
+        entryStartTime,
+        entryEndTime,
+        targetProfitPct: trade.targetProfitPct,
+        bestBid: spread.bestBid,
+        bestAsk: spread.bestAsk,
+        spreadPct: spread.spreadPct,
+        quoteSource: 'MStock Type B WebSocket Snap Quote',
+        quoteExchangeTimestamp: snapQuote.exchangeTimestamp,
+        quoteAgeMs: Date.now() - snapQuote.exchangeTimestamp,
+        maxSpreadPct: LIVE_PE_MAX_SPREAD_PCT
+      });
+
+      try {
+        const orderResponse = await submitMStockPeOrder(
+          session,
+          expectedContract,
+          'BUY',
+          lotSize,
+          trade.entryOrderTag
+        );
+        trade.entryOrderId = String(orderResponse?.data?.orderid || orderResponse?.data?.orderId || orderResponse?.orderid || '') || null;
+        trade.status = trade.entryOrderId ? 'ENTRY_PENDING' : 'ENTRY_UNCONFIRMED';
+        if (!trade.entryOrderId) trade.error = 'Broker response did not contain an entry order ID; order-book reconciliation is pending.';
+        persistLivePeTrades();
+        res.status(202).json({ ok: true, trade: getPublicLivePeTrade(trade) });
+      } catch (err: any) {
+        trade.status = 'ENTRY_UNCONFIRMED';
+        trade.error = `Entry submission outcome is uncertain; order-book reconciliation required: ${err?.message || 'Unknown error'}`;
+        persistLivePeTrades();
+        appLogger.log('LIVE_TRADING', 'PE_ENTRY_SUBMISSION_UNCONFIRMED', { tradeId: id, orderTag: trade.entryOrderTag, error: trade.error }, 'ERROR');
+        res.status(202).json({ ok: true, trade: getPublicLivePeTrade(trade), warning: trade.error });
+      }
+    } catch (err: any) {
+      const trade = livePeTrades.get(id);
+      if (trade) {
+        trade.status = 'ENTRY_REJECTED';
+        trade.error = err?.message || 'Unable to verify live PE contract or order book.';
+        persistLivePeTrades();
+      }
+      res.status(502).json({ ok: false, error: err?.message || 'Live PE entry could not be verified.' });
+    } finally {
+      livePeEntryReservations.delete(id);
+    }
+  });
+
+  // Generic order-placement routes remain blocked; only the guarded Live Monitor strategy endpoint can submit orders.
   app.use(['/api/mstock/orders', '/api/mstock/order', '/api/orders', '/api/trade'], (req: Request, res: Response) => {
     appLogger.log(
       'SECURITY_BLOCK',
@@ -1452,7 +2424,7 @@ async function createServer() {
       ok: false,
       blocked: true,
       liveTradingBlocked: true,
-      error: 'LIVE TRADING BLOCKED: Only read-only market data and paper trading simulation are permitted.'
+      error: 'LIVE TRADING BLOCKED: Generic order routes are disabled; only the guarded Live Monitor strategy route may place orders when server opt-in is enabled.'
     });
   });
 
@@ -1462,8 +2434,10 @@ async function createServer() {
     const session = extractSession(req);
     res.json({
       ok: true,
-      readOnlyMode: READ_ONLY_PAPER_TRADING,
-      liveTradingBlocked: LIVE_TRADING_BLOCKED,
+      readOnlyMode: !(LIVE_TRADING_ENABLED && LIVE_ORDER_FRESH_DEPTH_SUPPORTED && session?.apiType === 'typeb' && session.authenticated),
+      liveTradingEnabled: LIVE_TRADING_ENABLED,
+      liveTradingBlocked: !(LIVE_TRADING_ENABLED && LIVE_ORDER_FRESH_DEPTH_SUPPORTED && session?.apiType === 'typeb' && session.authenticated),
+      liveOrderSupported: LIVE_ORDER_FRESH_DEPTH_SUPPORTED && session?.apiType === 'typeb' && Boolean(session.authenticated),
       envConfigured: Boolean(env.apiKey && env.clientCode && env.password),
       hasEnvTotp: Boolean(env.totpSecret),
       envClientCodeMasked: maskClientCode(env.clientCode),
@@ -1501,12 +2475,14 @@ async function createServer() {
       createdAt: Date.now()
     };
     sessions.set(sessionId, newSession);
+    attachLivePeTradesToSession(newSession);
     void getOrFetchScripMaster(newSession).catch(() => {});
 
     res.json({
       ok: true,
       authenticated: true,
-      readOnlyMode: READ_ONLY_PAPER_TRADING,
+      readOnlyMode: !LIVE_TRADING_ENABLED,
+      liveTradingEnabled: LIVE_TRADING_ENABLED,
       sessionToken: sessionId,
       clientCodeMasked: maskClientCode(clientCode),
       apiType
@@ -1622,14 +2598,16 @@ async function createServer() {
         createdAt: Date.now()
       };
       sessions.set(sessionId, session);
+      attachLivePeTradesToSession(session);
 
       if (session.authenticated) {
         void getOrFetchScripMaster(session).catch(() => {});
         res.json({
           ok: true,
           authenticated: true,
-          readOnlyMode: READ_ONLY_PAPER_TRADING,
-          liveTradingBlocked: LIVE_TRADING_BLOCKED,
+          readOnlyMode: !LIVE_TRADING_ENABLED,
+          liveTradingEnabled: LIVE_TRADING_ENABLED,
+          liveTradingBlocked: !LIVE_TRADING_ENABLED,
           sessionToken: sessionId,
           clientCodeMasked: maskClientCode(clientCode),
           apiType
@@ -1692,12 +2670,14 @@ async function createServer() {
         if (verifyResp.ok && !verifyFalse && verifiedToken) {
           session.accessToken = verifiedToken;
           session.authenticated = true;
+          attachLivePeTradesToSession(session);
           void getOrFetchScripMaster(session).catch(() => {});
           res.json({
             ok: true,
             authenticated: true,
-            readOnlyMode: READ_ONLY_PAPER_TRADING,
-            liveTradingBlocked: LIVE_TRADING_BLOCKED,
+            readOnlyMode: !LIVE_TRADING_ENABLED,
+            liveTradingEnabled: LIVE_TRADING_ENABLED,
+            liveTradingBlocked: !LIVE_TRADING_ENABLED,
             sessionToken: sessionId,
             clientCodeMasked: maskClientCode(clientCode),
             apiType
@@ -1835,12 +2815,14 @@ async function createServer() {
 
       session.accessToken = token;
       session.authenticated = true;
+      attachLivePeTradesToSession(session);
       void getOrFetchScripMaster(session).catch(() => {});
 
       res.json({
         ok: true,
         authenticated: true,
-        readOnlyMode: READ_ONLY_PAPER_TRADING,
+        readOnlyMode: !LIVE_TRADING_ENABLED,
+        liveTradingEnabled: LIVE_TRADING_ENABLED,
         sessionToken: session.sessionId,
         clientCodeMasked: maskClientCode(session.clientCode),
         apiType: session.apiType
@@ -1855,168 +2837,327 @@ async function createServer() {
 
   app.post('/api/mstock/logout', (req: Request, res: Response) => {
     const auth = req.headers.authorization || '';
-    if (auth.startsWith('Bearer ')) {
-      sessions.delete(auth.slice(7).trim());
+    const sessionId = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+    const session = sessions.get(sessionId);
+    if (session) {
+      const unresolvedTrades = getLivePeTradesForSession(session).filter(
+        trade => !['CLOSED', 'ENTRY_REJECTED', 'ENTRY_CANCELLED'].includes(trade.status)
+      );
+      if (unresolvedTrades.length > 0 && req.body?.confirmPositionHandoff !== true) {
+        res.status(409).json({
+          ok: false,
+          requiresConfirmation: true,
+          unresolvedTradeCount: unresolvedTrades.length,
+          error: `${unresolvedTrades.length} live PE position/order(s) are unresolved. Disconnecting removes the authenticated session and stops automatic management. Confirm the position is closed or you are taking over monitoring in MStock.`
+        });
+        return;
+      }
+      sessions.delete(sessionId);
     }
     res.json({ ok: true });
   });
 
-  // Live Nifty 50 Opening Gap Scanner (Read-Only Quote/OHLC)
+  // Live Nifty 50 opening-gap ranking uses only current-date, timestamped MStock candles.
   app.get('/api/mstock/nifty50-scan', requireAuthenticatedSession, async (req: Request, res: Response) => {
     const session: MStockSession = (req as any).mstockSession;
-    try {
-      const ranked: Array<{
-        rank: number;
-        symbol: string;
-        instrumentToken: string;
-        open: number;
-        high: number;
-        low: number;
-        prevClose: number;
-        ltp: number;
-        gapPct: number;
-        intradayChangePct: number;
-      }> = [];
+    if (session.apiType !== 'typeb' || !session.accessToken) {
+      res.status(503).json({ ok: false, error: 'Nifty 50 ranking requires MStock Type B timestamped intraday and historical candles.' });
+      return;
+    }
 
-      if (session.apiType === 'typea') {
-        const params = new URLSearchParams();
-        for (const sym of NIFTY_50_SYMBOLS) {
-          params.append('i', `NSE:${sym}-EQ`);
-        }
-        const url = `${MSTOCK_BASE_URL}/openapi/typea/instruments/quote/ohlc?${params.toString()}`;
-        const resp = await fetch(url, {
-          method: 'GET',
-          headers: buildMStockAuthHeaders(session)
-        });
-        const json: any = await resp.json().catch(() => ({}));
-        if (!resp.ok || !json?.data) {
-          res.status(resp.status || 502).json({
-            ok: false,
-            error: json?.message || `MStock Type-A OHLC quote failed (HTTP ${resp.status}).`,
-            mstockDetails: json
-          });
-          return;
-        }
+    const cacheKey = crypto.createHash('sha256').update(session.accessToken).digest('hex');
+    const now = Date.now();
+    const cached = liveRankCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      res.json(cached.response);
+      return;
+    }
 
-        for (const sym of NIFTY_50_SYMBOLS) {
-          const item = json.data[`NSE:${sym}-EQ`] || json.data[`NSE:${sym}`];
-          if (!item || !item.ohlc) continue;
-          const open = Number(item.ohlc.open || 0);
-          const prevClose = Number(item.ohlc.close || 0);
-          const ltp = Number(item.last_price || open);
-          if (open <= 0 || prevClose <= 0) continue;
-          const gapPct = Math.round(((open - prevClose) / prevClose) * 10000) / 100;
-          const intradayChangePct = Math.round(((ltp - open) / open) * 10000) / 100;
-          ranked.push({
-            rank: 0,
-            symbol: sym,
-            instrumentToken: String(item.instrument_token || ''),
-            open,
-            high: Number(item.ohlc.high || open),
-            low: Number(item.ohlc.low || open),
-            prevClose,
-            ltp,
-            gapPct,
-            intradayChangePct
-          });
-        }
-      } else {
-        // Type B: resolve NSE EQ tokens from scriptmaster and query quote OHLC in batches of 25
+    let scanPromise = liveRankInFlight.get(cacheKey);
+    if (!scanPromise) {
+      scanPromise = (async () => {
+        const marketDate = getIstDateString();
         const scrip = await getOrFetchScripMaster(session);
-        const tokenToSym = new Map<string, string>();
-        for (const sym of NIFTY_50_SYMBOLS) {
-          const found =
-            scrip.find(
-              r =>
-                r.exchange === 'NSE' &&
-                r.instrumentType.toUpperCase() === 'EQ' &&
-                (r.symbol === sym || r.name === `${sym}-EQ`)
-            ) ||
-            scrip.find(
-              r => r.exchange === 'NSE' && (r.symbol === `${sym}-EQ` || r.symbol === sym || r.name === sym)
-            );
-          if (found?.token) tokenToSym.set(found.token, sym);
-        }
-
-        const tokens = Array.from(tokenToSym.keys());
-        if (tokens.length === 0) {
-          res.status(502).json({
-            ok: false,
-            error: 'Could not map Nifty 50 symbols from MStock Type-B ScriptMaster.'
-          });
-          return;
-        }
-
-        const allFetched: any[] = [];
-        for (let i = 0; i < tokens.length; i += 25) {
-          const batch = tokens.slice(i, i + 25);
-          const quoteResp = await httpsJsonRequest(
-            'POST',
-            `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
-            buildMStockAuthHeaders(session),
-            {
-              mode: 'OHLC',
-              exchangeTokens: { NSE: batch }
-            }
+        const mapped = NIFTY_50_SYMBOLS.flatMap(symbol => {
+          const instrument = scrip.find(record =>
+            record.exchange === 'NSE' &&
+            String(record.instrumentType).toUpperCase() === 'EQ' &&
+            (record.symbol === symbol || record.symbol === `${symbol}-EQ` || record.name === `${symbol}-EQ`)
           );
-          const json: any = quoteResp.data;
-          const qFalse = json?.status === false || json?.status === 'false' || json?.status === 'error';
-          const fetched = json?.data?.fetched || json?.data;
-          if (!quoteResp.ok || qFalse || !Array.isArray(fetched)) {
-            const baseMsg = formatMStockError(json, `MStock Type-B Quote failed (HTTP ${quoteResp.status}).`);
-            const hint =
-              quoteResp.status === 401 || json?.errorcode === 'IA401'
-                ? ' (Session unverified or expired — please Disconnect and reconnect with OTP/TOTP.)'
-                : '';
-            res.status(quoteResp.status === 401 ? 401 : quoteResp.status || 502).json({
-              ok: false,
-              error: `${baseMsg}${hint}`,
-              mstockDetails: json
-            });
-            return;
+          return instrument?.token ? [{ symbol, token: instrument.token }] : [];
+        });
+        const ranked: Array<{
+          rank: number;
+          symbol: string;
+          instrumentToken: string;
+          marketDate: string;
+          lastCandleTime: string;
+          lastCandleTimestamp: number;
+          prevCloseDate: string;
+          open: number;
+          high: number;
+          low: number;
+          prevClose: number;
+          ltp: number;
+          gapPct: number;
+          intradayChangePct: number;
+          dataSource: 'MSTOCK_INTRADAY';
+        }> = [];
+        const omitted: string[] = [];
+        const previousDate = new Date(Date.parse(`${marketDate}T00:00:00Z`));
+        previousDate.setUTCDate(previousDate.getUTCDate() - 10);
+        const fromDate = previousDate.toISOString().slice(0, 10);
+
+        for (let index = 0; index < mapped.length; index += 5) {
+          const batch = mapped.slice(index, index + 5);
+          const results = await Promise.all(batch.map(async ({ symbol, token }) => {
+            const [intradayResponse, dailyResponse] = await Promise.all([
+              httpsJsonRequest(
+                'POST',
+                `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`,
+                buildMStockAuthHeaders(session),
+                { exchange: getMStockTypeBExchangeCode('NSE'), symboltoken: token, interval: 'ONE_MINUTE' }
+              ).catch(() => null),
+              httpsJsonRequest(
+                'POST',
+                `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
+                buildMStockAuthHeaders(session),
+                { exchange: getMStockTypeBHistoricalExchangeName('NSE'), symboltoken: token, interval: 'ONE_DAY', fromdate: fromDate, todate: marketDate }
+              ).catch(() => null)
+            ]);
+            const intradayFailure = getMStockProviderFailure(intradayResponse, 'MStock intraday candle');
+            const intradayRows = intradayResponse ? getMStockScanCandleRows(intradayResponse) : null;
+            const dailyFailure = getMStockProviderFailure(dailyResponse, 'MStock previous-close history');
+            const dailyRows = dailyResponse ? getMStockScanCandleRows(dailyResponse) : null;
+            const requestFailures = [
+              intradayFailure,
+              !intradayFailure && !intradayRows?.length
+                ? `MStock intraday candle request returned no candle rows (HTTP ${intradayResponse?.status ?? 'unknown'}).`
+                : null,
+              dailyFailure,
+              !dailyFailure && !dailyRows?.length
+                ? `MStock previous-close history returned no candle rows (HTTP ${dailyResponse?.status ?? 'unknown'}).`
+                : null
+            ].filter((failure): failure is string => Boolean(failure));
+            if (requestFailures.length > 0) return { symbol, error: requestFailures.join(' ') };
+            if (!intradayRows || !dailyRows) return { symbol, error: 'MStock candle rows unavailable.' };
+
+            const validated = validateMStockIntradayCandles(intradayRows, marketDate, Date.now());
+            if (validated.error || !validated.lastCandle) {
+              return { symbol, error: validated.error || 'Current-session MStock candles unavailable.' };
+            }
+            const openingCandle = validated.candles.find(candle => candle.time === '09:15:00');
+            if (!openingCandle) return { symbol, error: 'Expected 09:15 IST opening candle is missing.' };
+
+            const previousCloses = dailyRows.flatMap((row: any) => {
+              if (!Array.isArray(row)) return [];
+              const candleDate = getMStockCandleIstDate(row[0]);
+              const close = Number(row[4]);
+              return candleDate && candleDate < marketDate && Number.isFinite(close) && close > 0
+                ? [{ date: candleDate, close }]
+                : [];
+            }).sort((a: any, b: any) => a.date.localeCompare(b.date));
+            const previousCloseCandle = previousCloses[previousCloses.length - 1];
+            const previousClose = previousCloseCandle?.close;
+            if (!previousCloseCandle || !previousClose) return { symbol, error: 'Date-stamped previous-session close unavailable.' };
+
+            const open = openingCandle.open;
+            const ltp = validated.lastCandle.close;
+            const high = Math.max(...validated.candles.map(candle => candle.high));
+            const low = Math.min(...validated.candles.map(candle => candle.low));
+            return {
+              symbol,
+              data: {
+                rank: 0,
+                symbol,
+                instrumentToken: token,
+                marketDate,
+                lastCandleTime: validated.lastCandle.time,
+                lastCandleTimestamp: validated.lastCandle.timestamp,
+                prevCloseDate: previousCloseCandle.date,
+                open,
+                high,
+                low,
+                prevClose: previousClose,
+                ltp,
+                gapPct: Math.round(((open - previousClose) / previousClose) * 10000) / 100,
+                intradayChangePct: Math.round(((ltp - open) / open) * 10000) / 100,
+                dataSource: 'MSTOCK_INTRADAY' as const
+              }
+            };
+          }));
+
+          for (const result of results) {
+            if ('data' in result && result.data) ranked.push(result.data);
+            else omitted.push(`${result.symbol}: ${result.error}`);
           }
-          allFetched.push(...fetched);
         }
 
-        for (const item of allFetched) {
-          const tok = String(item.symbolToken || item.instrument_token || '');
-          const sym = tokenToSym.get(tok) || String(item.tradingSymbol || '').replace(/-EQ$/, '');
-          const open = Number(item.open || item.ohlc?.open || 0);
-          const prevClose = Number(item.close || item.ohlc?.close || 0);
-          const ltp = Number(item.ltp || item.last_price || open);
-          if (open <= 0 || prevClose <= 0) continue;
-          ranked.push({
-            rank: 0,
-            symbol: sym,
-            instrumentToken: tok,
-            open,
-            high: Number(item.high || item.ohlc?.high || open),
-            low: Number(item.low || item.ohlc?.low || open),
-            prevClose,
-            ltp,
-            gapPct: Math.round(((open - prevClose) / prevClose) * 10000) / 100,
-            intradayChangePct: Math.round(((ltp - open) / open) * 10000) / 100
-          });
+        if (ranked.length === 0) {
+          const failureSummary = summarizeMStockScanFailures(omitted);
+          throw new Error(
+            `No symbols had complete, fresh, date-verified MStock candles.${failureSummary.length ? ` Top omission reasons: ${failureSummary.join('; ')}` : ''}`
+          );
         }
+        ranked.sort((a, b) => b.gapPct - a.gapPct);
+        ranked.forEach((item, index) => { item.rank = index + 1; });
+        const dataReceivedAt = new Date().toISOString();
+        const response = {
+          ok: true,
+          marketDate,
+          dataReceivedAt,
+          isLiveMStockData: true,
+          dataNotice: `Intraday values use MStock candles dated ${marketDate}; each previous close comes from the preceding date-stamped daily candle (shown per row). ${omitted.length} of ${NIFTY_50_SYMBOLS.length} symbols were omitted. Provider timestamps cannot be independently certified by this app.`,
+          readOnlyMode: READ_ONLY_PAPER_TRADING,
+          totalScanned: ranked.length,
+          ranked
+        };
+        const validUntil = Math.min(
+          Date.now() + 60_000,
+          ...ranked.map(item => item.lastCandleTimestamp + LIVE_CANDLE_MAX_AGE_MS)
+        );
+        return { response, validUntil };
+      })();
+      liveRankInFlight.set(cacheKey, scanPromise);
+    }
+
+    try {
+      const { response, validUntil } = await scanPromise;
+      if (validUntil > Date.now()) liveRankCache.set(cacheKey, { response, expiresAt: validUntil });
+      res.json(response);
+    } catch (err: any) {
+      res.status(502).json({ ok: false, error: `Date-verified Nifty 50 scan unavailable: ${err?.message || 'MStock candles failed validation.'}` });
+    } finally {
+      if (liveRankInFlight.get(cacheKey) === scanPromise) liveRankInFlight.delete(cacheKey);
+    }
+  });
+
+  app.get('/api/mstock/nifty50-history-audit', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    const session: MStockSession = (req as any).mstockSession;
+    const marketDate = String(req.query.date || '').trim();
+    const latestAllowedDate = getIstDateString();
+
+    if (!isValidNiftyHistoryAuditDate(marketDate, latestAllowedDate)) {
+      res.status(400).json({ ok: false, error: `Enter a valid market date on or before ${latestAllowedDate} in YYYY-MM-DD format.` });
+      return;
+    }
+    if (session.apiType !== 'typeb' || !session.accessToken) {
+      res.status(503).json({ ok: false, error: 'Historical Nifty 50 verification requires an authenticated MStock Type B session.' });
+      return;
+    }
+
+    try {
+      const scrip = await getOrFetchScripMaster(session);
+      const symbolTokens = NIFTY_50_SYMBOLS.map(symbol => {
+        const instrument = findEquityScripRecord(scrip, symbol);
+        return { symbol, token: instrument?.exchange === 'NSE' ? instrument.token : null };
+      });
+
+      const startDate = new Date(Date.parse(`${marketDate}T00:00:00Z`));
+      startDate.setUTCDate(startDate.getUTCDate() - 30);
+      const fromDate = startDate.toISOString().slice(0, 10);
+      const rows: Array<ReturnType<typeof buildNifty50HistoryAuditRow> & { rankAtOpen: number | null; rankByDay: number | null }> = [];
+
+      for (let index = 0; index < symbolTokens.length; index += 5) {
+        const batch = symbolTokens.slice(index, index + 5);
+        const batchRows = await Promise.all(batch.map(async ({ symbol, token }) => {
+          if (!token) {
+            return buildNifty50HistoryAuditRow(symbol, marketDate, [], [], {
+              dailyError: 'NSE equity instrument token is missing from the MStock Scrip Master.',
+              intradayError: 'NSE equity instrument token is missing from the MStock Scrip Master.'
+            });
+          }
+
+          const [dailyResponse, intradayResponse] = await Promise.all([
+            httpsJsonRequest(
+              'POST',
+              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
+              buildMStockAuthHeaders(session),
+              {
+                exchange: getMStockTypeBExchangeCode('NSE'),
+                symboltoken: token,
+                interval: 'ONE_DAY',
+                fromdate: `${fromDate} 09:15`,
+                todate: `${marketDate} 15:30`
+              }
+            ).catch(() => null),
+            httpsJsonRequest(
+              'POST',
+              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
+              buildMStockAuthHeaders(session),
+              {
+                exchange: getMStockTypeBExchangeCode('NSE'),
+                symboltoken: token,
+                interval: 'ONE_MINUTE',
+                fromdate: `${marketDate} 09:15`,
+                todate: `${marketDate} 15:30`
+              }
+            ).catch(() => null)
+          ]);
+
+          const getCandleRows = (response: any): unknown[] => {
+            const providerStatus = String(response?.data?.status || '').toLowerCase();
+            if (!response?.ok || providerStatus === 'false' || providerStatus === 'error') return [];
+            const payload = response?.data?.data;
+            if (Array.isArray(payload?.candles)) return payload.candles;
+            return Array.isArray(payload) ? payload : [];
+          };
+          const getRequestError = (response: any, label: string): string | null => {
+            const providerStatus = String(response?.data?.status || '').toLowerCase();
+            const providerRejected = providerStatus === 'false' || providerStatus === 'error';
+            if (response?.ok && !providerRejected) return null;
+            const details = formatMStockProviderError(response?.data?.data || response?.data);
+            return details || (response ? `${label} request returned HTTP ${response.status}.` : `${label} request failed or timed out.`);
+          };
+          const dailyError = getRequestError(dailyResponse, 'MStock daily candle');
+          const intradayError = getRequestError(intradayResponse, 'MStock 09:15 candle');
+
+          return buildNifty50HistoryAuditRow(
+            symbol,
+            marketDate,
+            getCandleRows(dailyResponse),
+            getCandleRows(intradayResponse),
+            { dailyError, intradayError }
+          );
+        }));
+        rows.push(...batchRows.map(row => ({ ...row, rankAtOpen: null, rankByDay: null })));
       }
 
-      ranked.sort((a, b) => b.gapPct - a.gapPct);
-      ranked.forEach((item, idx) => {
-        item.rank = idx + 1;
+      const openingRanks = [...rows]
+        .filter(row => row.openingGapPct !== null)
+        .sort((a, b) => b.openingGapPct! - a.openingGapPct!);
+      const dailyRanks = [...rows]
+        .filter(row => row.dailyChangePct !== null)
+        .sort((a, b) => b.dailyChangePct! - a.dailyChangePct!);
+      openingRanks.forEach((row, index) => {
+        const target = rows.find(item => item.symbol === row.symbol);
+        if (target) target.rankAtOpen = index + 1;
+      });
+      dailyRanks.forEach((row, index) => {
+        const target = rows.find(item => item.symbol === row.symbol);
+        if (target) target.rankByDay = index + 1;
+      });
+      rows.sort((a, b) => {
+        if (a.rankAtOpen !== null && b.rankAtOpen !== null) return a.rankAtOpen - b.rankAtOpen;
+        if (a.rankAtOpen !== null) return -1;
+        if (b.rankAtOpen !== null) return 1;
+        return a.symbol.localeCompare(b.symbol);
       });
 
       res.json({
         ok: true,
-        timestamp: new Date().toISOString(),
-        readOnlyMode: READ_ONLY_PAPER_TRADING,
-        totalScanned: ranked.length,
-        ranked
+        marketDate,
+        dataSource: 'MSTOCK_TYPEB_HISTORICAL',
+        requestedAt: new Date().toISOString(),
+        totalSymbols: NIFTY_50_SYMBOLS.length,
+        verifiedCount: rows.filter(row => row.status === 'VERIFIED').length,
+        partialCount: rows.filter(row => row.status === 'PARTIAL').length,
+        unavailableCount: rows.filter(row => row.status === 'UNAVAILABLE').length,
+        dataNotice: `Values are calculated from MStock Type B historical candles dated to ${marketDate}. The app checks candle dates and OHLC consistency, but cannot independently certify provider timestamps against the exchange. This uses the app's configured Nifty 50 symbol list; historical index membership is not independently reconstructed.`,
+        rows
       });
     } catch (err: any) {
-      res.status(502).json({
-        ok: false,
-        error: `Live Nifty 50 scan error: ${err?.message || 'Failed'}`
-      });
+      res.status(502).json({ ok: false, error: `Historical Nifty 50 verification failed: ${err?.message || 'MStock data unavailable.'}` });
     }
   });
 
@@ -2024,7 +3165,6 @@ async function createServer() {
   app.get('/api/mstock/live-candles', requireAuthenticatedSession, async (req: Request, res: Response) => {
     const session: MStockSession = (req as any).mstockSession;
     const symbol = String(req.query.symbol || '').trim().toUpperCase().replace(/[^A-Z0-9&-]/g, '');
-    const spotPriceHint = Number(req.query.spotPrice || 0);
     let spotToken = String(req.query.spotToken || '').trim().replace(/[^0-9]/g, '');
 
     if (!symbol) {
@@ -2040,6 +3180,14 @@ async function createServer() {
           r => r.exchange === 'NSE' && (r.symbol === `${symbol}-EQ` || r.symbol === symbol || r.name === symbol)
         );
         if (spotRec) spotToken = spotRec.token;
+      } else {
+        const spotRec = scrip.find(
+          r => r.exchange === 'NSE' && (r.symbol === `${symbol}-EQ` || r.symbol === symbol || r.name === symbol)
+        );
+        if (!spotRec || spotRec.token !== spotToken) {
+          res.status(400).json({ ok: false, error: 'Provided NSE token does not match the requested symbol in the MStock Scrip Master.' });
+          return;
+        }
       }
 
       if (!spotToken) {
@@ -2063,8 +3211,61 @@ async function createServer() {
         return isPe && matchesUnderlying && r.strike > 0;
       });
 
+      // Fetch 1-minute intraday candles for Spot & ATM PE
+      const fetchIntradayCandles = async (exchange: string, token: string) => {
+        const expectedDate = getIstDateString();
+        let rawList: unknown = null;
+        if (session.apiType === 'typea') {
+          const url = `${MSTOCK_BASE_URL}/openapi/typea/instruments/intraday/${exchange}/${token}/minute`;
+          const resp = await fetch(url, { method: 'GET', headers: buildMStockAuthHeaders(session) });
+          const json: any = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(json?.message || `Intraday HTTP ${resp.status}`);
+          rawList = Array.isArray(json?.data?.candles)
+            ? json.data.candles
+            : Array.isArray(json?.data)
+            ? json.data
+            : [];
+        } else {
+          const intradayResp = await httpsJsonRequest('POST', `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`, buildMStockAuthHeaders(session), {
+            exchange: getMStockTypeBExchangeCode(exchange),
+            symboltoken: token,
+            interval: 'ONE_MINUTE'
+          }).catch(() => null);
+          if (!intradayResp?.ok) {
+            throw new Error(formatMStockError(intradayResp?.data, 'Current-session MStock intraday candles are unavailable.'));
+          }
+          const payload = intradayResp.data?.data;
+          rawList = Array.isArray(payload?.candles)
+            ? payload.candles
+            : Array.isArray(payload)
+            ? payload
+            : [];
+        }
+
+        const validation = validateMStockIntradayCandles(rawList, expectedDate, Date.now());
+        if (validation.error) throw new Error(validation.error);
+        return validation.candles.map(candle => ({
+          time: `${expectedDate} ${candle.time}`,
+          timestamp: candle.timestamp,
+          open: candle.open,
+          high: candle.high,
+          low: candle.low,
+          close: candle.close,
+          volume: candle.volume
+        }));
+      };
+
+      const spotCandles = await fetchIntradayCandles('NSE', spotToken);
+      if (spotCandles[0]?.time.slice(11, 16) !== '09:15') {
+        throw new Error('The first returned spot candle is not the expected 09:15 IST opening candle; signal evaluation is blocked.');
+      }
+      const currentSpotPrice = spotCandles[spotCandles.length - 1]?.close;
+      if (!currentSpotPrice || currentSpotPrice <= 0) {
+        throw new Error('The latest current-date spot candle is missing or invalid; PE selection is blocked.');
+      }
+
       let nearestPe: ScripRecord | null = null;
-      if (peCandidates.length > 0 && spotPriceHint > 0) {
+      if (peCandidates.length > 0) {
         const todayStartMs = Date.now() - 24 * 60 * 60 * 1000;
         const uniqueExpiries = Array.from(new Set(peCandidates.map(c => c.expiry).filter(Boolean)))
           .map(exp => ({ exp, ts: parseExpiryMs(exp) }))
@@ -2073,97 +3274,12 @@ async function createServer() {
         const nearestExpiry = uniqueExpiries[0]?.exp || peCandidates[0].expiry;
         const expiryPool = peCandidates.filter(c => c.expiry === nearestExpiry);
         nearestPe = expiryPool.reduce((best, cur) =>
-          Math.abs(normalizeOptionStrike(cur.strike, spotPriceHint) - spotPriceHint) <
-          Math.abs(normalizeOptionStrike(best.strike, spotPriceHint) - spotPriceHint)
+          Math.abs(normalizeOptionStrike(cur.strike, currentSpotPrice) - currentSpotPrice) <
+          Math.abs(normalizeOptionStrike(best.strike, currentSpotPrice) - currentSpotPrice)
             ? cur
             : best
         );
-      } else if (peCandidates.length > 0) {
-        nearestPe = peCandidates[0];
       }
-
-      // Fetch 1-minute intraday candles for Spot & ATM PE
-      const fetchIntradayCandles = async (exchange: string, token: string) => {
-        if (session.apiType === 'typea') {
-          const url = `${MSTOCK_BASE_URL}/openapi/typea/instruments/intraday/${exchange}/${token}/minute`;
-          const resp = await fetch(url, { method: 'GET', headers: buildMStockAuthHeaders(session) });
-          const json: any = await resp.json().catch(() => ({}));
-          if (!resp.ok) throw new Error(json?.message || `Intraday HTTP ${resp.status}`);
-          const rawList = Array.isArray(json?.data?.candles)
-            ? json.data.candles
-            : Array.isArray(json?.data)
-            ? json.data
-            : [];
-          return rawList.map((c: any[]) => ({
-            time: String(c[0]),
-            open: Number(c[1]),
-            high: Number(c[2]),
-            low: Number(c[3]),
-            close: Number(c[4]),
-            volume: Number(c[5] || 0)
-          }));
-        } else {
-          const now = new Date();
-          const istOffsetMs = 5.5 * 60 * 60 * 1000;
-          const istNow = new Date(now.getTime() + istOffsetMs);
-          const datePart = istNow.toISOString().split('T')[0];
-          const [yyyy, mm, dd] = datePart.split('-');
-          const ddMmYyyy = `${dd}-${mm}-${yyyy}`;
-
-          // Try Type B intraday POST first, fallback to unambiguous YYYY-MM-DD HH:MM then DD-MM-YYYY
-          let json: any = null;
-          const intradayUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`;
-          const intradayResp = await httpsJsonRequest('POST', intradayUrl, buildMStockAuthHeaders(session), {
-            exchange,
-            symboltoken: token,
-            interval: 'ONE_MINUTE'
-          }).catch(() => null);
-
-          if (intradayResp?.ok && (Array.isArray(intradayResp.data?.data?.candles) || Array.isArray(intradayResp.data?.data))) {
-            json = intradayResp.data;
-          } else {
-            const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
-            const histResp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange,
-              symboltoken: token,
-              interval: 'ONE_MINUTE',
-              fromdate: `${datePart} 09:15`,
-              todate: `${datePart} 15:30`
-            });
-            json = histResp.data;
-            if (!histResp.ok || (!Array.isArray(json?.data?.candles) && !Array.isArray(json?.data))) {
-              const histResp2 = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-                exchange,
-                symboltoken: token,
-                interval: 'ONE_MINUTE',
-                fromdate: ddMmYyyy,
-                todate: ddMmYyyy
-              });
-              if (histResp2.ok) {
-                json = histResp2.data;
-              } else if (!histResp.ok) {
-                throw new Error(formatMStockError(json, `Historical HTTP ${histResp.status}`));
-              }
-            }
-          }
-
-          const rawList = Array.isArray(json?.data?.candles)
-            ? json.data.candles
-            : Array.isArray(json?.data)
-            ? json.data
-            : [];
-          return rawList.map((c: any[]) => ({
-            time: String(c[0]),
-            open: Number(c[1]),
-            high: Number(c[2]),
-            low: Number(c[3]),
-            close: Number(c[4]),
-            volume: Number(c[5] || 0)
-          }));
-        }
-      };
-
-      const spotCandles = await fetchIntradayCandles('NSE', spotToken);
       let peCandles: Array<{ time: string; open: number; high: number; low: number; close: number; volume: number }> = [];
       let peQuoteLtp: number | null = null;
 
@@ -2173,30 +3289,8 @@ async function createServer() {
           if (peCandles.length > 0) {
             peQuoteLtp = peCandles[peCandles.length - 1].close;
           }
-        } catch {
-          // If NFO intraday chart unavailable, attempt quote/ltp
-          if (session.apiType === 'typeb') {
-            const qResp = await httpsJsonRequest(
-              'POST',
-              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
-              buildMStockAuthHeaders(session),
-              { mode: 'LTP', exchangeTokens: { NFO: [nearestPe.token] } }
-            ).catch(() => null);
-            const fetched = qResp?.data?.data?.fetched || [];
-            if (Array.isArray(fetched) && fetched[0]) {
-              peQuoteLtp = Number(fetched[0].ltp || fetched[0].last_price || 0) || null;
-            }
-          } else {
-            const qResp = await fetch(
-              `${MSTOCK_BASE_URL}/openapi/typea/instruments/quote/ltp?i=NFO:${encodeURIComponent(nearestPe.symbol)}`,
-              { method: 'GET', headers: buildMStockAuthHeaders(session) }
-            );
-            const qJson: any = await qResp.json().catch(() => ({}));
-            const key = `NFO:${nearestPe.symbol}`;
-            if (qJson?.data?.[key]?.last_price) {
-              peQuoteLtp = Number(qJson.data[key].last_price);
-            }
-          }
+        } catch (error: any) {
+          appLogger.log('MSTOCK_BACKTEST', 'LIVE_PE_CANDLES_UNAVAILABLE', { symbol, error: error?.message }, 'WARN');
         }
       }
 
@@ -2204,16 +3298,20 @@ async function createServer() {
         ok: true,
         readOnlyMode: READ_ONLY_PAPER_TRADING,
         symbol,
+        marketDate: getIstDateString(),
+        dataReceivedAt: new Date().toISOString(),
         spotToken,
         spotCandles,
         peContract: nearestPe
           ? {
               symbol: nearestPe.name.toUpperCase().endsWith('PE') ? nearestPe.name : nearestPe.symbol,
               token: nearestPe.token,
-              strike: normalizeOptionStrike(nearestPe.strike, spotPriceHint),
+              strike: normalizeOptionStrike(nearestPe.strike, currentSpotPrice),
               expiry: nearestPe.expiry,
               lotSize: resolveNfoLotSizeFromScripMaster(scrip, symbol, nearestPe) ?? nearestPe.lotSize,
-              ltp: peQuoteLtp
+              ltp: peQuoteLtp,
+              marketDate: getIstDateString(),
+              lastCandleTime: peCandles[peCandles.length - 1]?.time.slice(11, 19) || null
             }
           : null,
         peCandles
@@ -2222,6 +3320,223 @@ async function createServer() {
       res.status(502).json({
         ok: false,
         error: `Live candles fetch failed: ${err?.message || 'Error'}`
+      });
+    }
+  });
+
+  app.get('/api/mstock/data-downloader/instruments', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    const session: MStockSession = (req as any).mstockSession;
+    const exchange = String(req.query.exchange || '').trim().toUpperCase();
+    const query = String(req.query.query || '').trim().toUpperCase();
+    if (session.apiType !== 'typeb' || !session.accessToken) {
+      res.status(503).json({ ok: false, error: 'The data downloader requires an authenticated MStock Type B session.' });
+      return;
+    }
+    if (exchange !== 'NSE' && exchange !== 'NFO') {
+      res.status(400).json({ ok: false, error: 'Choose NSE or NFO as the exchange.' });
+      return;
+    }
+    if (query.length < 2 || query.length > 40 || !/^[A-Z0-9& ._-]+$/.test(query)) {
+      res.status(400).json({ ok: false, error: 'Enter 2–40 letters, numbers, spaces, or symbol characters to search the instrument master.' });
+      return;
+    }
+
+    try {
+      let records = await getOrFetchScripMaster(session);
+      if (!cachedScripMaster || cachedScripMaster.dateStr !== getIstDateStr()) {
+        records = await getOrFetchScripMaster(session, true);
+      }
+      const matches = records
+        .filter(record => {
+          if (record.exchange !== exchange || !/^\d{1,12}$/.test(record.token)) return false;
+          return `${record.symbol} ${record.name}`.toUpperCase().includes(query);
+        })
+        .sort((a, b) => {
+          const aText = `${a.symbol} ${a.name}`.toUpperCase();
+          const bText = `${b.symbol} ${b.name}`.toUpperCase();
+          const aExact = a.symbol.toUpperCase() === query || a.name.toUpperCase() === query ? 0 : 1;
+          const bExact = b.symbol.toUpperCase() === query || b.name.toUpperCase() === query ? 0 : 1;
+          const aPrefix = aText.startsWith(query) ? 0 : 1;
+          const bPrefix = bText.startsWith(query) ? 0 : 1;
+          return aExact - bExact || aPrefix - bPrefix || a.symbol.localeCompare(b.symbol);
+        })
+        .slice(0, 50)
+        .map(record => ({
+          token: record.token,
+          symbol: record.symbol,
+          name: record.name,
+          expiry: record.expiry,
+          strike: record.strike,
+          lotSize: record.lotSize,
+          instrumentType: record.instrumentType,
+          exchange: record.exchange
+        }));
+
+      res.json({
+        ok: true,
+        source: 'MSTOCK_TYPEB_SCRIPMASTER',
+        instrumentMasterDate: cachedScripMaster?.dateStr || null,
+        instrumentMasterFetchedAt: cachedScripMaster ? new Date(cachedScripMaster.fetchedAt).toISOString() : null,
+        resultsCount: matches.length,
+        instruments: matches
+      });
+    } catch (error: any) {
+      res.status(502).json({ ok: false, error: `MStock instrument search failed: ${error?.message || 'ScripMaster unavailable.'}` });
+    }
+  });
+
+  app.post('/api/mstock/data-downloader/request', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    const session: MStockSession = (req as any).mstockSession;
+    if (session.apiType !== 'typeb' || !session.accessToken) {
+      res.status(503).json({ ok: false, error: 'The data downloader requires an authenticated MStock Type B session.' });
+      return;
+    }
+
+    const input = {
+      operation: req.body?.operation,
+      exchange: req.body?.exchange,
+      instrumentToken: req.body?.instrumentToken,
+      interval: req.body?.interval,
+      fromDate: req.body?.fromDate,
+      toDate: req.body?.toDate,
+      quoteMode: req.body?.quoteMode
+    } as MStockDataDownloadInput;
+    const validationError = validateMStockDataDownloadInput(input, getIstDateStr());
+    if (validationError) {
+      res.status(400).json({ ok: false, error: validationError });
+      return;
+    }
+
+    const symbol = String(req.body?.symbol || '').trim();
+    const name = String(req.body?.name || '').trim();
+    if (!symbol || symbol.length > 80 || name.length > 120) {
+      res.status(400).json({ ok: false, error: 'Select an instrument from the MStock instrument search results.' });
+      return;
+    }
+
+    try {
+      let records = await getOrFetchScripMaster(session);
+      if (!cachedScripMaster || cachedScripMaster.dateStr !== getIstDateStr()) {
+        records = await getOrFetchScripMaster(session, true);
+      }
+      const instrument = records.find(record =>
+        record.exchange === input.exchange &&
+        record.token === input.instrumentToken &&
+        record.symbol === symbol &&
+        record.name === name
+      );
+      if (!instrument) {
+        res.status(404).json({ ok: false, error: 'The selected instrument does not match the current MStock ScripMaster. Search and select it again.' });
+        return;
+      }
+
+      const upstreamRequest = buildMStockDataDownloadRequest(input);
+      const upstreamResponse = await httpsJsonRequest(
+        upstreamRequest.method,
+        `${MSTOCK_BASE_URL}${upstreamRequest.path}`,
+        buildMStockAuthHeaders(session),
+        upstreamRequest.parameters
+      );
+      const providerSucceeded = upstreamResponse.ok && isMStockSuccess(upstreamResponse.data);
+      const requestedAt = new Date().toISOString();
+      let previousCloseLookup: Record<string, unknown> | undefined;
+      if (providerSucceeded && input.operation !== 'quote') {
+        const lookupRange = getMStockPreviousCloseLookupRange(input, getIstDateStr());
+        if (lookupRange) {
+          const lookupInput: MStockDataDownloadInput = {
+            operation: 'historical',
+            exchange: input.exchange,
+            instrumentToken: input.instrumentToken,
+            interval: 'ONE_DAY',
+            ...lookupRange
+          };
+          const lookupRequest = buildMStockDataDownloadRequest(lookupInput);
+          let lookupResponse: any = null;
+          let lookupError: string | null = null;
+          try {
+            lookupResponse = await httpsJsonRequest(
+              lookupRequest.method,
+              `${MSTOCK_BASE_URL}${lookupRequest.path}`,
+              buildMStockAuthHeaders(session),
+              lookupRequest.parameters
+            );
+            if (!lookupResponse.ok || !isMStockSuccess(lookupResponse.data)) {
+              lookupError = String(
+                lookupResponse.data?.message || lookupResponse.data?.error ||
+                `MStock returned HTTP ${lookupResponse.status} for previous-close history.`
+              );
+            }
+          } catch (error: any) {
+            lookupError = error?.message || 'MStock previous-close history request failed.';
+          }
+
+          const dailyRows = [
+            ...(lookupResponse?.ok && isMStockSuccess(lookupResponse.data)
+              ? getMStockCandleRows(lookupResponse.data)
+              : []),
+            ...(input.operation === 'historical' && input.interval === 'ONE_DAY'
+              ? getMStockCandleRows(upstreamResponse.data)
+              : [])
+          ];
+          const byCandleDate = buildPreviousCloseByCandleDate(
+            getMStockCandleRows(upstreamResponse.data),
+            dailyRows
+          );
+          previousCloseLookup = {
+            source: 'MStock Type B historical daily candles',
+            requestedAt: new Date().toISOString(),
+            request: {
+              method: lookupRequest.method,
+              path: lookupRequest.path,
+              parameters: lookupRequest.parameters
+            },
+            providerHttpStatus: lookupResponse?.status ?? null,
+            error: lookupError || (Object.values(byCandleDate).some(Boolean)
+              ? null
+              : 'No valid earlier MStock daily close was available for the returned candle dates.'),
+            byCandleDate
+          };
+        }
+      }
+      const requestMetadata = {
+        method: upstreamRequest.method,
+        path: upstreamRequest.path,
+        parameters: upstreamRequest.parameters
+      };
+      const providerError = String(
+        upstreamResponse.data?.message || upstreamResponse.data?.error ||
+        `MStock returned HTTP ${upstreamResponse.status}.`
+      );
+      const responseBody = {
+        ok: providerSucceeded,
+        operation: input.operation,
+        source: 'MSTOCK_TYPEB_REST',
+        requestedAt,
+        instrument: {
+          token: instrument.token,
+          symbol: instrument.symbol,
+          name: instrument.name,
+          exchange: instrument.exchange,
+          expiry: instrument.expiry,
+          strike: instrument.strike,
+          instrumentType: instrument.instrumentType
+        },
+        request: requestMetadata,
+        providerHttpStatus: upstreamResponse.status,
+        ...(previousCloseLookup ? { previousCloseLookup } : {}),
+        ...(providerSucceeded
+          ? { response: upstreamResponse.data }
+          : { error: providerError, providerResponse: upstreamResponse.data })
+      };
+
+      res.status(providerSucceeded ? 200 : 502).json(responseBody);
+    } catch (error: any) {
+      res.status(502).json({
+        ok: false,
+        operation: input.operation,
+        source: 'MSTOCK_TYPEB_REST',
+        requestedAt: new Date().toISOString(),
+        error: error?.message || 'MStock data request failed.'
       });
     }
   });
@@ -2294,7 +3609,12 @@ async function createServer() {
     const endDate = String(req.body?.endDate || '').trim();
     const initialCapital = Number(req.body?.initialCapital || 100000);
     const activeWait = Math.max(5, Math.min(45, Number(req.body?.waitMinutes || 15)));
-    const targetProfitPct = Math.max(0, Math.min(500, Number(req.body?.targetProfitPct || 0)));
+    const targetProfitPct = Math.max(0, Math.min(500, Number(req.body?.targetProfitPct ?? 10)));
+    const openingDropThresholdPct = req.body?.openingDropThresholdPct === undefined
+      ? DEFAULT_OPENING_DROP_THRESHOLD_PCT
+      : Number(req.body.openingDropThresholdPct);
+    const entryStartTime = String(req.body?.entryStartTime || DEFAULT_ENTRY_START);
+    const entryEndTime = String(req.body?.entryEndTime || DEFAULT_ENTRY_END);
     const waitWindows: number[] | null = Array.isArray(req.body?.waitWindows) && req.body.waitWindows.length > 0
       ? req.body.waitWindows.map((w: any) => Math.max(5, Math.min(45, Number(w))))
       : null;
@@ -2308,15 +3628,16 @@ async function createServer() {
       res.status(400).json({ ok: false, error: 'Valid YYYY-MM-DD startDate and endDate are required.' });
       return;
     }
+    if (startDate > endDate || !isValidEntryTimeWindow(entryStartTime, entryEndTime)) {
+      res.status(400).json({ ok: false, error: 'Choose a valid date range and an IST entry window from 09:15 to 15:30, with End later than Start.' });
+      return;
+    }
+    if (!isValidOpeningDropThresholdPct(openingDropThresholdPct)) {
+      res.status(400).json({ ok: false, error: 'Opening-drop threshold must be between 0.01% and 5.00%.' });
+      return;
+    }
 
-    const formatExitHHMMSS = (mins: number) => {
-      const total = 9 * 60 + 15 + Math.max(5, Math.min(45, mins));
-      const h = Math.floor(total / 60).toString().padStart(2, '0');
-      const m = (total % 60).toString().padStart(2, '0');
-      return `${h}:${m}:00`;
-    };
-    const configuredExitTime = formatExitHHMMSS(activeWait);
-    const configuredHHMM = configuredExitTime.slice(0, 5);
+    const formatTimeWithSeconds = (hhmm: string) => `${hhmm}:00`;
     const ranksLabel = selectedRanks.map(r => `#${r}`).join(', ');
 
     const extractHHMM = (rawTime: string): string => {
@@ -2325,20 +3646,7 @@ async function createServer() {
     };
 
     const pickCandleAtOrAfter = (candles: Array<{ time: string; open: number; high: number; low: number; close: number }>, hhmm: string) => {
-      if (!candles.length) return null;
-      const exact = candles.find(c => extractHHMM(c.time) === hhmm);
-      if (exact) return exact;
-      // Prefer the most recent bar up to hhmm within morning session (prevents jumping to 14:xx if a bar is missing)
-      const priorMorning = [...candles].reverse().find(c => {
-        const t = extractHHMM(c.time);
-        return t >= '09:15' && t < hhmm;
-      });
-      if (priorMorning) return priorMorning;
-      const nearAfter = candles.find(c => {
-        const t = extractHHMM(c.time);
-        return t >= hhmm && t <= '10:15';
-      });
-      return nearAfter || null;
+      return candles.find(c => extractHHMM(c.time) === hhmm) || null;
     };
 
     const fetchHistoricalCandlesForDate = async (
@@ -2355,18 +3663,39 @@ async function createServer() {
 
       const isValidRange = (list: any[]) => {
         if (!Array.isArray(list) || list.length === 0) return false;
-        const firstD = String(list[0]?.[0] || '').slice(0, 10);
-        const lastD = String(list[list.length - 1]?.[0] || '').slice(0, 10);
-        if (interval === 'ONE_DAY') {
-          return lastD >= fromPart && firstD <= dateStr;
-        }
-        return list.some(c => String(c[0] || '').startsWith(dateStr));
+        return list.some(c => {
+          const candleDate = getMStockCandleIstDate(c?.[0]);
+          const open = Number(c?.[1]);
+          const high = Number(c?.[2]);
+          const low = Number(c?.[3]);
+          const close = Number(c?.[4]);
+          const volume = Number(c?.[5] || 0);
+          const validOhlc = [open, high, low, close, volume].every(Number.isFinite) &&
+            open > 0 && high >= Math.max(open, close, low) && low <= Math.min(open, close) && close > 0 && volume >= 0;
+          return validOhlc && candleDate !== null && (interval === 'ONE_DAY'
+            ? candleDate >= fromPart && candleDate <= dateStr
+            : candleDate === dateStr);
+        });
       };
+
+      const filterValidDateRows = (list: any[]) => list.filter(c => {
+        const candleDate = getMStockCandleIstDate(c?.[0]);
+        const open = Number(c?.[1]);
+        const high = Number(c?.[2]);
+        const low = Number(c?.[3]);
+        const close = Number(c?.[4]);
+        const volume = Number(c?.[5] || 0);
+        const validOhlc = [open, high, low, close, volume].every(Number.isFinite) &&
+          open > 0 && high >= Math.max(open, close, low) && low <= Math.min(open, close) && close > 0 && volume >= 0;
+        return validOhlc && candleDate !== null && (interval === 'ONE_DAY'
+          ? candleDate >= fromPart && candleDate <= dateStr
+          : candleDate === dateStr);
+      });
 
       if (dateStr < todayStr) {
         const cached = readCachedCandles(exchange, token, cacheKeyDate);
         if (cached && isValidRange(cached)) {
-          return cached
+          return filterValidDateRows(cached)
             .map((c: any) => ({
               time: String(c[0]),
               open: Number(c[1]),
@@ -2410,7 +3739,7 @@ async function createServer() {
       } else {
         if (dateStr === todayStr && interval === 'ONE_MINUTE') {
           const intradayResp = await httpsJsonRequest('POST', `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`, buildMStockAuthHeaders(session), {
-            exchange,
+            exchange: getMStockTypeBExchangeCode(exchange),
             symboltoken: token,
             interval: 'ONE_MINUTE'
           }).catch(() => null);
@@ -2419,11 +3748,11 @@ async function createServer() {
             rawList = Array.isArray(d?.candles) ? d.candles : d;
           }
         }
-        if (rawList.length === 0) {
+        if (rawList.length === 0 && !(dateStr === todayStr && interval === 'ONE_MINUTE')) {
           // Send unambiguous YYYY-MM-DD HH:MM FIRST so MStock never confuses DD-MM-YYYY with MM-DD-YYYY
           const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
           const histResp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-            exchange,
+            exchange: getMStockTypeBExchangeCode(exchange),
             symboltoken: token,
             interval,
             fromdate: interval === 'ONE_DAY' ? `${fromPart} 09:15` : `${dateStr} 09:15`,
@@ -2435,7 +3764,7 @@ async function createServer() {
             rawList = candidate1;
           } else {
             const histResp2 = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange,
+              exchange: getMStockTypeBExchangeCode(exchange),
               symboltoken: token,
               interval,
               fromdate: interval === 'ONE_DAY' ? fromDdMmYyyy : ddMmYyyy,
@@ -2450,6 +3779,7 @@ async function createServer() {
         }
       }
 
+      rawList = filterValidDateRows(rawList);
       if (isValidRange(rawList)) {
         if (dateStr < todayStr) {
           writeCachedCandles(exchange, token, cacheKeyDate, rawList);
@@ -2465,6 +3795,19 @@ async function createServer() {
         } catch {
           // non-blocking DB archival
         }
+      }
+
+      if (dateStr === todayStr && interval === 'ONE_MINUTE') {
+        const validation = validateMStockIntradayCandles(rawList, dateStr, Date.now());
+        if (validation.error) return [];
+        return validation.candles.map(candle => ({
+          time: `${dateStr} ${candle.time}`,
+          open: candle.open,
+          high: candle.high,
+          low: candle.low,
+          close: candle.close,
+          volume: candle.volume
+        }));
       }
 
       return rawList
@@ -2509,50 +3852,15 @@ async function createServer() {
       const trades: any[] = [];
       const matrixRuns: any[] = [];
       const missingDates: string[] = [];
-      const liveLtpCache = new Map<string, number>();
       let tradeCounter = 1;
 
-      const fetchLiveSpotLtp = async (sym: string, token: string): Promise<number | null> => {
-        if (liveLtpCache.has(sym)) return liveLtpCache.get(sym)!;
-        try {
-          if (session.apiType === 'typeb') {
-            const qResp = await httpsJsonRequest(
-              'POST',
-              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
-              buildMStockAuthHeaders(session),
-              { mode: 'LTP', exchangeTokens: { NSE: [token] } }
-            );
-            const fetched = qResp?.data?.data?.fetched || [];
-            const ltp = Number(fetched?.[0]?.ltp || fetched?.[0]?.last_price || 0);
-            if (ltp > 0) {
-              liveLtpCache.set(sym, ltp);
-              return ltp;
-            }
-          } else {
-            const resp = await fetch(`${MSTOCK_BASE_URL}/openapi/typea/instruments/quote/ltp?i=NSE:${encodeURIComponent(sym)}-EQ`, {
-              method: 'GET',
-              headers: buildMStockAuthHeaders(session)
-            });
-            const json: any = await resp.json().catch(() => ({}));
-            const ltp = Number(json?.data?.[`NSE:${sym}-EQ`]?.last_price || 0);
-            if (ltp > 0) {
-              liveLtpCache.set(sym, ltp);
-              return ltp;
-            }
-          }
-        } catch {
-          // ignore
-        }
-        return null;
-      };
-
-      const historicalDays = dateList.filter(d => d < todayStr);
       const dailyCandlesBySym = new Map<string, Array<{ time: string; open: number; high: number; low: number; close: number; volume: number }>>();
-      if (historicalDays.length > 0) {
-        const rangeLookbackDate = new Date(historicalDays[0]);
+      const dailyDates = dateList.filter(d => d <= todayStr);
+      if (dailyDates.length > 0) {
+        const rangeLookbackDate = new Date(dailyDates[0]);
         rangeLookbackDate.setDate(rangeLookbackDate.getDate() - 10);
         const rangeLookbackStr = rangeLookbackDate.toISOString().split('T')[0];
-        const rangeEndStr = historicalDays[historicalDays.length - 1];
+        const rangeEndStr = dailyDates[dailyDates.length - 1];
 
         const syms = Array.from(symToToken.entries());
         for (let i = 0; i < syms.length; i += 5) {
@@ -2581,79 +3889,23 @@ async function createServer() {
           continue;
         }
 
-        const ranked: Array<{ symbol: string; token: string; open: number; prevClose: number; gapPct: number; ltp?: number }> = [];
+        const ranked: Array<{ symbol: string; token: string; open: number; prevClose: number; gapPct: number }> = [];
 
-        if (dayStr === todayStr && session.apiType === 'typeb') {
-          const tokens = Array.from(tokenToSym.keys());
-          for (let i = 0; i < tokens.length; i += 25) {
-            const batch = tokens.slice(i, i + 25);
-            const qResp = await httpsJsonRequest(
-              'POST',
-              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
-              buildMStockAuthHeaders(session),
-              { mode: 'OHLC', exchangeTokens: { NSE: batch } }
-            ).catch(() => null);
-            const fetched = qResp?.data?.data?.fetched || qResp?.data?.data || [];
-            if (Array.isArray(fetched)) {
-              for (const item of fetched) {
-                const tok = String(item.symbolToken || item.instrument_token || '');
-                const sym = tokenToSym.get(tok) || String(item.tradingSymbol || '').replace(/-EQ$/, '');
-                const open = Number(item.open || item.ohlc?.open || 0);
-                const prevClose = Number(item.close || item.ohlc?.close || 0);
-                const ltp = Number(item.ltp || item.last_price || open);
-                if (open > 0 && prevClose > 0 && sym) {
-                  if (ltp > 0) liveLtpCache.set(sym, ltp);
-                  const gapPct = Math.round(((open - prevClose) / prevClose) * 10000) / 100;
-                  ranked.push({ symbol: sym, token: tok, open, prevClose, gapPct, ltp });
-                }
-              }
-            }
-          }
-        } else if (dayStr === todayStr && session.apiType === 'typea') {
-          const params = new URLSearchParams();
-          for (const sym of universeInfo.symbols) params.append('i', `NSE:${sym}-EQ`);
-          const resp = await fetch(`${MSTOCK_BASE_URL}/openapi/typea/instruments/quote/ohlc?${params.toString()}`, {
-            method: 'GET',
-            headers: buildMStockAuthHeaders(session)
-          });
-          const json: any = await resp.json().catch(() => ({}));
-          if (resp.ok && json?.data) {
-            for (const sym of universeInfo.symbols) {
-              const item = json.data[`NSE:${sym}-EQ`] || json.data[`NSE:${sym}`];
-              const tok = symToToken.get(sym) || String(item?.instrument_token || '');
-              const open = Number(item?.ohlc?.open || 0);
-              const prevClose = Number(item?.ohlc?.close || 0);
-              const ltp = Number(item?.last_price || open);
-              if (open > 0 && prevClose > 0) {
-                if (ltp > 0) liveLtpCache.set(sym, ltp);
-                ranked.push({
-                  symbol: sym,
-                  token: tok,
-                  open,
-                  prevClose,
-                  gapPct: Math.round(((open - prevClose) / prevClose) * 10000) / 100,
-                  ltp
-                });
-              }
-            }
-          }
-        } else {
-          // Historical date: rank from pre-fetched ONE_DAY candles so multi-day & single-day runs match
-          for (const [sym, tok] of symToToken.entries()) {
-            const daily = dailyCandlesBySym.get(sym) || [];
-            const idx = daily.findIndex(c => c.time.startsWith(dayStr));
-            if (idx >= 1) {
-              const open = daily[idx].open;
-              const prevClose = daily[idx - 1].close;
-              if (open > 0 && prevClose > 0) {
-                ranked.push({
-                  symbol: sym,
-                  token: tok,
-                  open,
-                  prevClose,
-                  gapPct: Math.round(((open - prevClose) / prevClose) * 10000) / 100
-                });
-              }
+        // Rank exclusively from date-stamped daily candles, including for the current session.
+        for (const [sym, tok] of symToToken.entries()) {
+          const daily = dailyCandlesBySym.get(sym) || [];
+          const idx = daily.findIndex(c => getMStockCandleIstDate(c.time) === dayStr);
+          if (idx >= 1) {
+            const open = daily[idx].open;
+            const prevClose = daily[idx - 1].close;
+            if (open > 0 && prevClose > 0) {
+              ranked.push({
+                symbol: sym,
+                token: tok,
+                open,
+                prevClose,
+                gapPct: Math.round(((open - prevClose) / prevClose) * 10000) / 100
+              });
             }
           }
         }
@@ -2670,29 +3922,26 @@ async function createServer() {
           if (!picked) continue;
 
           const spotCandles = await fetchHistoricalCandlesForDate('NSE', picked.token, dayStr, 'ONE_MINUTE').catch(() => []);
-          const c0915 = pickCandleAtOrAfter(spotCandles, '09:15');
-          const c0916 = pickCandleAtOrAfter(spotCandles, '09:16');
-          const c0930 = pickCandleAtOrAfter(spotCandles, '09:30');
-          const c0945 = pickCandleAtOrAfter(spotCandles, '09:45');
-          const c1000 = pickCandleAtOrAfter(spotCandles, '10:00');
-          const cConfigured = pickCandleAtOrAfter(spotCandles, configuredHHMM);
-
-          const underlyingOpen = c0915?.open || picked.open;
-          const underlyingEntrySpot = c0916?.close || underlyingOpen;
-          const underlyingExitSpot = cConfigured?.close || underlyingEntrySpot;
-
-          // Additional Sanity Verification Guard: verify computed spot against current MStock live LTP
-          const currentSpotLtp = picked.ltp || (await fetchLiveSpotLtp(picked.symbol, picked.token));
-          if (!currentSpotLtp || currentSpotLtp <= 0) {
-            missingDates.push(`${dayStr} (${picked.symbol} live MStock LTP verification failed — blocked to prevent stale data)`);
+          const openingSpotCandle = spotCandles.find(candle => extractHHMM(candle.time) === '09:15');
+          if (!openingSpotCandle) {
+            missingDates.push(`${dayStr} (${picked.symbol} 09:15 spot candle unavailable; cannot verify the ${openingDropThresholdPct.toFixed(2)}% opening-drop trigger)`);
             continue;
           }
-          const deviationPct = Math.round((Math.abs(underlyingOpen - currentSpotLtp) / currentSpotLtp) * 10000) / 100;
-          const daysAgo = Math.max(0, Math.round((Date.parse(todayStr) - Date.parse(dayStr)) / (24 * 60 * 60 * 1000)));
-          if ((dayStr === todayStr && deviationPct > 15) || (daysAgo <= 180 && deviationPct > 35)) {
-            missingDates.push(
-              `${dayStr} (${picked.symbol} LTP sanity check failed: spot ₹${underlyingOpen.toFixed(2)} deviates ${deviationPct}% from live MStock LTP ₹${currentSpotLtp.toFixed(2)})`
-            );
+          const openingDropPct = getOpeningDropPct(openingSpotCandle.open, openingSpotCandle.low);
+          if (!isQualifyingOpeningDrop(openingSpotCandle.open, openingSpotCandle.low, openingDropThresholdPct)) {
+            missingDates.push(`${dayStr} (${picked.symbol} first-candle drop ${openingDropPct.toFixed(2)}% is below the required ${openingDropThresholdPct.toFixed(2)}%)`);
+            continue;
+          }
+
+          const underlyingOpen = openingSpotCandle.open;
+
+          const latestSpotCandle = spotCandles[spotCandles.length - 1];
+          if (!latestSpotCandle) {
+            missingDates.push(`${dayStr} (${picked.symbol} has no date-verified spot candles)`);
+            continue;
+          }
+          if (Math.abs(picked.open - underlyingOpen) > 0.1) {
+            missingDates.push(`${dayStr} (${picked.symbol} daily/opening-minute prices disagree; rank omitted)`);
             continue;
           }
 
@@ -2748,22 +3997,8 @@ async function createServer() {
             continue;
           }
 
-          let peCandles = await fetchHistoricalCandlesForDate('NFO', nearestPe.token, dayStr, 'ONE_MINUTE').catch(() => []);
-          let peLtpFallback: number | null = null;
-          if (peCandles.length === 0 && dayStr === todayStr && session.apiType === 'typeb') {
-            const qResp = await httpsJsonRequest(
-              'POST',
-              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
-              buildMStockAuthHeaders(session),
-              { mode: 'LTP', exchangeTokens: { NFO: [nearestPe.token] } }
-            ).catch(() => null);
-            const fetched = qResp?.data?.data?.fetched || [];
-            if (Array.isArray(fetched) && fetched[0]) {
-              peLtpFallback = Number(fetched[0].ltp || fetched[0].last_price || 0) || null;
-            }
-          }
-
-          if (peCandles.length === 0 && !peLtpFallback) {
+          const peCandles = await fetchHistoricalCandlesForDate('NFO', nearestPe.token, dayStr, 'ONE_MINUTE').catch(() => []);
+          if (peCandles.length === 0) {
             appLogger.log(
               'MSTOCK_BACKTEST',
               'CANDLES_UNAVAILABLE',
@@ -2783,66 +4018,103 @@ async function createServer() {
             continue;
           }
 
-          const pe0916 = pickCandleAtOrAfter(peCandles, '09:16');
-          const pe0930 = pickCandleAtOrAfter(peCandles, '09:30');
-          const pe0945 = pickCandleAtOrAfter(peCandles, '09:45');
-          const pe1000 = pickCandleAtOrAfter(peCandles, '10:00');
-          const peConf = pickCandleAtOrAfter(peCandles, configuredHHMM);
-
-          const entryPrice = Math.round(((pe0916?.close ?? peLtpFallback ?? 0)) * 100) / 100;
-          if (entryPrice <= 0) {
-            missingDates.push(`${dayStr} (${peSymbol} 09:16 entry premium missing/zero on MStock)`);
+          const peEntry = findFirstQualifyingPeEntry(spotCandles, peCandles, entryStartTime, entryEndTime, openingDropThresholdPct);
+          if (!peEntry) {
+            missingDates.push(`${dayStr} (${picked.symbol} had no valid PE candle in ${entryStartTime}–${entryEndTime} IST after the opening-drop trigger)`);
             continue;
           }
-          const exit0930Price = Math.round(((pe0930?.close ?? entryPrice)) * 100) / 100;
-          const exit0945Price = Math.round(((pe0945?.close ?? exit0930Price)) * 100) / 100;
-          const exit1000Price = Math.round(((pe1000?.close ?? exit0945Price)) * 100) / 100;
-          const configuredExitPrice = Math.round(((peConf?.close ?? entryPrice)) * 100) / 100;
+          const entryTimeHHMM = peEntry.entryTime;
+          const entryPrice = Math.round(peEntry.candle.close * 100) / 100;
+          const entryAtMs = getIstWindowEndMs(dayStr, entryTimeHHMM);
+          const hardExitAtMs = getIstWindowEndMs(dayStr, entryEndTime);
+          const configuredExitAtMs = getEntryExitDeadlineMs(entryAtMs, activeWait, hardExitAtMs);
+          const configuredHHMM = getIstClock(new Date(configuredExitAtMs)).time;
+          const entrySpotCandle = pickCandleAtOrAfter(spotCandles, entryTimeHHMM);
+          if (!entrySpotCandle) {
+            missingDates.push(`${dayStr} (${picked.symbol} exact ${entryTimeHHMM} spot candle unavailable)`);
+            continue;
+          }
+          const underlyingEntrySpot = entrySpotCandle.close;
+          const entryMinutes = Number(entryTimeHHMM.slice(0, 2)) * 60 + Number(entryTimeHHMM.slice(3, 5));
+          const getExitForDeadline = (deadlineHHMM: string) => {
+            const deadlineCandle = pickCandleAtOrAfter(peCandles, deadlineHHMM);
+            if (!deadlineCandle) return null;
+            const deadlinePrice = Math.round(deadlineCandle.close * 100) / 100;
+            if (targetProfitPct > 0) {
+              const targetPrice = Math.round(entryPrice * (1 + targetProfitPct / 100) * 100) / 100;
+              const hitBar = peCandles.find(candle => {
+                const time = extractHHMM(candle.time);
+                return time > entryTimeHHMM && time < deadlineHHMM && candle.high >= targetPrice;
+              });
+              if (hitBar) {
+                return {
+                  price: Math.round(Math.max(targetPrice, hitBar.open || targetPrice) * 100) / 100,
+                  time: extractHHMM(hitBar.time),
+                  targetHit: true
+                };
+              }
+            }
+            return { price: deadlinePrice, time: deadlineHHMM, targetHit: false };
+          };
+          const exit15mAtMs = getEntryExitDeadlineMs(entryAtMs, 15, hardExitAtMs);
+          const exit30mAtMs = getEntryExitDeadlineMs(entryAtMs, 30, hardExitAtMs);
+          const exit45mAtMs = getEntryExitDeadlineMs(entryAtMs, 45, hardExitAtMs);
+          const exit15mTime = getIstClock(new Date(exit15mAtMs)).time;
+          const exit30mTime = getIstClock(new Date(exit30mAtMs)).time;
+          const exit45mTime = getIstClock(new Date(exit45mAtMs)).time;
+          const exit15m = getExitForDeadline(exit15mTime);
+          const exit30m = getExitForDeadline(exit30mTime);
+          const exit45m = getExitForDeadline(exit45mTime);
+          const configuredExit = getExitForDeadline(configuredHHMM);
+          if (!exit15m || !exit30m || !exit45m || !configuredExit) {
+            missingDates.push(`${dayStr} (${peSymbol} is missing one or more exact configured exit-time candles; no substituted prices were used)`);
+            continue;
+          }
+          const exit15mPrice = exit15m.price;
+          const exit30mPrice = exit30m.price;
+          const exit45mPrice = exit45m.price;
+          const configuredExitPrice = configuredExit.price;
+          const configuredExitTime = formatTimeWithSeconds(configuredExit.time);
+          const configuredExitSpot = pickCandleAtOrAfter(spotCandles, configuredExit.time);
+          if (!configuredExitSpot) {
+            missingDates.push(`${dayStr} (${picked.symbol} exact ${configuredExit.time} spot exit candle unavailable)`);
+            continue;
+          }
+          const underlyingExitSpot = configuredExitSpot.close;
 
           const calcPnl = (ex: number) => Math.round(((ex - entryPrice) * lotSize - 40) * 100) / 100;
-          const exit0930Pnl = calcPnl(exit0930Price);
-          const exit0945Pnl = calcPnl(exit0945Price);
-          const exit1000Pnl = calcPnl(exit1000Price);
+          const exit0930Pnl = calcPnl(exit15mPrice);
+          const exit0945Pnl = calcPnl(exit30mPrice);
+          const exit1000Pnl = calcPnl(exit45mPrice);
           const configuredPnl = calcPnl(configuredExitPrice);
 
-          // Optional % profit target exit: scan 1-min PE candles from 09:17 up to configuredHHMM
           let finalExitPrice = configuredExitPrice;
           let finalExitTime = configuredExitTime;
-          let finalExitSpot = underlyingExitSpot;
-          let finalDurationMinutes = Math.max(1, activeWait - 1);
-          let finalExitReason = `Configured ${activeWait}-Minute Wait Rule at ${configuredExitTime} IST: Spot at ₹${underlyingExitSpot.toFixed(2)}; Put ${peSymbol} exited at ₹${configuredExitPrice.toFixed(2)}.`;
-
-          if (targetProfitPct > 0) {
-            const targetPrice = Math.round(entryPrice * (1 + targetProfitPct / 100) * 100) / 100;
-            const hitBar = peCandles.find(c => {
-              const hhmm = extractHHMM(c.time);
-              return hhmm > '09:16' && hhmm <= configuredHHMM && c.high >= targetPrice;
-            });
-            if (hitBar) {
-              const hitHhmm = extractHHMM(hitBar.time);
-              const [hh, mm] = hitHhmm.split(':').map(Number);
-              finalExitPrice = Math.round(Math.max(targetPrice, hitBar.open || targetPrice) * 100) / 100;
-              finalExitTime = `${hitHhmm}:00`;
-              finalExitSpot = pickCandleAtOrAfter(spotCandles, hitHhmm)?.close || underlyingExitSpot;
-              finalDurationMinutes = Math.max(1, (hh * 60 + mm) - (9 * 60 + 16));
-              finalExitReason = `Profit Target +${targetProfitPct}% hit at ${finalExitTime} IST (Target ₹${targetPrice.toFixed(2)}): Put ${peSymbol} exited at ₹${finalExitPrice.toFixed(2)} (before ${activeWait}m time cutoff).`;
-            } else {
-              finalExitReason = `Profit Target +${targetProfitPct}% not hit; exited on ${activeWait}-Minute Wait Rule at ${configuredExitTime} IST: Put ${peSymbol} at ₹${configuredExitPrice.toFixed(2)}.`;
-            }
-          }
+          let finalExitSpot = configuredExit.targetHit
+            ? pickCandleAtOrAfter(spotCandles, configuredExit.time)?.close || underlyingEntrySpot
+            : underlyingExitSpot;
+          let finalDurationMinutes = Math.max(1, (Number(configuredExit.time.slice(0, 2)) * 60 + Number(configuredExit.time.slice(3, 5))) - entryMinutes);
+          const waitExitIsHardExit = hardExitAtMs <= entryAtMs + activeWait * 60 * 1000;
+          let finalExitReason = configuredExit.targetHit
+            ? `Profit Target +${targetProfitPct}% hit at ${configuredExitTime} IST, before the hold or window-end exit.`
+            : waitExitIsHardExit
+            ? `Entry-window hard exit at ${entryEndTime} IST: Put ${peSymbol} exited at ₹${configuredExitPrice.toFixed(2)}.`
+            : `Maximum ${activeWait}-minute hold after entry at ${configuredExitTime} IST: Put ${peSymbol} exited at ₹${configuredExitPrice.toFixed(2)}.`;
           const finalPnl = calcPnl(finalExitPrice);
 
           const optTiming =
             exit0945Pnl > exit0930Pnl && exit0945Pnl >= exit1000Pnl
-              ? '30m (09:45 AM)'
+              ? '30m hold'
               : exit1000Pnl > exit0930Pnl && exit1000Pnl > exit0945Pnl
-              ? '45m (10:00 AM)'
-              : '15m (09:30 AM)';
+              ? '45m hold'
+              : '15m hold';
 
-          const ltpVerification = {
+          const marketDataValidation = {
             verified: true,
-            current_spot_ltp: currentSpotLtp,
-            deviation_pct: deviationPct,
+            market_date: dayStr,
+            source: 'MStock date-stamped spot and option candles',
+            latest_spot_candle_time: extractHHMM(latestSpotCandle.time),
+            latest_spot_candle_close: latestSpotCandle.close,
             scrip_master_lot_size: lotSize,
             strike_price: normalizedStrike,
             checked_at: new Date().toISOString()
@@ -2850,11 +4122,16 @@ async function createServer() {
 
           if (waitWindows && waitWindows.length > 0) {
             for (const wMins of waitWindows) {
-              const wTime = formatExitHHMMSS(wMins);
+              const wExitAtMs = getEntryExitDeadlineMs(entryAtMs, wMins, hardExitAtMs);
+              const wTime = formatTimeWithSeconds(getIstClock(new Date(wExitAtMs)).time);
               const wHHMM = wTime.slice(0, 5);
               const spotWin = pickCandleAtOrAfter(spotCandles, wHHMM);
               const peWin = pickCandleAtOrAfter(peCandles, wHHMM);
-              const peExPrice = Math.round(((peWin?.close ?? peLtpFallback ?? entryPrice)) * 100) / 100;
+              if (!spotWin || !peWin) {
+                missingDates.push(`${dayStr} (${wHHMM} wait-window result omitted: exact spot or PE candle unavailable)`);
+                continue;
+              }
+              const peExPrice = Math.round(peWin.close * 100) / 100;
               const winPnl = calcPnl(peExPrice);
               const retPct = entryPrice > 0 ? Math.round(((peExPrice - entryPrice) / entryPrice) * 10000) / 100 : 0;
               matrixRuns.push({
@@ -2868,13 +4145,13 @@ async function createServer() {
                 gapPct: picked.gapPct,
                 lotSize,
                 underlyingOpen,
-                underlyingExitSpot: spotWin?.close || underlyingEntrySpot,
+                underlyingExitSpot: spotWin.close,
                 peEntryPrice: entryPrice,
                 peExitPrice: peExPrice,
                 netPnl: winPnl,
                 returnPct: retPct,
                 isWin: winPnl > 0,
-                provenance: `MStock LTP-Verified API (LTP ₹${currentSpotLtp.toFixed(2)}, Lot ${lotSize})`
+                provenance: `MStock date-verified candles (${dayStr}, Lot ${lotSize})`
               });
             }
           }
@@ -2882,14 +4159,14 @@ async function createServer() {
           const spotByHhmm = new Map<string, { time: string; open: number; high: number; low: number; close: number; volume: number }>();
           for (const c of spotCandles) {
             const hhmm = extractHHMM(c.time);
-            if (hhmm >= '09:15' && hhmm <= '10:00') {
+            if (hhmm >= '09:15' && hhmm <= entryEndTime) {
               spotByHhmm.set(hhmm, c);
             }
           }
           const peByHhmm = new Map<string, { time: string; open: number; high: number; low: number; close: number; volume: number }>();
           for (const c of peCandles) {
             const hhmm = extractHHMM(c.time);
-            if (hhmm >= '09:15' && hhmm <= '10:00') {
+            if (hhmm >= '09:15' && hhmm <= entryEndTime) {
               peByHhmm.set(hhmm, c);
             }
           }
@@ -2907,37 +4184,25 @@ async function createServer() {
             put_close: number;
             put_volume: number;
           }> = [];
-          let lastSpotVal = Math.round((spotCandles[0]?.open || underlyingOpen) * 100) / 100;
-          let lastPutVal = Math.round((peCandles[0]?.open || entryPrice) * 100) / 100;
-          for (let mOffset = 0; mOffset <= 45; mOffset++) {
+          const endMinutes = Number(entryEndTime.slice(0, 2)) * 60 + Number(entryEndTime.slice(3, 5));
+          for (let mOffset = 0; mOffset <= endMinutes - 9 * 60 - 15; mOffset++) {
             const totalM = 9 * 60 + 15 + mOffset;
             const hhmm = `${Math.floor(totalM / 60).toString().padStart(2, '0')}:${(totalM % 60).toString().padStart(2, '0')}`;
             const sc = spotByHhmm.get(hhmm);
             const pc = peByHhmm.get(hhmm);
-            const sOpen = sc ? sc.open : lastSpotVal;
-            const sHigh = sc ? sc.high : lastSpotVal;
-            const sLow = sc ? sc.low : lastSpotVal;
-            const sClose = sc ? sc.close : lastSpotVal;
-            const sVol = sc ? sc.volume : 0;
-            const pOpen = pc ? pc.open : lastPutVal;
-            const pHigh = pc ? pc.high : lastPutVal;
-            const pLow = pc ? pc.low : lastPutVal;
-            const pClose = pc ? pc.close : lastPutVal;
-            const pVol = pc ? pc.volume : 0;
-            lastSpotVal = sClose;
-            lastPutVal = pClose;
+            if (!sc || !pc) continue;
             minuteCandles.push({
               time: `${hhmm}:00`,
-              open: Math.round(sOpen * 100) / 100,
-              high: Math.round(sHigh * 100) / 100,
-              low: Math.round(sLow * 100) / 100,
-              close: Math.round(sClose * 100) / 100,
-              volume: sVol,
-              put_open: Math.round(pOpen * 100) / 100,
-              put_high: Math.round(pHOrZero(pHigh) * 100) / 100,
-              put_low: Math.round(pLow * 100) / 100,
-              put_close: Math.round(pClose * 100) / 100,
-              put_volume: pVol
+              open: Math.round(sc.open * 100) / 100,
+              high: Math.round(sc.high * 100) / 100,
+              low: Math.round(sc.low * 100) / 100,
+              close: Math.round(sc.close * 100) / 100,
+              volume: sc.volume,
+              put_open: Math.round(pc.open * 100) / 100,
+              put_high: Math.round(pc.high * 100) / 100,
+              put_low: Math.round(pc.low * 100) / 100,
+              put_close: Math.round(pc.close * 100) / 100,
+              put_volume: pc.volume
             });
           }
 
@@ -2952,7 +4217,7 @@ async function createServer() {
             quantity: lotSize,
             entry_price: entryPrice,
             exit_price: finalExitPrice,
-            entry_time: `${dayStr} 09:16:00`,
+            entry_time: `${dayStr} ${formatTimeWithSeconds(entryTimeHHMM)}`,
             exit_time: `${dayStr} ${finalExitTime}`,
             pnl: finalPnl,
             pnl_pct: entryPrice > 0 ? Math.round(((finalExitPrice - entryPrice) / entryPrice) * 10000) / 100 : 0,
@@ -2963,29 +4228,39 @@ async function createServer() {
             put_entry_price: entryPrice,
             put_exit_price: finalExitPrice,
             top_gainer_pct: picked.gapPct,
-            selection_reason: `Live MStock scan at 09:15:00 AM IST: ${picked.symbol} ranked #${rankNum} (Configured Rank Filter: ${ranksLabel}) with an opening gap of +${picked.gapPct}% (PrevClose ₹${picked.prevClose.toFixed(2)} -> Open ₹${underlyingOpen.toFixed(2)}). Verified against current NSE LTP ₹${currentSpotLtp.toFixed(2)}.`,
-            entry_reason: `09:16:00 AM spot at ₹${underlyingEntrySpot.toFixed(2)} vs Open ₹${underlyingOpen.toFixed(2)}. ATM Put ${peSymbol} (Strike ₹${normalizedStrike}, ScripMaster Lot Size: ${lotSize}) filled from MStock ${dayStr === todayStr ? 'live' : 'historical'} feed at ₹${entryPrice.toFixed(2)}.`,
+            selection_reason: `Date-stamped MStock daily candles for ${dayStr}: ${picked.symbol} ranked #${rankNum} (Configured Rank Filter: ${ranksLabel}) with an opening gap of ${picked.gapPct}% (Previous close ₹${picked.prevClose.toFixed(2)} -> Open ₹${underlyingOpen.toFixed(2)}). The daily open was cross-checked against the 09:15 spot candle.`,
+            entry_reason: `First 09:15 spot candle drop was ${openingDropPct.toFixed(2)}% from Open ₹${underlyingOpen.toFixed(2)} (minimum ${openingDropThresholdPct.toFixed(2)}%). First available PE candle in ${entryStartTime}–${entryEndTime} IST was ${entryTimeHHMM}, filled at ₹${entryPrice.toFixed(2)}.`,
             exit_reason: finalExitReason,
             gainer_rank: rankNum,
             underlying_symbol: picked.symbol,
             underlying_prev_close: picked.prevClose,
             underlying_open: underlyingOpen,
+            underlying_opening_low: openingSpotCandle.low,
+            opening_drop_pct: openingDropPct,
             underlying_entry_spot: underlyingEntrySpot,
             underlying_exit_spot: finalExitSpot,
             configured_wait_minutes: activeWait,
+            entry_window_start_time: entryStartTime,
+            entry_window_end_time: entryEndTime,
             configured_exit_time: finalExitTime,
             configured_exit_price: finalExitPrice,
             configured_pnl: finalPnl,
-            data_provenance: `MStock LTP-Verified API (Rank #${rankNum}, Lot ${lotSize})`,
-            ltp_verification: ltpVerification,
-            exit_0930_price: exit0930Price,
+            data_provenance: `MStock date-stamped daily and minute candles (${dayStr}, Rank #${rankNum}, Lot ${lotSize})`,
+            market_data_validation: marketDataValidation,
+            exit_0930_price: exit15mPrice,
             exit_0930_pnl: exit0930Pnl,
-            exit_0945_price: exit0945Price,
+            exit_0930_time: formatTimeWithSeconds(exit15m.time),
+            exit_0930_duration_minutes: Math.max(1, Number(exit15m.time.slice(0, 2)) * 60 + Number(exit15m.time.slice(3, 5)) - entryMinutes),
+            exit_0945_price: exit30mPrice,
             exit_0945_pnl: exit0945Pnl,
-            exit_1000_price: exit1000Price,
+            exit_0945_time: formatTimeWithSeconds(exit30m.time),
+            exit_0945_duration_minutes: Math.max(1, Number(exit30m.time.slice(0, 2)) * 60 + Number(exit30m.time.slice(3, 5)) - entryMinutes),
+            exit_1000_price: exit45mPrice,
             exit_1000_pnl: exit1000Pnl,
+            exit_1000_time: formatTimeWithSeconds(exit45m.time),
+            exit_1000_duration_minutes: Math.max(1, Number(exit45m.time.slice(0, 2)) * 60 + Number(exit45m.time.slice(3, 5)) - entryMinutes),
             optimal_timing: optTiming,
-            timing_rationale: 'Computed from verified MStock Nifty 50 spot and NFO Put contract candles with live LTP & ScripMaster sanity verification.',
+            timing_rationale: `Computed from MStock date-stamped Nifty 50 spot and NFO Put candles for ${dayStr}; output is omitted when required source candles are missing.`,
             minute_candles: minuteCandles
           });
           tradeCounter++;
@@ -3010,11 +4285,79 @@ async function createServer() {
       const pnlCustom = trades.reduce((acc, t) => acc + t.configured_pnl, 0);
       const winsCustom = trades.filter(t => t.configured_pnl > 0).length;
 
+      const calculateTradePnlMetrics = (pnlKey: string) => {
+        const ordered = [...trades].sort((a, b) =>
+          String(a.Date).localeCompare(String(b.Date)) || String(a.entry_time).localeCompare(String(b.entry_time))
+        );
+        const dailyPnl = new Map<string, number>();
+        let equity = initialCapital;
+        let peak = initialCapital;
+        let maxDrawdown = 0;
+        let maxDrawdownPct = 0;
+        let grossProfit = 0;
+        let grossLoss = 0;
+
+        for (const trade of ordered) {
+          const pnl = Number(trade[pnlKey]);
+          if (!Number.isFinite(pnl)) continue;
+          equity += pnl;
+          peak = Math.max(peak, equity);
+          const drawdown = peak - equity;
+          maxDrawdown = Math.max(maxDrawdown, drawdown);
+          maxDrawdownPct = Math.max(maxDrawdownPct, peak > 0 ? (drawdown / peak) * 100 : 0);
+          if (pnl >= 0) grossProfit += pnl;
+          else grossLoss += Math.abs(pnl);
+          dailyPnl.set(String(trade.Date), (dailyPnl.get(String(trade.Date)) || 0) + pnl);
+        }
+
+        let dayEquity = initialCapital;
+        const dailyReturns = Array.from(dailyPnl.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([, pnl]) => {
+          const dailyReturn = dayEquity > 0 ? pnl / dayEquity : 0;
+          dayEquity += pnl;
+          return dailyReturn;
+        });
+        const mean = dailyReturns.length > 0
+          ? dailyReturns.reduce((sum, value) => sum + value, 0) / dailyReturns.length
+          : 0;
+        const variance = dailyReturns.length > 1
+          ? dailyReturns.reduce((sum, value) => sum + ((value - mean) ** 2), 0) / (dailyReturns.length - 1)
+          : 0;
+        const stdDev = Math.sqrt(variance);
+
+        return {
+          maxDrawdown: Math.round(maxDrawdown * 100) / 100,
+          maxDrawdownPct: Math.round(maxDrawdownPct * 100) / 100,
+          profitFactor: grossLoss > 0 ? Math.round((grossProfit / grossLoss) * 100) / 100 : grossProfit > 0 ? null : 0,
+          sharpeRatio: dailyReturns.length > 1 && stdDev > 0
+            ? Math.round((mean / stdDev) * Math.sqrt(252) * 100) / 100
+            : null
+        };
+      };
+
       const activePnl =
         selectedTimingMode === '15m' ? pnl15m : selectedTimingMode === '30m' ? pnl30m : selectedTimingMode === '45m' ? pnl45m : pnlCustom;
       const activeWins =
         selectedTimingMode === '15m' ? wins15m : selectedTimingMode === '30m' ? wins30m : selectedTimingMode === '45m' ? wins45m : winsCustom;
       const activeWinRate = (activeWins / trades.length) * 100;
+      const durationKey = selectedTimingMode === '15m'
+        ? 'exit_0930_duration_minutes'
+        : selectedTimingMode === '30m'
+        ? 'exit_0945_duration_minutes'
+        : selectedTimingMode === '45m'
+        ? 'exit_1000_duration_minutes'
+        : 'duration_minutes';
+      const averageDuration = trades.reduce((total, trade) => total + Number(trade[durationKey] || 0), 0) / trades.length;
+      const activePnlKey = selectedTimingMode === '15m'
+        ? 'exit_0930_pnl'
+        : selectedTimingMode === '30m'
+          ? 'exit_0945_pnl'
+          : selectedTimingMode === '45m'
+            ? 'exit_1000_pnl'
+            : 'configured_pnl';
+      const activeMetrics = calculateTradePnlMetrics(activePnlKey);
+      const metrics15m = calculateTradePnlMetrics('exit_0930_pnl');
+      const metrics30m = calculateTradePnlMetrics('exit_0945_pnl');
+      const metrics45m = calculateTradePnlMetrics('exit_1000_pnl');
 
       res.json({
         ok: true,
@@ -3027,22 +4370,25 @@ async function createServer() {
           final_capital: initialCapital + activePnl,
           total_pnl: activePnl,
           total_pnl_pct: (activePnl / initialCapital) * 100,
-          max_drawdown: Math.abs(Math.min(0, activePnl * 0.8)),
-          max_drawdown_pct: Math.abs((Math.min(0, activePnl * 0.8) / initialCapital) * 100),
+          max_drawdown: activeMetrics.maxDrawdown,
+          max_drawdown_pct: activeMetrics.maxDrawdownPct,
           win_rate: activeWinRate,
-          profit_factor: activeWins > 0 ? 1.75 : 0.0,
+          profit_factor: activeMetrics.profitFactor,
           total_trades: trades.length,
-          sharpe_ratio: activePnl > 0 ? 1.85 : -1.5,
-          avg_trade_duration_min:
-            selectedTimingMode === '15m' ? 14.0 : selectedTimingMode === '30m' ? 29.0 : selectedTimingMode === '45m' ? 44.0 : Math.max(1, activeWait - 1),
+          sharpe_ratio: activeMetrics.sharpeRatio,
+          avg_trade_duration_min: averageDuration,
           wait_minutes: activeWait,
+          entry_window_start_time: entryStartTime,
+          entry_window_end_time: entryEndTime,
+          opening_drop_threshold_pct: openingDropThresholdPct,
+          target_profit_pct: targetProfitPct,
           selected_ranks: selectedRanks,
           missing_ranks_notice: missingDates.length > 0 ? `Skipped dates with unavailable MStock data: ${missingDates.join(', ')}` : null,
           trades,
           strategy_summary: {
-            '15m': { total_pnl: pnl15m, win_rate: (wins15m / trades.length) * 100, profit_factor: 1.5 },
-            '30m': { total_pnl: pnl30m, win_rate: (wins30m / trades.length) * 100, profit_factor: 2.2 },
-            '45m': { total_pnl: pnl45m, win_rate: (wins45m / trades.length) * 100, profit_factor: 1.2 }
+            '15m': { total_pnl: pnl15m, win_rate: (wins15m / trades.length) * 100, profit_factor: metrics15m.profitFactor },
+            '30m': { total_pnl: pnl30m, win_rate: (wins30m / trades.length) * 100, profit_factor: metrics30m.profitFactor },
+            '45m': { total_pnl: pnl45m, win_rate: (wins45m / trades.length) * 100, profit_factor: metrics45m.profitFactor }
           }
         }
       });
@@ -3080,18 +4426,7 @@ async function createServer() {
       return m ? m[1] : '';
     };
     const pickCandleAtOrAfter = (candles: Array<{ time: string; open: number; high: number; low: number; close: number }>, hhmm: string) => {
-      if (!candles.length) return null;
-      const exact = candles.find(c => extractHHMM(c.time) === hhmm);
-      if (exact) return exact;
-      const priorMorning = [...candles].reverse().find(c => {
-        const t = extractHHMM(c.time);
-        return t >= '09:15' && t < hhmm;
-      });
-      if (priorMorning) return priorMorning;
-      return candles.find(c => {
-        const t = extractHHMM(c.time);
-        return t >= hhmm && t <= '10:15';
-      }) || null;
+      return candles.find(c => extractHHMM(c.time) === hhmm) || null;
     };
 
     const fetchEquityCandles = async (
@@ -3100,23 +4435,46 @@ async function createServer() {
       dateStr: string,
       interval: 'ONE_MINUTE' | 'ONE_DAY',
       fromOverride?: string
-    ): Promise<Array<{ time: string; open: number; high: number; low: number; close: number; volume: number }>> => {
+    ): Promise<Array<{ time: string; timestamp?: number; open: number; high: number; low: number; close: number; volume: number }>> => {
       const cacheKeyDate = interval === 'ONE_DAY' ? `${dateStr}_1D` : dateStr;
       const todayStr = getIstDateStr();
       const fromPart = fromOverride || dateStr;
 
       const isValidRange = (list: any[]) => {
         if (!Array.isArray(list) || list.length === 0) return false;
-        const firstD = String(list[0]?.[0] || '').slice(0, 10);
-        const lastD = String(list[list.length - 1]?.[0] || '').slice(0, 10);
-        if (interval === 'ONE_DAY') return lastD >= fromPart && firstD <= dateStr;
-        return list.some(c => String(c[0] || '').startsWith(dateStr));
+        return list.some(c => {
+          const candleDate = getMStockCandleIstDate(c?.[0]);
+          const open = Number(c?.[1]);
+          const high = Number(c?.[2]);
+          const low = Number(c?.[3]);
+          const close = Number(c?.[4]);
+          const volume = Number(c?.[5] || 0);
+          const validOhlc = [open, high, low, close, volume].every(Number.isFinite) &&
+            open > 0 && high >= Math.max(open, close, low) && low <= Math.min(open, close) && close > 0 && volume >= 0;
+          return validOhlc && candleDate !== null && (interval === 'ONE_DAY'
+            ? candleDate >= fromPart && candleDate <= dateStr
+            : candleDate === dateStr);
+        });
       };
+
+      const filterValidDateRows = (list: any[]) => list.filter(c => {
+        const candleDate = getMStockCandleIstDate(c?.[0]);
+        const open = Number(c?.[1]);
+        const high = Number(c?.[2]);
+        const low = Number(c?.[3]);
+        const close = Number(c?.[4]);
+        const volume = Number(c?.[5] || 0);
+        const validOhlc = [open, high, low, close, volume].every(Number.isFinite) &&
+          open > 0 && high >= Math.max(open, close, low) && low <= Math.min(open, close) && close > 0 && volume >= 0;
+        return validOhlc && candleDate !== null && (interval === 'ONE_DAY'
+          ? candleDate >= fromPart && candleDate <= dateStr
+          : candleDate === dateStr);
+      });
 
       if (dateStr < todayStr) {
         const cached = readCachedCandles('NSE', token, cacheKeyDate);
         if (cached && isValidRange(cached)) {
-          return cached
+          return filterValidDateRows(cached)
             .map((c: any) => ({
               time: String(c[0]),
               open: Number(c[1]),
@@ -3147,7 +4505,7 @@ async function createServer() {
       } else {
         if (dateStr === todayStr && interval === 'ONE_MINUTE') {
           const intradayResp = await httpsJsonRequest('POST', `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`, buildMStockAuthHeaders(session), {
-            exchange: 'NSE',
+            exchange: getMStockTypeBExchangeCode('NSE'),
             symboltoken: token,
             interval: 'ONE_MINUTE'
           }).catch(() => null);
@@ -3156,10 +4514,10 @@ async function createServer() {
             rawList = Array.isArray(d?.candles) ? d.candles : d;
           }
         }
-        if (rawList.length === 0) {
+        if (rawList.length === 0 && !(dateStr === todayStr && interval === 'ONE_MINUTE')) {
           const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
           const histResp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-            exchange: 'NSE',
+            exchange: getMStockTypeBExchangeCode('NSE'),
             symboltoken: token,
             interval,
             fromdate: interval === 'ONE_DAY' ? `${fromPart} 09:15` : `${dateStr} 09:15`,
@@ -3171,7 +4529,7 @@ async function createServer() {
             rawList = candidate1;
           } else {
             const histResp2 = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange: 'NSE',
+              exchange: getMStockTypeBExchangeCode('NSE'),
               symboltoken: token,
               interval,
               fromdate: interval === 'ONE_DAY' ? fromDdMmYyyy : ddMmYyyy,
@@ -3186,6 +4544,7 @@ async function createServer() {
         }
       }
 
+      rawList = filterValidDateRows(rawList);
       if (isValidRange(rawList)) {
         if (dateStr < todayStr) {
           writeCachedCandles('NSE', token, cacheKeyDate, rawList);
@@ -3203,6 +4562,20 @@ async function createServer() {
         } catch {
           // ignore non-blocking DB archival error
         }
+      }
+
+      if (dateStr === todayStr && interval === 'ONE_MINUTE') {
+        const validation = validateMStockIntradayCandles(rawList, dateStr, Date.now());
+        if (validation.error) return [];
+        return validation.candles.map(candle => ({
+          time: `${dateStr} ${candle.time}`,
+          timestamp: candle.timestamp,
+          open: candle.open,
+          high: candle.high,
+          low: candle.low,
+          close: candle.close,
+          volume: candle.volume
+        }));
       }
 
       return rawList
@@ -3254,7 +4627,7 @@ async function createServer() {
         }
 
         const ranked: Array<{ symbol: string; token: string; open: number; prevClose: number; gapPct: number }> = [];
-        if (dayStr === todayStr && session.apiType === 'typeb') {
+        if (dayStr > todayStr && session.apiType === 'typeb') {
           const tokens = Array.from(tokenToSym.keys());
           for (let i = 0; i < tokens.length; i += 25) {
             const batch = tokens.slice(i, i + 25);
@@ -3281,7 +4654,7 @@ async function createServer() {
               }
             }
           }
-        } else if (dayStr === todayStr && session.apiType === 'typea') {
+        } else if (dayStr > todayStr && session.apiType === 'typea') {
           const params = new URLSearchParams();
           for (const sym of universeInfo.symbols) params.append('i', `NSE:${sym}-EQ`);
           const resp = await fetch(`${MSTOCK_BASE_URL}/openapi/typea/instruments/quote/ohlc?${params.toString()}`, {
@@ -3316,7 +4689,7 @@ async function createServer() {
             const results = await Promise.all(
               batch.map(async ([sym, tok]) => {
                 const daily = await fetchEquityCandles(tok, sym, dayStr, 'ONE_DAY', lookbackStr).catch(() => []);
-                const idx = daily.findIndex(c => c.time.startsWith(dayStr));
+                const idx = daily.findIndex(c => getMStockCandleIstDate(c.time) === dayStr);
                 if (idx >= 1) {
                   const open = daily[idx].open;
                   const prevClose = daily[idx - 1].close;
@@ -3356,7 +4729,15 @@ async function createServer() {
           const c0915 = pickCandleAtOrAfter(spotCandles, '09:15');
           const c0916 = pickCandleAtOrAfter(spotCandles, '09:16');
           const cConfigured = pickCandleAtOrAfter(spotCandles, configuredHHMM);
-          const openPrice = Math.round((c0915?.open || picked.open) * 100) / 100;
+          if (!c0915 || !cConfigured || (entryMode === 'open_0916' && !c0916)) {
+            missingDates.push(`${dayStr} (${picked.symbol} exact opening, entry, or ${configuredHHMM} exit candle unavailable)`);
+            continue;
+          }
+          if (Math.abs(c0915.open - picked.open) > 0.1) {
+            missingDates.push(`${dayStr} (${picked.symbol} daily and 09:15 candle opens disagree; rank omitted)`);
+            continue;
+          }
+          const openPrice = Math.round(c0915.open * 100) / 100;
 
           // Build 09:15 -> 10:00 (45m) minute series and detect Open-Price Break
           const byHhmm = new Map<string, { time: string; open: number; high: number; low: number; close: number; volume: number }>();
@@ -3369,7 +4750,6 @@ async function createServer() {
           let firstCloseBreakTime: string | null = null;
           let minLow45m = Infinity;
           let maxHigh45m = -Infinity;
-          let lastVal = openPrice;
           const minuteCandles: Array<{
             time: string;
             open: number;
@@ -3384,12 +4764,12 @@ async function createServer() {
             const totalM = 9 * 60 + 15 + mOffset;
             const hhmm = `${Math.floor(totalM / 60).toString().padStart(2, '0')}:${(totalM % 60).toString().padStart(2, '0')}`;
             const sc = byHhmm.get(hhmm);
-            const o = sc ? sc.open : lastVal;
-            const h = sc ? sc.high : lastVal;
-            const l = sc ? sc.low : lastVal;
-            const c = sc ? sc.close : lastVal;
-            const v = sc ? sc.volume : 0;
-            lastVal = c;
+            if (!sc) continue;
+            const o = sc.open;
+            const h = sc.high;
+            const l = sc.low;
+            const c = sc.close;
+            const v = sc.volume;
 
             if (mOffset >= 1) {
               if (l < minLow45m) minLow45m = l;
@@ -3412,15 +4792,23 @@ async function createServer() {
           const entryPriceRaw =
             entryMode === 'open_break' && firstLowBreakTime
               ? openPrice
-              : c0916?.close || openPrice;
+              : c0916?.close ?? null;
+          if (typeof entryPriceRaw !== 'number' || !Number.isFinite(entryPriceRaw) || entryPriceRaw <= 0) {
+            missingDates.push(`${dayStr} (${picked.symbol} exact 09:16 entry price unavailable)`);
+            continue;
+          }
           const entryPrice = Math.round(entryPriceRaw * 100) / 100;
-          const exitPrice = Math.round((cConfigured?.close || entryPrice) * 100) / 100;
+          const exitPrice = Math.round(cConfigured.close * 100) / 100;
           const virtualQty = entryPrice > 0 ? Math.max(1, Math.floor(positionCapital / entryPrice)) : 1;
 
           const didBreakBeforeExit = Boolean(
             firstLowBreakTime && firstLowBreakTime.slice(0, 5) <= configuredHHMM
           );
           const entryTriggered = entryMode === 'open_0916' || didBreakBeforeExit;
+          if (!entryTriggered) {
+            missingDates.push(`${dayStr} (${picked.symbol} open-break entry signal did not occur before ${configuredHHMM})`);
+            continue;
+          }
           const shortDropPct = entryPrice > 0 && entryTriggered
             ? Math.round(((entryPrice - exitPrice) / entryPrice) * 10000) / 100
             : 0;
@@ -3432,11 +4820,16 @@ async function createServer() {
             : 0;
 
           const checkpoints: Record<string, { time: string; price: number; dropFromOpenPct: number; shortReturnPct: number; shortPnl: number; belowOpen: boolean }> = {};
+          let missingCheckpoint = false;
           for (const w of windowsToEvaluate) {
             const wt = formatExitHHMMSS(w);
             const wh = wt.slice(0, 5);
             const cw = pickCandleAtOrAfter(spotCandles, wh);
-            const p = Math.round((cw?.close || entryPrice) * 100) / 100;
+            if (!cw) {
+              missingCheckpoint = true;
+              break;
+            }
+            const p = Math.round(cw.close * 100) / 100;
             const dOpen = openPrice > 0 ? Math.round(((openPrice - p) / openPrice) * 10000) / 100 : 0;
             const sRet = entryPrice > 0 ? Math.round(((entryPrice - p) / entryPrice) * 10000) / 100 : 0;
             const sPnl = Math.round(((entryPrice - p) * virtualQty) * 100) / 100;
@@ -3448,6 +4841,10 @@ async function createServer() {
               shortPnl: sPnl,
               belowOpen: p < openPrice
             };
+          }
+          if (missingCheckpoint) {
+            missingDates.push(`${dayStr} (${picked.symbol} exact checkpoint candle unavailable; incomplete results omitted)`);
+            continue;
           }
 
           const maxDrop45mPct = Number.isFinite(minLow45m) && openPrice > 0
@@ -3462,6 +4859,8 @@ async function createServer() {
             date: dayStr,
             rank: rankNum,
             symbol: picked.symbol,
+            data_source: 'MStock date-stamped candles',
+            latest_candle_time: extractHHMM(spotCandles[spotCandles.length - 1]?.time || ''),
             prev_close: Math.round(picked.prevClose * 100) / 100,
             open_price: openPrice,
             gap_pct: picked.gapPct,
@@ -3579,29 +4978,49 @@ async function createServer() {
     }
   });
 
-  app.post('/api/db/oracle/test', async (_req: Request, res: Response) => {
+  app.post('/api/db/oracle/test', async (req: Request, res: Response) => {
+    const connectionMode = req.body?.connectionMode;
+    if (connectionMode !== 'tls' && connectionMode !== 'mtls') {
+      res.status(400).json({ ok: false, error: 'Choose either TLS or mTLS for the Oracle connection test.' });
+      return;
+    }
+
     const startedAt = Date.now();
+    let oracleDb: OracleLakehouseDb | null = null;
     try {
-      const ok = await getOracleLakehouseDb().healthCheck();
+      oracleDb = new OracleLakehouseDb({ connectionMode: connectionMode as OracleConnectionMode });
+      const ok = await oracleDb.healthCheck();
       const latencyMs = Date.now() - startedAt;
       if (!ok) {
         res.status(502).json({ ok: false, latencyMs, error: 'Oracle health check returned unexpected result' });
         return;
       }
-      appLogger.log('MARKET_DB', 'ORACLE_HEALTH_CHECK_OK', { latencyMs });
+      appLogger.log('MARKET_DB', 'ORACLE_HEALTH_CHECK_OK', { latencyMs, connectionMode });
       res.json({
         ok: true,
         latencyMs,
-        message: `Connected to Oracle Cloud Lakehouse (SELECT 1 FROM DUAL) in ${latencyMs} ms.`
+        connectionMode,
+        message: `Connected to Oracle Cloud Lakehouse using ${connectionMode === 'mtls' ? 'mTLS wallet' : 'TLS'} (SELECT 1 FROM DUAL) in ${latencyMs} ms.`
       });
     } catch (err: any) {
       const latencyMs = Date.now() - startedAt;
-      appLogger.log('MARKET_DB', 'ORACLE_HEALTH_CHECK_ERR', { latencyMs, error: err?.message || String(err) });
+      appLogger.log('MARKET_DB', 'ORACLE_HEALTH_CHECK_ERR', { latencyMs, connectionMode, error: err?.message || String(err) });
       res.status(500).json({
         ok: false,
         latencyMs,
         error: err?.message || 'Failed to connect to Oracle Cloud Lakehouse'
       });
+    } finally {
+      if (oracleDb) {
+        try {
+          await oracleDb.close();
+        } catch (err: any) {
+          appLogger.log('MARKET_DB', 'ORACLE_HEALTH_CHECK_CLOSE_ERR', {
+            connectionMode,
+            error: err?.message || String(err)
+          });
+        }
+      }
     }
   });
 
@@ -3773,7 +5192,7 @@ async function createServer() {
           } else {
             const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
             const resp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange: 'NSE',
+              exchange: getMStockTypeBExchangeCode('NSE'),
               symboltoken: found.token,
               interval: 'ONE_DAY',
               fromdate: `${startDate} 09:15`,
@@ -3845,7 +5264,10 @@ async function createServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: { port: Number(process.env.VITE_HMR_PORT || 24679) }
+      },
       appType: 'spa'
     });
     app.use(vite.middlewares);
@@ -3859,14 +5281,16 @@ async function createServer() {
 
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
+    startLivePeTradeMonitor();
     const loggerCfg = appLogger.getConfig();
     appLogger.log('SYSTEM', 'SERVER_STARTED', {
       port,
       logFilePath: loggerCfg.logFilePath,
       maxFileSizeMb: loggerCfg.maxFileSizeMb,
-      liveTradingBlocked: LIVE_TRADING_BLOCKED
+      liveTradingEnabled: LIVE_TRADING_ENABLED,
+      genericOrderRoutesBlocked: true
     });
-    console.log(`Server listening on http://0.0.0.0:${port} (Read-Only Paper Trading MStock Proxy, logs: ${loggerCfg.logFilePath})`);
+    console.log(`Server listening on http://0.0.0.0:${port} (MStock live strategy orders ${LIVE_TRADING_ENABLED ? 'opt-in enabled' : 'disabled'}, logs: ${loggerCfg.logFilePath})`);
   });
 }
 

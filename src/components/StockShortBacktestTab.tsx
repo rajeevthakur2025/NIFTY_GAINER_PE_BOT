@@ -32,6 +32,8 @@ interface StockShortTrade {
   date: string;
   rank: number;
   symbol: string;
+  data_source: string;
+  latest_candle_time: string;
   prev_close: number;
   open_price: number;
   gap_pct: number;
@@ -104,6 +106,10 @@ export default function StockShortBacktestTab({
       return;
     }
     setLoading(true);
+    setSummary(null);
+    setTrades([]);
+    setMissingDates([]);
+    setInspectTrade(null);
     setError(null);
     try {
       const resp = await fetch('/api/mstock/stock-short-backtest', {
@@ -140,6 +146,8 @@ export default function StockShortBacktestTab({
     if (trades.length === 0) return;
     const headers = [
       'Date',
+      'DataSource',
+      'LatestCandleTimeIST',
       'Rank',
       'Symbol',
       'PrevClose',
@@ -162,6 +170,8 @@ export default function StockShortBacktestTab({
     const rows = trades.map(t =>
       [
         t.date,
+        t.data_source,
+        t.latest_candle_time,
         t.rank,
         t.symbol,
         t.prev_close,
@@ -279,11 +289,16 @@ export default function StockShortBacktestTab({
           )}
         </div>
 
+        <div role="note" className="rounded-xl border border-slate-700 bg-slate-950/70 px-4 py-3 text-xs text-slate-300">
+          <strong className="text-cyan-300">Historical source:</strong> Results use date-matched MStock NSE equity candles for the selected dates and symbols; this is a historical PE-direction proxy, not option-price data or a live quote. Provider timestamps are not independently exchange-certified, and results are simulations.
+        </div>
+
         {/* Universe Selector */}
         <div className="space-y-2">
-          <label className="text-xs font-medium text-slate-400">
-            Index Stock Universe (Includes Non-Common Sensex 30 Securities like ETERNAL, INDIGO)
-          </label>
+          <div>
+            <label className="text-xs font-medium text-slate-400">Stock universe</label>
+            <p className="text-[11px] text-slate-500 mt-0.5">Sensex selections include non-common constituents such as ETERNAL and INDIGO.</p>
+          </div>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
             {[
               { id: 'NIFTY_50', label: 'Nifty 50 (50)' },
@@ -295,6 +310,7 @@ export default function StockShortBacktestTab({
                 key={u.id}
                 type="button"
                 onClick={() => setUniverse(u.id as any)}
+                aria-pressed={universe === u.id}
                 className={`px-3 py-2 rounded-xl text-xs font-semibold border transition text-left ${
                   universe === u.id
                     ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
@@ -328,14 +344,14 @@ export default function StockShortBacktestTab({
             />
           </div>
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-slate-400">Entry Trigger Logic</label>
+            <label className="text-xs font-medium text-slate-400">Entry trigger</label>
             <select
               value={entryMode}
               onChange={e => setEntryMode(e.target.value as 'open_0916' | 'open_break')}
               className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
             >
-              <option value="open_0916">Immediate at 09:16 AM (PE Mirror)</option>
-              <option value="open_break">Only After 09:15 Open Breaks (Low &lt; Open)</option>
+              <option value="open_0916">Fixed entry at 09:16 (PE mirror)</option>
+              <option value="open_break">Wait for a break below the 09:15 open (Low &lt; Open)</option>
             </select>
           </div>
           <div className="space-y-1.5">
@@ -362,6 +378,7 @@ export default function StockShortBacktestTab({
                 <button
                   key={r}
                   onClick={() => toggleRank(r)}
+                  aria-pressed={selectedRanks.includes(r)}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold transition border ${
                     selectedRanks.includes(r)
                       ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
@@ -384,6 +401,7 @@ export default function StockShortBacktestTab({
                   <button
                     key={m}
                     onClick={() => setWaitMinutes(m)}
+                    aria-pressed={waitMinutes === m}
                     className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
                       waitMinutes === m ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-400 hover:text-white'
                     }`}
@@ -399,6 +417,7 @@ export default function StockShortBacktestTab({
               max={45}
               step={1}
               value={waitMinutes}
+              aria-label="Hold duration in minutes"
               onChange={e => setWaitMinutes(Number(e.target.value))}
               className="w-full accent-cyan-400"
             />
@@ -427,6 +446,12 @@ export default function StockShortBacktestTab({
             All fetched NSE daily &amp; 1-min candles automatically save to SQLite for instant repeat tests.
           </span>
         </div>
+
+        {!summary && !loading && !error && (
+          <div className="bg-slate-900/50 border border-slate-800 rounded-2xl p-4 text-sm text-slate-400">
+            Backtest results will appear here after a run. This historical analysis does not place broker orders.
+          </div>
+        )}
 
         {error && (
           <div className="flex items-start gap-2.5 p-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
@@ -513,7 +538,7 @@ export default function StockShortBacktestTab({
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
                 <tr>
-                  <th className="px-3 py-3">Date</th>
+                  <th className="px-3 py-3">Date / Source Candle</th>
                   <th className="px-3 py-3">Rank</th>
                   <th className="px-3 py-3">Stock</th>
                   <th className="px-3 py-3 text-right">Gap %</th>
@@ -527,9 +552,18 @@ export default function StockShortBacktestTab({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70 text-slate-200">
-                {trades.map(t => (
+                {trades.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="px-4 py-8 text-center text-slate-500">
+                      No trade rows were returned for this run.
+                    </td>
+                  </tr>
+                ) : trades.map(t => (
                   <tr key={t.id} className="hover:bg-slate-800/40">
-                    <td className="px-3 py-2.5 font-mono">{t.date}</td>
+                    <td className="px-3 py-2.5 font-mono">
+                      <div>{t.date}</div>
+                      <div className="text-[10px] text-slate-500">{t.data_source} · {t.latest_candle_time} IST</div>
+                    </td>
                     <td className="px-3 py-2.5 font-bold text-cyan-300">#{t.rank}</td>
                     <td className="px-3 py-2.5 font-bold text-white">{t.symbol}</td>
                     <td className="px-3 py-2.5 text-right font-mono text-emerald-400">+{t.gap_pct}%</td>
@@ -558,7 +592,7 @@ export default function StockShortBacktestTab({
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-cyan-300"
                       >
                         <Eye className="w-3 h-3" />
-                        45m
+                        View 45m
                       </button>
                     </td>
                   </tr>
@@ -598,6 +632,7 @@ export default function StockShortBacktestTab({
                 <strong className="text-emerald-300">{inspectTrade.first_low_break_time || 'Never in 45m'}</strong> · Close &lt; Open:{' '}
                 <strong>{inspectTrade.first_close_break_time || 'Never in 45m'}</strong> · Max 45m Drop: <strong>{inspectTrade.max_drop_45m_pct}%</strong>
               </p>
+              <p className="text-[11px] text-slate-500">Source: {inspectTrade.data_source}, market date {inspectTrade.date}, last candle {inspectTrade.latest_candle_time} IST.</p>
             </div>
 
             {renderSvgCandleChart(inspectTrade)}

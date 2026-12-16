@@ -61,10 +61,11 @@
    # and/or for Python scripts:
    pip install oracledb
    ```
-2. Ensure `.env` (never commit `.env`) has `ORACLE_DB_USER`, `ORACLE_DB_PASSWORD`, and `ORACLE_DB_DSN` (plus `ORACLE_WALLET_DIR` / `ORACLE_WALLET_PASSWORD` only if mTLS wallet is required).
-3. Run a smoke test:
+2. Ensure `.env` (never commit `.env`) has `ORACLE_DB_USER`, `ORACLE_DB_PASSWORD`, and `ORACLE_DB_DSN`. To test wallet mTLS from **Market Candle Database**, choose **mTLS wallet** and set `ORACLE_WALLET_DIR` to the extracted wallet directory containing `ewallet.pem` (and `tnsnames.ora` if using a TNS alias) and `ORACLE_WALLET_PASSWORD` to the password used when downloading that wallet. The wallet password is distinct from the database user password and is read only by the server; it is never sent to the browser. The existing **TLS** choice omits wallet options.
+3. Keep the wallet directory and ZIP out of source control. The project `.gitignore` excludes the supplied `Wallet_PROD1TRADEBOT` folder/ZIP and common wallet credential files.
+4. Run a smoke test:
    - Python: `python scripts/oracle_lakehouse_db.py` (expects `Oracle Lakehouse connected: True`).
-   - Node/TS: `await getOracleLakehouseDb().healthCheck()`.
+   - Node/TS UI: in **Market Candle Database**, select **TLS** or **mTLS wallet** and click **Test Oracle**; the server runs `SELECT 1 FROM DUAL`.
 
 ### Phase DB-3: Schema Provisioning & Optimization
 1. Generate Oracle DDL from `marketDb.ts` (`getSchemaDDL('oracle')`, lines 130–226) covering:
