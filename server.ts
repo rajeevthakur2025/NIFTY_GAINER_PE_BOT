@@ -14,7 +14,7 @@ import {
   writeDailyScripMaster
 } from './serverCache';
 import { runBreakoutBacktest, aggregateBacktestReport, BacktestOptions, calculateIndianIntradayCharges } from './src/breakout/backtester.ts';
-import { PaperBreakoutTrade, LiveBreakoutScanItem } from './src/breakout/types.ts';
+import { PaperBreakoutTrade, LiveBreakoutScanItem, BreakoutCandleBar } from './src/breakout/types.ts';
 import { detectBreakoutState } from './src/breakout/detector.ts';
 import { calculateBreakoutScore, DEFAULT_SCORER_WEIGHTS } from './src/breakout/scorer.ts';
 import {
@@ -23,7 +23,10 @@ import {
   formatMStockProviderError,
   LIVE_CANDLE_MAX_AGE_MS,
   LIVE_SCANNER_MIN_CANDLES,
-  validateMStockIntradayCandles
+  mergeMStockSessionCandles,
+  needsSessionPrefixBackfill,
+  validateMStockIntradayCandles,
+  VerifiedIntradayCandle
 } from './src/breakout/liveQuote.ts';
 import {
   DEFAULT_OPENING_DROP_THRESHOLD_PCT,
@@ -326,22 +329,40 @@ function resolveUniverseSymbols(rawUniverse?: string): { key: StockUniverseKey; 
   return { key: 'NIFTY_50', label: 'Nifty 50', symbols: NIFTY_50_SYMBOLS };
 }
 
-function findEquityScripRecord(scrip: ScripRecord[], sym: string): ScripRecord | undefined {
+function findNseEquityScripRecord(scrip: ScripRecord[], sym: string): ScripRecord | undefined {
   const candidates = SYMBOL_ALIASES[sym] || [sym];
-  for (const exch of ['NSE', 'BSE']) {
-    for (const c of candidates) {
-      const exactEq = scrip.find(
-        r =>
-          r.exchange === exch &&
-          r.instrumentType.toUpperCase() === 'EQ' &&
-          (r.symbol === c || r.name === `${c}-EQ`)
-      );
-      if (exactEq) return exactEq;
-      const fallback = scrip.find(
-        r => r.exchange === exch && (r.symbol === `${c}-EQ` || r.symbol === c || r.name === c)
-      );
-      if (fallback) return fallback;
-    }
+  for (const c of candidates) {
+    const exactEq = scrip.find(
+      r =>
+        r.exchange === 'NSE' &&
+        String(r.instrumentType).toUpperCase() === 'EQ' &&
+        (r.symbol === `${c}-EQ` || r.symbol === c || r.name === `${c}-EQ` || r.name === c)
+    );
+    if (exactEq) return exactEq;
+    const fallback = scrip.find(
+      r => r.exchange === 'NSE' && (r.symbol === `${c}-EQ` || r.symbol === c || r.name === `${c}-EQ` || r.name === c)
+    );
+    if (fallback) return fallback;
+  }
+  return undefined;
+}
+
+function findEquityScripRecord(scrip: ScripRecord[], sym: string): ScripRecord | undefined {
+  const nseMatch = findNseEquityScripRecord(scrip, sym);
+  if (nseMatch) return nseMatch;
+  const candidates = SYMBOL_ALIASES[sym] || [sym];
+  for (const c of candidates) {
+    const bseEq = scrip.find(
+      r =>
+        r.exchange === 'BSE' &&
+        String(r.instrumentType).toUpperCase() === 'EQ' &&
+        (r.symbol === `${c}-EQ` || r.symbol === c || r.name === `${c}-EQ` || r.name === c)
+    );
+    if (bseEq) return bseEq;
+    const fallback = scrip.find(
+      r => r.exchange === 'BSE' && (r.symbol === `${c}-EQ` || r.symbol === c || r.name === `${c}-EQ` || r.name === c)
+    );
+    if (fallback) return fallback;
   }
   return undefined;
 }
@@ -568,6 +589,86 @@ async function callMStockTypeBApi(
     buildMStockAuthHeaders(session),
     requestSpec.parameters
   );
+}
+
+const mstockSessionCandleCache = new Map<string, VerifiedIntradayCandle[]>();
+
+async function fetchMStockTypeBFullSessionIntradayCandles(
+  session: MStockSession,
+  exchange: string,
+  token: string,
+  marketDate: string
+): Promise<{
+  candles: VerifiedIntradayCandle[];
+  lastCandle: VerifiedIntradayCandle | null;
+  hasFullPrefix: boolean;
+  error: string | null;
+}> {
+  let response;
+  try {
+    response = await callMStockTypeBApi(
+      session,
+      buildMStockTypeBIntradayRequest(exchange, token, 'ONE_MINUTE')
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Network error';
+    return { candles: [], lastCandle: null, hasFullPrefix: false, error: `MStock intraday request failed: ${message}` };
+  }
+  if (!response.ok) {
+    const providerError = formatMStockProviderError(response.data);
+    return {
+      candles: [],
+      lastCandle: null,
+      hasFullPrefix: false,
+      error: `MStock rejected intraday request (HTTP ${response.status}${providerError ? `; ${providerError}` : ''}).`
+    };
+  }
+  const payload = response?.data?.data;
+  const rawCandles = Array.isArray(payload?.candles)
+    ? payload.candles
+    : Array.isArray(payload)
+      ? payload
+      : null;
+  const validated = validateMStockIntradayCandles(rawCandles, marketDate, Date.now());
+  if (validated.error || !validated.lastCandle) {
+    return {
+      candles: [],
+      lastCandle: null,
+      hasFullPrefix: false,
+      error: validated.error || 'MStock intraday candle request failed.'
+    };
+  }
+
+  const cacheKey = `${marketDate}:${exchange.toUpperCase()}:${token}`;
+  let prefixCandles = mstockSessionCandleCache.get(cacheKey) || [];
+
+  if (needsSessionPrefixBackfill(validated.candles, prefixCandles)) {
+    const histResponse = await callMStockTypeBApi(
+      session,
+      buildMStockTypeBHistoricalRequest(exchange, token, 'ONE_MINUTE', `${marketDate} 09:15`, `${marketDate} 15:30`)
+    ).catch(() => null);
+    if (histResponse?.ok && isMStockSuccess(histResponse.data)) {
+      const histPayload = histResponse.data?.data;
+      const rawHistCandles = Array.isArray(histPayload?.candles)
+        ? histPayload.candles
+        : Array.isArray(histPayload)
+          ? histPayload
+          : null;
+      const histValidated = validateMStockIntradayCandles(rawHistCandles, marketDate, Date.now(), Number.MAX_SAFE_INTEGER);
+      if (histValidated.candles.length > 0) {
+        prefixCandles = mergeMStockSessionCandles(prefixCandles, histValidated.candles);
+      }
+    }
+  }
+
+  const merged = mergeMStockSessionCandles(prefixCandles, validated.candles);
+  mstockSessionCandleCache.set(cacheKey, merged);
+  return {
+    candles: merged,
+    lastCandle: validated.lastCandle,
+    hasFullPrefix: merged[0]?.time === '09:15:00',
+    error: null
+  };
 }
 
 async function fetchMStockOptionCandleMark(session: MStockSession, token: string): Promise<{ price: number; timestamp: number } | null> {
@@ -1321,9 +1422,7 @@ async function createServer() {
 
     if (scripAvail.records.length > 0) {
       for (const item of NIFTY_500_UNIVERSE) {
-        const found = scripAvail.records.find(
-          r => r.exchange === 'NSE' && r.instrumentType.toUpperCase() === 'EQ' && (r.symbol === item.symbol || r.name === `${item.symbol}-EQ`)
-        );
+        const found = findNseEquityScripRecord(scripAvail.records, item.symbol);
         if (found) {
           mappedCount++;
         } else {
@@ -1348,12 +1447,233 @@ async function createServer() {
     });
   });
 
-  // Phase 6: Historical Breakout Backtest API
+  // Phase 6: Historical Breakout Backtest API (Verified MStock Historical Candles Only)
   app.post('/api/breakout/backtest', async (req: Request, res: Response) => {
-    res.status(503).json({
-      ok: false,
-      error: 'Breakout backtesting is temporarily unavailable: this route previously generated synthetic candles and must use date-verified historical MStock candles before it can return results.'
-    });
+    const session = extractSession(req);
+    if (!session?.authenticated || !session.accessToken) {
+      res.status(401).json({
+        ok: false,
+        error: 'Connect an authenticated MStock session in Configuration before running Historical Breakout Backtesting.'
+      });
+      return;
+    }
+
+    const symbol = String(req.body?.symbol || 'RELIANCE').trim().toUpperCase();
+    const startDate = String(req.body?.startDate || '').trim();
+    const endDate = String(req.body?.endDate || '').trim();
+    const initialCapital = Math.max(1000, Number(req.body?.initialCapital || 100000));
+    const stopLossMethod = (
+      req.body?.stopLossMethod === 'TRAILING_STOP'
+        ? 'TRAILING_STOP'
+        : req.body?.stopLossMethod === 'CANDLE_LOW'
+          ? 'CANDLE_LOW'
+          : 'FIXED_PERCENT'
+    ) as 'FIXED_PERCENT' | 'TRAILING_STOP' | 'CANDLE_LOW';
+    const stopLossPct = Math.max(0.1, Number(req.body?.stopLossPct || 1.2));
+    const trailingStopPct = Math.max(0.1, Number(req.body?.trailingStopPct || 0.8));
+    const targetPct = Math.max(0.2, Number(req.body?.targetPct || 2.5));
+    const minScore = Math.max(0, Math.min(100, Number(req.body?.minScore ?? 65)));
+    const signalMode = (
+      req.body?.signalMode === 'INCLUDE_PRE_BREAKOUT' ? 'INCLUDE_PRE_BREAKOUT' : 'CONFIRMED_ONLY'
+    ) as 'CONFIRMED_ONLY' | 'INCLUDE_PRE_BREAKOUT';
+    const slippageBps = Math.max(0, Number(req.body?.slippageBps ?? 5));
+
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    const todayStr = getIstDateString();
+    if (!datePattern.test(startDate) || !datePattern.test(endDate) || startDate > endDate) {
+      res.status(400).json({ ok: false, error: 'Provide a valid YYYY-MM-DD startDate and endDate (startDate <= endDate).' });
+      return;
+    }
+    if (startDate > todayStr) {
+      res.status(400).json({ ok: false, error: `Start date ${startDate} is in the future (today IST is ${todayStr}).` });
+      return;
+    }
+    const clampedEndDate = endDate > todayStr ? todayStr : endDate;
+    const rangeDays = Math.round((Date.parse(`${clampedEndDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86_400_000) + 1;
+    if (rangeDays > 35) {
+      res.status(400).json({ ok: false, error: 'Breakout backtest range is limited to 35 calendar days per run.' });
+      return;
+    }
+
+    try {
+      const scrip = await getOrFetchScripMaster(session);
+      const equityRec = findNseEquityScripRecord(scrip, symbol);
+      if (!equityRec?.token) {
+        res.status(404).json({ ok: false, error: `NSE equity token for ${symbol} was not found in the MStock Scrip Master.` });
+        return;
+      }
+
+      // Fetch daily bars starting 10 days before startDate to identify actual trading dates & previousDayHigh
+      const dailyStartObj = new Date(Date.parse(`${startDate}T00:00:00Z`));
+      dailyStartObj.setUTCDate(dailyStartObj.getUTCDate() - 10);
+      const dailyStartStr = dailyStartObj.toISOString().slice(0, 10);
+
+      let dailyRaw: any[] = [];
+      if (session.apiType === 'typea') {
+        const url = `${MSTOCK_BASE_URL}/openapi/typea/instruments/historical/NSE/${equityRec.token}/day?from=${dailyStartStr}&to=${clampedEndDate}`;
+        const resp = await fetch(url, { method: 'GET', headers: buildMStockAuthHeaders(session) });
+        const json: any = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+          dailyRaw = Array.isArray(json?.data?.candles) ? json.data.candles : Array.isArray(json?.data) ? json.data : [];
+        }
+      } else {
+        const resp = await callMStockTypeBApi(
+          session,
+          buildMStockTypeBHistoricalRequest('NSE', equityRec.token, 'ONE_DAY', dailyStartStr, clampedEndDate)
+        );
+        const d = resp?.data?.data;
+        if (resp.ok && isMStockSuccess(resp.data)) {
+          dailyRaw = Array.isArray(d?.candles) ? d.candles : Array.isArray(d) ? d : [];
+        }
+      }
+
+      const dailyBars = dailyRaw
+        .map((row: any) => {
+          if (!Array.isArray(row) || row.length < 5) return null;
+          const date = getMStockCandleIstDate(row[0]);
+          const high = Number(row[2]);
+          if (!date || !Number.isFinite(high) || high <= 0) return null;
+          return { date, high };
+        })
+        .filter((d): d is { date: string; high: number } => Boolean(d))
+        .sort((a, b) => a.date.localeCompare(b.date));
+
+      const uniqueDates: string[] = [];
+      const seenDates = new Set<string>();
+      for (const bar of dailyBars) {
+        if (bar.date >= startDate && bar.date <= clampedEndDate && !seenDates.has(bar.date)) {
+          seenDates.add(bar.date);
+          uniqueDates.push(bar.date);
+        }
+      }
+      if (uniqueDates.length === 0) {
+        const cursor = new Date(Date.parse(`${startDate}T00:00:00Z`));
+        const endObj = new Date(Date.parse(`${clampedEndDate}T00:00:00Z`));
+        while (cursor <= endObj) {
+          const dow = cursor.getUTCDay();
+          if (dow !== 0 && dow !== 6) uniqueDates.push(cursor.toISOString().slice(0, 10));
+          cursor.setUTCDate(cursor.getUTCDate() + 1);
+        }
+      }
+
+      const allTrades: any[] = [];
+      const skippedDays: string[] = [];
+      let verifiedSessionsCount = 0;
+
+      for (const dateStr of uniqueDates) {
+        let dayRows: any[] = [];
+        if (dateStr < todayStr) {
+          const cached = readCachedCandles('NSE', equityRec.token, `${dateStr}_ONE_MINUTE`);
+          if (Array.isArray(cached) && cached.length >= 10) {
+            dayRows = cached;
+          }
+        }
+
+        if (dayRows.length === 0) {
+          if (session.apiType === 'typea') {
+            const url = `${MSTOCK_BASE_URL}/openapi/typea/instruments/historical/NSE/${equityRec.token}/minute?from=${dateStr}&to=${dateStr}`;
+            const resp = await fetch(url, { method: 'GET', headers: buildMStockAuthHeaders(session) }).catch(() => null);
+            const json: any = resp ? await resp.json().catch(() => ({})) : {};
+            if (resp?.ok) {
+              dayRows = Array.isArray(json?.data?.candles) ? json.data.candles : Array.isArray(json?.data) ? json.data : [];
+            }
+          } else {
+            const histResp = await callMStockTypeBApi(
+              session,
+              buildMStockTypeBHistoricalRequest('NSE', equityRec.token, 'ONE_MINUTE', `${dateStr} 09:15`, `${dateStr} 15:30`)
+            ).catch(() => null);
+            const d = histResp?.data?.data;
+            if (histResp?.ok && isMStockSuccess(histResp.data)) {
+              dayRows = Array.isArray(d?.candles) ? d.candles : Array.isArray(d) ? d : [];
+            }
+          }
+          if (dayRows.length > 0 && dateStr < todayStr) {
+            writeCachedCandles('NSE', equityRec.token, `${dateStr}_ONE_MINUTE`, dayRows);
+          }
+        }
+
+        const validated = validateMStockIntradayCandles(
+          dayRows,
+          dateStr,
+          Date.now(),
+          Number.MAX_SAFE_INTEGER
+        );
+        if (validated.candles.length < 10) {
+          skippedDays.push(`${dateStr} (${validated.candles.length} bars)`);
+          continue;
+        }
+        verifiedSessionsCount++;
+
+        let cumVolPrice = 0;
+        let cumVol = 0;
+        const candles: BreakoutCandleBar[] = validated.candles.map(c => {
+          const vol = Math.max(0, c.volume);
+          cumVolPrice += c.close * vol;
+          cumVol += vol;
+          return {
+            time: c.time.slice(0, 5),
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: vol,
+            vwap: cumVol > 0 ? Math.round((cumVolPrice / cumVol) * 100) / 100 : c.close
+          };
+        });
+
+        const prevDaily = dailyBars.filter(d => d.date < dateStr);
+        const previousDayHigh = prevDaily.length > 0 ? prevDaily[prevDaily.length - 1].high : 0;
+
+        const dayTrades = runBreakoutBacktest(
+          symbol,
+          dateStr,
+          candles,
+          [],
+          previousDayHigh,
+          {
+            initialCapital,
+            stopLossMethod,
+            stopLossPct,
+            trailingStopPct,
+            targetPct,
+            minScore,
+            signalMode,
+            slippageBps
+          }
+        );
+        allTrades.push(...dayTrades);
+      }
+
+      if (verifiedSessionsCount === 0) {
+        res.status(404).json({
+          ok: false,
+          error: `No verified MStock 1-minute historical bars found for ${symbol} between ${startDate} and ${clampedEndDate}. Details: ${skippedDays.join('; ')}`
+        });
+        return;
+      }
+
+      const report = aggregateBacktestReport(allTrades, startDate, clampedEndDate, initialCapital);
+      appLogger.log('BREAKOUT_BACKTEST', 'COMPLETED', {
+        symbol,
+        startDate,
+        endDate: clampedEndDate,
+        verifiedSessionsCount,
+        totalTrades: report.totalTrades,
+        winRate: report.winRate,
+        totalPnl: report.totalPnl
+      });
+
+      res.json({
+        ok: true,
+        priceSource: session.apiType === 'typeb' ? 'MSTOCK_TYPEB_HISTORICAL' : 'MSTOCK_TYPEA_HISTORICAL',
+        verifiedSessionsCount,
+        skippedDays,
+        report
+      });
+    } catch (err: any) {
+      appLogger.log('BREAKOUT_BACKTEST', 'Backtest Failed', { error: err?.message }, 'ERROR');
+      res.status(502).json({ ok: false, error: err?.message || 'Breakout backtest failed.' });
+    }
   });
 
   /* Disabled legacy implementation retained temporarily for reference; it generated synthetic candles.
@@ -1581,8 +1901,10 @@ async function createServer() {
 
       const mstockCandlesMap = new Map<string, {
         token: string;
-        candles: ReturnType<typeof validateMStockIntradayCandles>['candles'];
-        lastCandle: NonNullable<ReturnType<typeof validateMStockIntradayCandles>['lastCandle']>;
+        candles: VerifiedIntradayCandle[];
+        lastCandle: VerifiedIntradayCandle;
+        hasFullPrefix: boolean;
+        ohlcQuote: { open: number; high: number; low: number } | null;
         receivedAt: string;
       }>();
       let quoteFetchError: string | null = null;
@@ -1592,57 +1914,59 @@ async function createServer() {
           const scrip = await getOrFetchScripMaster(session);
           const mappedSymbols: Array<{ symbol: string; token: string }> = [];
           for (const item of scanUniverse) {
-            const found = scrip.find(
-              r => r.exchange === 'NSE' && String(r.instrumentType).toUpperCase() === 'EQ' && (r.symbol === item.symbol || r.name === `${item.symbol}-EQ`)
-            );
+            const found = findNseEquityScripRecord(scrip, item.symbol);
             if (found?.token) mappedSymbols.push({ symbol: item.symbol, token: found.token });
           }
           if (mappedSymbols.length === 0) {
             quoteFetchError = 'No NSE equity instruments from the MStock Scrip Master matched the scan universe.';
           }
 
+          // Fetch session OHLC quotes in 2 fast batches so session Open/High/Low remain accurate after 09:37 IST
+          const ohlcQuoteByToken = new Map<string, { open: number; high: number; low: number }>();
+          const allTokens = mappedSymbols.map(item => item.token);
+          for (let idx = 0; idx < allTokens.length; idx += 25) {
+            const tokenChunk = allTokens.slice(idx, idx + 25);
+            const qResp = await callMStockTypeBApi(
+              session,
+              buildMStockTypeBQuoteRequest('OHLC', 'NSE', tokenChunk)
+            ).catch(() => null);
+            const fetched = qResp?.ok && isMStockSuccess(qResp?.data) ? qResp?.data?.data?.fetched : null;
+            if (Array.isArray(fetched)) {
+              for (const q of fetched) {
+                const tok = String(q?.symbolToken ?? q?.symboltoken ?? q?.token ?? '').trim();
+                const open = Number(q?.open ?? q?.ohlc?.open ?? 0);
+                const high = Number(q?.high ?? q?.ohlc?.high ?? 0);
+                const low = Number(q?.low ?? q?.ohlc?.low ?? 0);
+                if (tok && open > 0) {
+                  ohlcQuoteByToken.set(tok, { open, high, low });
+                }
+              }
+            }
+          }
+
           for (let i = 0; i < mappedSymbols.length; i += 5) {
             const batch = mappedSymbols.slice(i, i + 5);
             const results = await Promise.all(batch.map(async ({ symbol, token }) => {
-              let response;
-              try {
-                response = await callMStockTypeBApi(
-                  session,
-                  buildMStockTypeBIntradayRequest('NSE', token, 'ONE_MINUTE')
-                );
-              } catch (error) {
-                const message = error instanceof Error ? error.message : 'Network error';
-                return { symbol, error: `MStock intraday request failed: ${message}` };
+              const sessionResult = await fetchMStockTypeBFullSessionIntradayCandles(
+                session,
+                'NSE',
+                token,
+                marketDate
+              );
+              if (sessionResult.error || !sessionResult.lastCandle) {
+                return { symbol, error: sessionResult.error || 'MStock intraday candle request failed.' };
               }
-              if (!response.ok) {
-                const providerError = formatMStockProviderError(response.data);
-                return {
-                  symbol,
-                  error: `MStock rejected intraday request (HTTP ${response.status}${providerError ? `; ${providerError}` : ''}).`
-                };
-              }
-              const payload = response?.data?.data;
-              const rawCandles = Array.isArray(payload?.candles)
-                ? payload.candles
-                : Array.isArray(payload)
-                  ? payload
-                  : null;
-              const validated = validateMStockIntradayCandles(rawCandles, marketDate, Date.now());
-              if (validated.error || !validated.lastCandle) {
-                return { symbol, error: validated.error || 'MStock intraday candle request failed.' };
-              }
-              if (validated.candles[0]?.time !== '09:15:00') {
-                return { symbol, error: 'The current-session 09:15 IST opening candle is missing.' };
-              }
-              if (validated.candles.length < LIVE_SCANNER_MIN_CANDLES) {
-                return { symbol, error: `Only ${validated.candles.length} current-session candles are available; ${LIVE_SCANNER_MIN_CANDLES} are required for indicators.` };
+              if (sessionResult.candles.length < LIVE_SCANNER_MIN_CANDLES) {
+                return { symbol, error: `Only ${sessionResult.candles.length} current-session candles are available; ${LIVE_SCANNER_MIN_CANDLES} are required for indicators.` };
               }
               return {
                 symbol,
                 data: {
                   token,
-                  candles: validated.candles,
-                  lastCandle: validated.lastCandle,
+                  candles: sessionResult.candles,
+                  lastCandle: sessionResult.lastCandle,
+                  hasFullPrefix: sessionResult.hasFullPrefix,
+                  ohlcQuote: ohlcQuoteByToken.get(token) || null,
                   receivedAt: new Date().toISOString()
                 }
               };
@@ -1680,9 +2004,10 @@ async function createServer() {
         if (!marketData) continue;
         const candles = marketData.candles;
         const currentPrice = marketData.lastCandle.close;
-        const open = candles[0].open;
-        const high = Math.max(...candles.map(candle => candle.high));
-        const low = Math.min(...candles.map(candle => candle.low));
+        const open = marketData.ohlcQuote?.open || candles[0].open;
+        const high = Math.max(marketData.ohlcQuote?.high || 0, ...candles.map(candle => candle.high));
+        const lowCandidates = [marketData.ohlcQuote?.low || 0, ...candles.map(candle => candle.low)].filter(v => v > 0);
+        const low = Math.min(...lowCandidates);
         const detection = detectBreakoutState(candles, [], 0, null);
         const scoreResult = calculateBreakoutScore(detection, {
           ...DEFAULT_SCORER_WEIGHTS,
@@ -2117,11 +2442,7 @@ async function createServer() {
 
     try {
       const scrip = await getOrFetchScripMaster(session);
-      const spotInstrument = scrip.find(
-        record => record.exchange === 'NSE' &&
-          String(record.instrumentType).toUpperCase() === 'EQ' &&
-          (record.symbol === `${symbol}-EQ` || record.symbol === symbol || record.name === `${symbol}-EQ`)
-      );
+      const spotInstrument = findNseEquityScripRecord(scrip, symbol);
       if (!spotInstrument?.token) {
         res.status(409).json({ ok: false, error: `Could not verify the current NSE equity token for ${symbol}.` });
         return;
@@ -2131,32 +2452,32 @@ async function createServer() {
         return;
       }
 
-      const spotCandleResponse = await callMStockTypeBApi(
+      const fullSpot = await fetchMStockTypeBFullSessionIntradayCandles(
         session,
-        buildMStockTypeBIntradayRequest('NSE', spotInstrument.token, 'ONE_MINUTE')
-      ).catch(() => null);
-      const spotCandlePayload = spotCandleResponse?.data?.data;
-      const spotCandleRows = Array.isArray(spotCandlePayload?.candles)
-        ? spotCandlePayload.candles
-        : Array.isArray(spotCandlePayload)
-          ? spotCandlePayload
-          : null;
-      const verifiedSpot = validateMStockIntradayCandles(spotCandleRows, clock.date, Date.now());
-      if (!spotCandleResponse?.ok || verifiedSpot.error || !verifiedSpot.lastCandle) {
+        'NSE',
+        spotInstrument.token,
+        clock.date
+      );
+      if (fullSpot.error || !fullSpot.lastCandle) {
         res.status(409).json({
           ok: false,
-          error: `Live order blocked: current-date, fresh MStock spot candles could not be verified. ${verifiedSpot.error || ''}`.trim()
+          error: `Live order blocked: current-date, fresh MStock spot candles could not be verified. ${fullSpot.error || ''}`.trim()
         });
         return;
       }
-      const openingSpotCandle = verifiedSpot.candles[0];
-      if (!openingSpotCandle || openingSpotCandle.time !== '09:15:00') {
+      const cachedOpening = niftyScanOpeningCandleCache.get(`${clock.date}:${spotInstrument.token}`);
+      const openingSpotCandle =
+        fullSpot.candles.find(candle => candle.time === '09:15:00') ||
+        (cachedOpening && cachedOpening.time.slice(11, 16) === '09:15'
+          ? { ...cachedOpening, time: '09:15:00' }
+          : null);
+      if (!openingSpotCandle) {
         res.status(409).json({ ok: false, error: 'Live order blocked: the verified session does not include its 09:15 IST opening candle.' });
         return;
       }
       const spotOpen = openingSpotCandle.open;
       const spotLow = openingSpotCandle.low;
-      const spotPrice = verifiedSpot.lastCandle.close;
+      const spotPrice = fullSpot.lastCandle.close;
       if (!isQualifyingOpeningDrop(spotOpen, spotLow, openingDropThresholdPct)) {
         res.status(409).json({
           ok: false,
@@ -2828,11 +3149,7 @@ async function createServer() {
         const marketDate = getIstDateString();
         const scrip = await getOrFetchScripMaster(session);
         const mapped = NIFTY_50_SYMBOLS.flatMap(symbol => {
-          const instrument = scrip.find(record =>
-            record.exchange === 'NSE' &&
-            String(record.instrumentType).toUpperCase() === 'EQ' &&
-            (record.symbol === symbol || record.symbol === `${symbol}-EQ` || record.name === `${symbol}-EQ`)
-          );
+          const instrument = findNseEquityScripRecord(scrip, symbol);
           return instrument?.token ? [{ symbol, token: instrument.token }] : [];
         });
         const ranked: Array<{
@@ -5087,9 +5404,7 @@ async function createServer() {
       const errors: string[] = [];
 
       for (const sym of rawSymbols) {
-        const found =
-          scrip.find(r => r.exchange === 'NSE' && r.instrumentType.toUpperCase() === 'EQ' && (r.symbol === sym || r.name === `${sym}-EQ`)) ||
-          scrip.find(r => r.exchange === 'NSE' && (r.symbol === `${sym}-EQ` || r.symbol === sym || r.name === sym));
+        const found = findNseEquityScripRecord(scrip, sym);
         if (!found?.token) {
           errors.push(`${sym}: NSE token not found`);
           continue;

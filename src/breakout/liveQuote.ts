@@ -180,3 +180,33 @@ export function validateMStockIntradayCandles(
 
   return { candles, lastCandle, error: null };
 }
+
+export function mergeMStockSessionCandles(
+  prefixCandles: VerifiedIntradayCandle[],
+  liveCandles: VerifiedIntradayCandle[]
+): VerifiedIntradayCandle[] {
+  const byTimestamp = new Map<number, VerifiedIntradayCandle>();
+  for (const candle of prefixCandles) {
+    if (candle && Number.isFinite(candle.timestamp)) {
+      byTimestamp.set(candle.timestamp, candle);
+    }
+  }
+  for (const candle of liveCandles) {
+    if (candle && Number.isFinite(candle.timestamp)) {
+      byTimestamp.set(candle.timestamp, candle);
+    }
+  }
+  return Array.from(byTimestamp.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export function needsSessionPrefixBackfill(
+  liveCandles: VerifiedIntradayCandle[],
+  cachedPrefix?: VerifiedIntradayCandle[]
+): boolean {
+  if (!liveCandles.length) return false;
+  if (liveCandles[0].time === '09:15:00') return false;
+  if (!cachedPrefix || cachedPrefix.length === 0) return true;
+  if (cachedPrefix[0].time !== '09:15:00') return true;
+  const lastCachedTs = cachedPrefix[cachedPrefix.length - 1].timestamp;
+  return liveCandles[0].timestamp - lastCachedTs > 120_000;
+}

@@ -74,8 +74,11 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
 
   // Phase 6: Backtest state & parameters
   const [backtestSymbol, setBacktestSymbol] = useState('RELIANCE');
-  const [startDate, setStartDate] = useState('2024-01-01');
-  const [endDate, setEndDate] = useState('2024-01-19');
+  const [startDate, setStartDate] = useState(() => {
+    const d = new Date(Date.now() + 330 * 60 * 1000 - 7 * 24 * 60 * 60 * 1000);
+    return d.toISOString().slice(0, 10);
+  });
+  const [endDate, setEndDate] = useState(() => new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10));
   const [initialCapital, setInitialCapital] = useState(100000);
   const [stopLossMethod, setStopLossMethod] = useState<'FIXED_PERCENT' | 'TRAILING_STOP' | 'CANDLE_LOW'>('FIXED_PERCENT');
   const [stopLossPct, setStopLossPct] = useState(1.2);
@@ -929,7 +932,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                   onClick={() => {
                     fetch('/api/breakout/paper-trades/buy', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json', ...authHeaders() },
                       body: JSON.stringify({
                         symbol: selectedCandidate.symbol,
                         price: selectedCandidate.currentPrice,
@@ -937,8 +940,15 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
                         category: selectedCandidate.category
                       })
                     })
-                      .then(r => r.json())
-                      .then(() => executeLiveScan());
+                      .then(async r => {
+                        const data = await r.json().catch(() => ({}));
+                        if (!r.ok || !data?.ok) {
+                          throw new Error(data?.error || 'Could not record manual paper trade.');
+                        }
+                        return data;
+                      })
+                      .then(() => executeLiveScan())
+                      .catch(err => setScanDataNotice(err instanceof Error ? err.message : 'Manual paper buy failed.'));
                   }}
                   className="w-full mt-3 flex items-center justify-center gap-2 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 text-white font-semibold text-xs shadow-md shadow-emerald-500/20 transition disabled:opacity-50 disabled:cursor-not-allowed"
                 >

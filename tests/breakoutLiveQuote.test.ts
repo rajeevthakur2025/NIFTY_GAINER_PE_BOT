@@ -7,6 +7,8 @@ import {
   isFreshMStockCandle,
   isFreshMStockCandleSeries,
   LIVE_CANDLE_MAX_AGE_MS,
+  mergeMStockSessionCandles,
+  needsSessionPrefixBackfill,
   validateMStockIntradayCandles
 } from '../src/breakout/liveQuote.ts';
 
@@ -136,5 +138,25 @@ describe('Breakout Scanner MStock intraday date validation', () => {
       { time: '2026-12-15 09:15:00', timestamp: Date.parse('2026-12-15T03:45:00Z') },
       { time: '2026-12-15 11:04:00', timestamp: now - 121_000 }
     ], now), false);
+  });
+
+  it('merges full-session historical prefix candles with rolling intraday candles without duplicates', () => {
+    const t0 = Date.parse('2026-12-15T03:45:00.000Z'); // 09:15 IST
+    const t1 = Date.parse('2026-12-15T04:15:00.000Z'); // 09:45 IST
+    const t2 = Date.parse('2026-12-15T04:16:00.000Z'); // 09:46 IST
+    const prefix = [
+      { time: '09:15:00', timestamp: t0, open: 100, high: 102, low: 99, close: 101, volume: 1000 },
+      { time: '09:45:00', timestamp: t1, open: 101, high: 103, low: 100, close: 102, volume: 500 }
+    ];
+    const live = [
+      { time: '09:45:00', timestamp: t1, open: 101, high: 103.5, low: 100, close: 102.5, volume: 650 },
+      { time: '09:46:00', timestamp: t2, open: 102.5, high: 104, low: 102, close: 103, volume: 700 }
+    ];
+    assert.equal(needsSessionPrefixBackfill(live, undefined), true);
+    const merged = mergeMStockSessionCandles(prefix, live);
+    assert.equal(merged.length, 3);
+    assert.equal(merged[0].time, '09:15:00');
+    assert.equal(merged[1].close, 102.5);
+    assert.equal(needsSessionPrefixBackfill(live, merged), false);
   });
 });
