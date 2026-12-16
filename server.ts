@@ -2857,6 +2857,10 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  // Cache date-verified previous-session closes and observed 09:15 opening candles per marketDate:token
+  const niftyScanPrevCloseCache = new Map<string, { date: string; close: number }>();
+  const niftyScanOpeningCandleCache = new Map<string, { time: string; timestamp?: number; open: number; high: number; low: number; close: number; volume: number }>();
+
   // Live Nifty 50 opening-gap ranking uses only current-date, timestamped MStock candles.
   app.get('/api/mstock/nifty50-scan', requireAuthenticatedSession, async (req: Request, res: Response) => {
     const session: MStockSession = (req as any).mstockSession;
@@ -2908,9 +2912,41 @@ async function createServer() {
         previousDate.setUTCDate(previousDate.getUTCDate() - 10);
         const fromDate = previousDate.toISOString().slice(0, 10);
 
+        // Fetch session OHLC quotes in 2 fast batches (25 tokens each) so we still have today's 09:15 Open
+        // after 09:37 IST when MStock /intraday only returns the most recent ~22 one-minute bars.
+        const ohlcQuoteByToken = new Map<string, { open: number; high: number; low: number; close: number; ltp: number }>();
+        const allTokens = mapped.map(item => item.token);
+        for (let idx = 0; idx < allTokens.length; idx += 25) {
+          const tokenChunk = allTokens.slice(idx, idx + 25);
+          const qResp = await httpsJsonRequest(
+            'POST',
+            `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
+            buildMStockAuthHeaders(session),
+            { mode: 'OHLC', exchangeTokens: { NSE: tokenChunk } }
+          ).catch(() => null);
+          const fetched = qResp?.ok && isMStockSuccess(qResp?.data) ? qResp?.data?.data?.fetched : null;
+          if (Array.isArray(fetched)) {
+            for (const q of fetched) {
+              const tok = String(q?.symbolToken ?? q?.symboltoken ?? q?.token ?? '').trim();
+              const open = Number(q?.open ?? q?.ohlc?.open ?? 0);
+              const high = Number(q?.high ?? q?.ohlc?.high ?? 0);
+              const low = Number(q?.low ?? q?.ohlc?.low ?? 0);
+              const close = Number(q?.close ?? q?.ohlc?.close ?? 0);
+              const ltp = Number(q?.ltp ?? q?.last_price ?? 0);
+              if (tok && open > 0) {
+                ohlcQuoteByToken.set(tok, { open, high, low, close, ltp });
+              }
+            }
+          }
+        }
+
+        let usedQuoteOpenFallback = 0;
+
         for (let index = 0; index < mapped.length; index += 5) {
           const batch = mapped.slice(index, index + 5);
           const results = await Promise.all(batch.map(async ({ symbol, token }) => {
+            const prevCacheKey = `${marketDate}:${token}`;
+            const cachedPrevClose = niftyScanPrevCloseCache.get(prevCacheKey) || null;
             const [intradayResponse, dailyResponse] = await Promise.all([
               httpsJsonRequest(
                 'POST',
@@ -2918,53 +2954,90 @@ async function createServer() {
                 buildMStockAuthHeaders(session),
                 { exchange: getMStockTypeBExchangeCode('NSE'), symboltoken: token, interval: 'ONE_MINUTE' }
               ).catch(() => null),
-              httpsJsonRequest(
-                'POST',
-                `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
-                buildMStockAuthHeaders(session),
-                { exchange: getMStockTypeBHistoricalExchangeName('NSE'), symboltoken: token, interval: 'ONE_DAY', fromdate: fromDate, todate: marketDate }
-              ).catch(() => null)
+              cachedPrevClose
+                ? Promise.resolve(null)
+                : httpsJsonRequest(
+                    'POST',
+                    `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
+                    buildMStockAuthHeaders(session),
+                    {
+                      exchange: getMStockTypeBHistoricalExchangeName('NSE'),
+                      symboltoken: token,
+                      interval: 'ONE_DAY',
+                      fromdate: `${fromDate} 09:15`,
+                      todate: `${marketDate} 15:30`
+                    }
+                  ).catch(() => null)
             ]);
             const intradayFailure = getMStockProviderFailure(intradayResponse, 'MStock intraday candle');
             const intradayRows = intradayResponse ? getMStockScanCandleRows(intradayResponse) : null;
-            const dailyFailure = getMStockProviderFailure(dailyResponse, 'MStock previous-close history');
-            const dailyRows = dailyResponse ? getMStockScanCandleRows(dailyResponse) : null;
+            const dailyFailure = cachedPrevClose
+              ? null
+              : getMStockProviderFailure(dailyResponse, 'MStock previous-close history');
+            const dailyRows = cachedPrevClose
+              ? null
+              : (dailyResponse ? getMStockScanCandleRows(dailyResponse) : null);
             const requestFailures = [
               intradayFailure,
               !intradayFailure && !intradayRows?.length
                 ? `MStock intraday candle request returned no candle rows (HTTP ${intradayResponse?.status ?? 'unknown'}).`
                 : null,
               dailyFailure,
-              !dailyFailure && !dailyRows?.length
+              !cachedPrevClose && !dailyFailure && !dailyRows?.length
                 ? `MStock previous-close history returned no candle rows (HTTP ${dailyResponse?.status ?? 'unknown'}).`
                 : null
             ].filter((failure): failure is string => Boolean(failure));
             if (requestFailures.length > 0) return { symbol, error: requestFailures.join(' ') };
-            if (!intradayRows || !dailyRows) return { symbol, error: 'MStock candle rows unavailable.' };
+            if (!intradayRows || (!cachedPrevClose && !dailyRows)) return { symbol, error: 'MStock candle rows unavailable.' };
 
             const validated = validateMStockIntradayCandles(intradayRows, marketDate, Date.now());
             if (validated.error || !validated.lastCandle) {
               return { symbol, error: validated.error || 'Current-session MStock candles unavailable.' };
             }
-            const openingCandle = validated.candles.find(candle => candle.time === '09:15:00');
-            if (!openingCandle) return { symbol, error: 'Expected 09:15 IST opening candle is missing.' };
+            const observedOpeningCandle = validated.candles.find(candle => candle.time === '09:15:00');
+            if (observedOpeningCandle) {
+              niftyScanOpeningCandleCache.set(prevCacheKey, {
+                time: `${marketDate} ${observedOpeningCandle.time}`,
+                timestamp: observedOpeningCandle.timestamp,
+                open: observedOpeningCandle.open,
+                high: observedOpeningCandle.high,
+                low: observedOpeningCandle.low,
+                close: observedOpeningCandle.close,
+                volume: observedOpeningCandle.volume
+              });
+            }
+            const cachedOpening = niftyScanOpeningCandleCache.get(prevCacheKey) || null;
+            const ohlcQuote = ohlcQuoteByToken.get(token) || null;
+            const open = observedOpeningCandle?.open || cachedOpening?.open || ohlcQuote?.open || 0;
+            if (!Number.isFinite(open) || open <= 0) {
+              return { symbol, error: 'Expected 09:15 IST opening price is unavailable in intraday candles and OHLC quote.' };
+            }
+            if (!observedOpeningCandle && !cachedOpening && ohlcQuote?.open) {
+              usedQuoteOpenFallback += 1;
+            }
 
-            const previousCloses = dailyRows.flatMap((row: any) => {
-              if (!Array.isArray(row)) return [];
-              const candleDate = getMStockCandleIstDate(row[0]);
-              const close = Number(row[4]);
-              return candleDate && candleDate < marketDate && Number.isFinite(close) && close > 0
-                ? [{ date: candleDate, close }]
-                : [];
-            }).sort((a: any, b: any) => a.date.localeCompare(b.date));
-            const previousCloseCandle = previousCloses[previousCloses.length - 1];
+            let previousCloseCandle = cachedPrevClose;
+            if (!previousCloseCandle && dailyRows) {
+              const previousCloses = dailyRows.flatMap((row: any) => {
+                if (!Array.isArray(row)) return [];
+                const candleDate = getMStockCandleIstDate(row[0]);
+                const close = Number(row[4]);
+                return candleDate && candleDate < marketDate && Number.isFinite(close) && close > 0
+                  ? [{ date: candleDate, close }]
+                  : [];
+              }).sort((a: any, b: any) => a.date.localeCompare(b.date));
+              previousCloseCandle = previousCloses[previousCloses.length - 1] || null;
+              if (previousCloseCandle) {
+                niftyScanPrevCloseCache.set(prevCacheKey, previousCloseCandle);
+              }
+            }
             const previousClose = previousCloseCandle?.close;
             if (!previousCloseCandle || !previousClose) return { symbol, error: 'Date-stamped previous-session close unavailable.' };
 
-            const open = openingCandle.open;
             const ltp = validated.lastCandle.close;
-            const high = Math.max(...validated.candles.map(candle => candle.high));
-            const low = Math.min(...validated.candles.map(candle => candle.low));
+            const high = Math.max(ohlcQuote?.high || 0, ...validated.candles.map(candle => candle.high));
+            const lowCandidates = [ohlcQuote?.low || 0, ...validated.candles.map(candle => candle.low)].filter(v => v > 0);
+            const low = Math.min(...lowCandidates);
             return {
               symbol,
               data: {
@@ -3007,7 +3080,7 @@ async function createServer() {
           marketDate,
           dataReceivedAt,
           isLiveMStockData: true,
-          dataNotice: `Intraday values use MStock candles dated ${marketDate}; each previous close comes from the preceding date-stamped daily candle (shown per row). ${omitted.length} of ${NIFTY_50_SYMBOLS.length} symbols were omitted. Provider timestamps cannot be independently certified by this app.`,
+          dataNotice: `Intraday values use MStock candles dated ${marketDate}; each previous close comes from the preceding date-stamped daily candle (shown per row).${usedQuoteOpenFallback > 0 ? ` ${usedQuoteOpenFallback} symbol(s) used live MStock OHLC session Open because the rolling ~22-bar /intraday window no longer contains 09:15.` : ''} ${omitted.length} of ${NIFTY_50_SYMBOLS.length} symbols were omitted. Provider timestamps cannot be independently certified by this app.`,
           readOnlyMode: READ_ONLY_PAPER_TRADING,
           totalScanned: ranked.length,
           ranked
@@ -3255,10 +3328,14 @@ async function createServer() {
         }));
       };
 
+      const expectedDate = getIstDateString();
       const spotCandles = await fetchIntradayCandles('NSE', spotToken);
-      if (spotCandles[0]?.time.slice(11, 16) !== '09:15') {
-        throw new Error('The first returned spot candle is not the expected 09:15 IST opening candle; signal evaluation is blocked.');
+      const openCacheKey = `${expectedDate}:${spotToken}`;
+      const observed0915 = spotCandles.find(candle => candle.time.slice(11, 16) === '09:15') || null;
+      if (observed0915) {
+        niftyScanOpeningCandleCache.set(openCacheKey, observed0915);
       }
+      const openingCandle = observed0915 || niftyScanOpeningCandleCache.get(openCacheKey) || null;
       const currentSpotPrice = spotCandles[spotCandles.length - 1]?.close;
       if (!currentSpotPrice || currentSpotPrice <= 0) {
         throw new Error('The latest current-date spot candle is missing or invalid; PE selection is blocked.');
@@ -3298,10 +3375,12 @@ async function createServer() {
         ok: true,
         readOnlyMode: READ_ONLY_PAPER_TRADING,
         symbol,
-        marketDate: getIstDateString(),
+        marketDate: expectedDate,
         dataReceivedAt: new Date().toISOString(),
         spotToken,
         spotCandles,
+        openingCandle,
+        hasOpeningCandle: Boolean(openingCandle),
         peContract: nearestPe
           ? {
               symbol: nearestPe.name.toUpperCase().endsWith('PE') ? nearestPe.name : nearestPe.symbol,
@@ -3310,7 +3389,7 @@ async function createServer() {
               expiry: nearestPe.expiry,
               lotSize: resolveNfoLotSizeFromScripMaster(scrip, symbol, nearestPe) ?? nearestPe.lotSize,
               ltp: peQuoteLtp,
-              marketDate: getIstDateString(),
+              marketDate: expectedDate,
               lastCandleTime: peCandles[peCandles.length - 1]?.time.slice(11, 19) || null
             }
           : null,

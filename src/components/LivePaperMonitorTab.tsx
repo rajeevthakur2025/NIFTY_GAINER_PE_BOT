@@ -275,6 +275,9 @@ export default function LivePaperMonitorTab({
   }, [hasUnresolvedPositions, onUnresolvedPositionsChange]);
 
   const pollTimerRef = useRef<number | null>(null);
+  const pollInFlightRef = useRef<boolean>(false);
+  const inspectedSymbolRef = useRef<string>('');
+  inspectedSymbolRef.current = inspectedSymbol;
   const liveEntryAttemptsRef = useRef<Set<string>>(new Set());
 
   const checkServerStatus = async () => {
@@ -470,6 +473,8 @@ export default function LivePaperMonitorTab({
 
   const fetchLiveMarketSnapshot = async (overrideSymbol?: string) => {
     if (!sessionToken) return;
+    if (pollInFlightRef.current && !overrideSymbol) return;
+    pollInFlightRef.current = true;
     setPollLoading(true);
     setFeedError(null);
     try {
@@ -493,23 +498,21 @@ export default function LivePaperMonitorTab({
           setFeedError(msg);
           setScanDataNotice(msg);
         }
-        setPollLoading(false);
         return;
       }
 
       const expectedMarketDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
       const ranked: LiveRankedStock[] = Array.isArray(scanJson.ranked) ? scanJson.ranked : [];
-      if (
-        scanJson.marketDate !== expectedMarketDate ||
-        ranked.length === 0 ||
-        ranked.some(stock =>
-          stock.marketDate !== expectedMarketDate ||
-          stock.dataSource !== 'MSTOCK_INTRADAY' ||
-          !stock.lastCandleTimestamp ||
-          Date.now() - stock.lastCandleTimestamp > 120_000 ||
-          stock.lastCandleTimestamp > Date.now()
-        )
-      ) {
+      const scanServerMs = Date.parse(String(scanJson.dataReceivedAt || ''));
+      const scanNowMs = Number.isFinite(scanServerMs) ? Math.max(Date.now(), scanServerMs) : Date.now();
+      const freshRanked = ranked.filter(stock =>
+        stock.marketDate === expectedMarketDate &&
+        stock.dataSource === 'MSTOCK_INTRADAY' &&
+        Boolean(stock.lastCandleTimestamp) &&
+        scanNowMs - stock.lastCandleTimestamp <= 120_000 &&
+        stock.lastCandleTimestamp <= scanNowMs
+      );
+      if (scanJson.marketDate !== expectedMarketDate || freshRanked.length === 0) {
         setRankedStocks([]);
         setSpotCandles([]);
         setPeCandles([]);
@@ -517,22 +520,28 @@ export default function LivePaperMonitorTab({
         setScanMarketDate(null);
         setScanDataNotice(null);
         setLastUpdated(null);
-        setFeedError('Live ranking data failed the current IST date/source check; old values were cleared.');
-        setPollLoading(false);
+        setFeedError('Live ranking data failed the current IST date/freshness check; old values were cleared.');
         return;
       }
-      setRankedStocks(ranked);
+      setRankedStocks(freshRanked);
       setScanMarketDate(scanJson.marketDate);
-      setScanDataNotice(scanJson.dataNotice || null);
+      const filteredNotice = freshRanked.length < ranked.length
+        ? ` (${ranked.length - freshRanked.length} stale symbol(s) hidden on client.)`
+        : '';
+      setScanDataNotice(scanJson.dataNotice ? `${scanJson.dataNotice}${filteredNotice}` : null);
       setLastUpdated(new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }));
 
       const targetRank = selectedRanks[0] || 1;
-      const defaultPick = ranked.find(s => s.rank === targetRank) || ranked[0];
-      const activeSym = overrideSymbol || inspectedSymbol || defaultPick?.symbol || '';
+      const defaultPick = freshRanked.find(s => s.rank === targetRank) || freshRanked[0];
+      const currentInspected = inspectedSymbolRef.current;
+      const activeSym = overrideSymbol || (freshRanked.some(s => s.symbol === currentInspected) ? currentInspected : '') || defaultPick?.symbol || '';
 
       if (activeSym) {
-        setInspectedSymbol(activeSym);
-        const stockObj = ranked.find(s => s.symbol === activeSym);
+        if (inspectedSymbolRef.current !== activeSym) {
+          inspectedSymbolRef.current = activeSym;
+          setInspectedSymbol(activeSym);
+        }
+        const stockObj = freshRanked.find(s => s.symbol === activeSym);
         const candleParams = new URLSearchParams({
           symbol: activeSym,
           spotToken: stockObj?.instrumentToken || ''
@@ -543,12 +552,9 @@ export default function LivePaperMonitorTab({
         const cJson = await cResp.json();
         if (!cResp.ok || !cJson.ok) {
           const msg = cJson.error || 'Could not fetch 1-minute candles for selected symbol.';
-          setRankedStocks([]);
           setSpotCandles([]);
           setPeCandles([]);
           setPeContract(null);
-          setScanMarketDate(null);
-          setLastUpdated(null);
           if (cResp.status === 401) {
             setIsPolling(false);
             setAuthError(msg);
@@ -556,44 +562,52 @@ export default function LivePaperMonitorTab({
           } else {
             setFeedError(msg);
           }
-          setPollLoading(false);
           return;
         }
 
         const fetchedSpotCandles: LiveCandleBar[] = cJson.spotCandles || [];
-        const fetchedPeCandles: LiveCandleBar[] = cJson.peCandles || [];
-        const fetchedPe: LivePeContract | null = cJson.peContract || null;
+        const rawPeCandles: LiveCandleBar[] = cJson.peCandles || [];
+        const rawPeContract: LivePeContract | null = cJson.peContract || null;
+        const candleServerMs = Date.parse(String(cJson.dataReceivedAt || ''));
+        const candleNowMs = Number.isFinite(candleServerMs) ? Math.max(Date.now(), candleServerMs) : Date.now();
         const latestSpotCandle = fetchedSpotCandles[fetchedSpotCandles.length - 1];
-        const openingCandle = fetchedSpotCandles[0];
+        const firstReturnedCandle = fetchedSpotCandles[0];
         const candleDate = (time: string) => String(time).slice(0, 10);
         if (
           cJson.marketDate !== expectedMarketDate ||
-          !openingCandle ||
-          candleDate(openingCandle.time) !== expectedMarketDate ||
-          openingCandle.time.slice(11, 16) !== '09:15' ||
+          !firstReturnedCandle ||
+          candleDate(firstReturnedCandle.time) !== expectedMarketDate ||
           !latestSpotCandle?.timestamp ||
-          Date.now() - latestSpotCandle.timestamp > 120_000 ||
-          latestSpotCandle.timestamp > Date.now() ||
-          !isFreshMStockCandleSeries(fetchedSpotCandles) ||
-          fetchedPeCandles.some(candle => candleDate(candle.time) !== expectedMarketDate)
-          || Boolean(fetchedPeCandles.length > 0 && !isFreshMStockCandleSeries(fetchedPeCandles))
+          candleNowMs - latestSpotCandle.timestamp > 120_000 ||
+          latestSpotCandle.timestamp > candleNowMs ||
+          !isFreshMStockCandleSeries(fetchedSpotCandles, candleNowMs)
         ) {
-          setRankedStocks([]);
           setSpotCandles([]);
           setPeCandles([]);
           setPeContract(null);
-          setLastUpdated(null);
-          setFeedError('Selected-symbol candles failed the current date, 09:15 opening-candle, or freshness check; old values were cleared.');
-          setPollLoading(false);
+          setFeedError(`Selected-symbol (${activeSym}) candles failed the current date or freshness check; candle panel was cleared.`);
           return;
         }
+
+        const peSeriesFresh =
+          rawPeCandles.length > 0 &&
+          rawPeCandles.every(candle => candleDate(candle.time) === expectedMarketDate) &&
+          isFreshMStockCandleSeries(rawPeCandles, candleNowMs);
+        const fetchedPeCandles = peSeriesFresh ? rawPeCandles : [];
+        const fetchedPe = peSeriesFresh ? rawPeContract : (rawPeContract ? { ...rawPeContract, ltp: null } : null);
 
         setSpotCandles(fetchedSpotCandles);
         setPeCandles(fetchedPeCandles);
         setPeContract(fetchedPe);
 
-        // Evaluate the minimum opening-price drop on today's first 1-minute candle.
-        const firstCandle = openingCandle;
+        // Evaluate the minimum opening-price drop using verified 09:15 spot candle (or cached 09:15 bar).
+        const openingCandle: LiveCandleBar | null =
+          cJson.openingCandle && String(cJson.openingCandle.time || '').slice(11, 16) === '09:15'
+            ? cJson.openingCandle
+            : firstReturnedCandle.time.slice(11, 16) === '09:15'
+            ? firstReturnedCandle
+            : null;
+        const firstCandle = openingCandle || firstReturnedCandle;
         const livePePrice = fetchedPeCandles.length > 0
           ? fetchedPeCandles[fetchedPeCandles.length - 1].close
           : null;
@@ -618,18 +632,25 @@ export default function LivePaperMonitorTab({
         if (!firstCandle) {
           setBreakdownStatus('No 1-minute candles returned yet for today (market may be pre-open or closed).');
         } else {
-          const openingDropPct = getOpeningDropPct(firstCandle.open, firstCandle.low);
-          const isBreakdown = isQualifyingOpeningDrop(firstCandle.open, firstCandle.low, openingDropThresholdPct);
+          const openingDropPct = openingCandle
+            ? getOpeningDropPct(openingCandle.open, openingCandle.low)
+            : 0;
+          const isBreakdown = openingCandle
+            ? isQualifyingOpeningDrop(openingCandle.open, openingCandle.low, openingDropThresholdPct)
+            : false;
           setBreakdownStatus(
-            isBreakdown
+            !openingCandle
+              ? `Live feed active on ${activeSym} (${firstReturnedCandle.time.slice(11, 16)}–${latestSpotCandle.time.slice(11, 16)} IST, Session Open ₹${(stockObj?.open ?? firstReturnedCandle.open).toFixed(2)}); MStock's rolling ~22-bar /intraday window no longer contains the 09:15 bar, so new opening-drop entries are paused (${entryWindowStatus}).`
+              : isBreakdown
               ? `PE signal on ${activeSym}: first-candle drop ${openingDropPct.toFixed(2)}% meets the ${openingDropThresholdPct.toFixed(2)}% rule; ${entryWindowStatus}.`
-              : `No PE Entry on ${activeSym}: 1st candle drop is ${openingDropPct.toFixed(2)}% (minimum ${openingDropThresholdPct.toFixed(2)}%; Low ₹${firstCandle.low.toFixed(2)}, Open ₹${firstCandle.open.toFixed(2)})`
+              : `No PE Entry on ${activeSym}: 1st candle drop is ${openingDropPct.toFixed(2)}% (minimum ${openingDropThresholdPct.toFixed(2)}%; Low ₹${openingCandle.low.toFixed(2)}, Open ₹${openingCandle.open.toFixed(2)})`
           );
           logAppAction('LIVE_MONITOR', 'SNAPSHOT_EVALUATED', {
             symbol: activeSym,
             rank: stockObj?.rank,
-            spotOpen: firstCandle.open,
-            spotLow: firstCandle.low,
+            spotOpen: (openingCandle || firstCandle).open,
+            spotLow: (openingCandle || firstCandle).low,
+            has0915Candle: Boolean(openingCandle),
             openingDropPct,
             minOpeningDropPct: openingDropThresholdPct,
             isBreakdown,
@@ -823,24 +844,31 @@ export default function LivePaperMonitorTab({
       setLastUpdated(null);
       setScanMarketDate(null);
     } finally {
+      pollInFlightRef.current = false;
       setPollLoading(false);
     }
   };
 
+  const latestFetchRef = useRef(fetchLiveMarketSnapshot);
+  latestFetchRef.current = fetchLiveMarketSnapshot;
+
   useEffect(() => {
     if (isPolling && sessionToken) {
-      fetchLiveMarketSnapshot();
+      latestFetchRef.current();
       pollTimerRef.current = window.setInterval(() => {
-        fetchLiveMarketSnapshot();
+        latestFetchRef.current();
       }, 30_000);
     } else if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
     return () => {
-      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
     };
-  }, [isPolling, sessionToken, inspectedSymbol, selectedRanks, waitMinutes, openingDropThresholdPct, autoPaperTrade, autoLiveTrade, envStatus, liveEntryStartTime, liveEntryEndTime, isLiveEntryWindowValid]);
+  }, [isPolling, sessionToken]);
 
   const fetchNiftyHistoryAudit = async () => {
     if (!sessionToken || !historyAuditDate) return;
@@ -1152,17 +1180,17 @@ export default function LivePaperMonitorTab({
                     : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                 }`}
               >
-                {isPolling ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
-                {isPolling ? 'Pause polling' : 'Start live polling (30s)'}
+                {pollLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : isPolling ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
+                {isPolling ? (pollLoading ? 'Scanning Nifty 50… (Pause)' : 'Pause polling') : 'Start live polling (30s)'}
               </button>
 
               <button
-                onClick={() => fetchLiveMarketSnapshot()}
+                onClick={() => fetchLiveMarketSnapshot(inspectedSymbolRef.current || undefined)}
                 disabled={pollLoading}
                 className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${pollLoading ? 'animate-spin' : ''}`} />
-                Fetch snapshot now
+                {pollLoading ? 'Fetching…' : 'Fetch snapshot now'}
               </button>
 
               <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer ml-1">
@@ -1179,6 +1207,11 @@ export default function LivePaperMonitorTab({
             </div>
 
             <div className="text-xs font-mono text-slate-400 flex flex-wrap items-center gap-3">
+              {pollLoading ? (
+                <span className="text-cyan-300 font-semibold">Scanning 50 stocks &amp; candles…</span>
+              ) : isPolling ? (
+                <span className="text-emerald-300 font-semibold">Polling every 30s</span>
+              ) : null}
               <span>
                 API: <strong className="text-cyan-300">Type B</strong>
               </span>
@@ -1201,6 +1234,21 @@ export default function LivePaperMonitorTab({
               )}
             </div>
           </div>
+
+          {feedError && (
+            <div role="alert" className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-xl text-xs text-amber-200 flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
+              <div>
+                <strong>MStock Live Feed Status:</strong> {feedError}
+              </div>
+            </div>
+          )}
+
+          {scanDataNotice && (
+            <div role="status" className="rounded-xl border border-slate-700 bg-slate-900/80 px-4 py-3 text-xs text-slate-300">
+              <strong>Market-data provenance:</strong> {scanDataNotice}
+            </div>
+          )}
 
           <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-xl text-xs text-amber-100">
             <strong>Live-order status:</strong> Live entries use MStock Type B WebSocket Snap Quote depth for the selected PE contract. The matching NFO quote must have a current-IST-date exchange timestamp no more than 5 seconds old, valid two-sided depth, and a midpoint spread ≤0.50%. MStock supplies the timestamp; the app cannot independently certify it against the exchange, and a market order may still slip after the snapshot. Existing positions continue to be reconciled; target exits use fresh current-date PE candles and time/window exits remain active. There is no stop-loss; keep the server running and verify fills and positions in MStock.
@@ -1281,20 +1329,7 @@ export default function LivePaperMonitorTab({
             </div>
           </div>
 
-          {feedError && (
-            <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-xl text-xs text-amber-200 flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
-              <div>
-                <strong>MStock Live Feed Status:</strong> {feedError}
-              </div>
-            </div>
-          )}
-
-          {scanDataNotice && (
-            <div role="status" className="mb-3 rounded-xl border border-slate-700 bg-slate-900/80 px-4 py-3 text-xs text-slate-300">
-              <strong>Market-data provenance:</strong> {scanDataNotice}
-            </div>
-          )}
+          {/* Real Broker Order Blotter ends */}
 
           <section aria-labelledby="nifty50-history-audit-title" className="bg-slate-900/80 rounded-2xl border border-slate-800 overflow-hidden">
             <div className="p-4 border-b border-slate-800 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
@@ -1473,8 +1508,12 @@ export default function LivePaperMonitorTab({
                   <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
                     {rankedStocks.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="p-6 text-center font-sans text-slate-500">
-                          Click <strong>Start Live Candle Poll</strong> or <strong>Fetch Live Snapshot Now</strong> to query MStock Nifty 50 quotes.
+                        <td colSpan={6} className="p-6 text-center font-sans text-slate-400">
+                          {pollLoading
+                            ? 'Scanning Nifty 50 1-minute & daily candles from MStock…'
+                            : feedError
+                            ? feedError
+                            : <>Click <strong>Start live polling (30s)</strong> or <strong>Fetch snapshot now</strong> to query MStock Nifty 50 quotes.</>}
                         </td>
                       </tr>
                     ) : (
