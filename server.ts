@@ -33,7 +33,16 @@ import {
 } from './src/utils/livePaperEntry.ts';
 import { getLivePeExitReason, LIVE_PE_PROFIT_TARGET_PCT } from './src/utils/livePeExit.ts';
 import { getLivePeSpread, isLivePeSpreadWithinLimit, LIVE_PE_MAX_SPREAD_PCT } from './src/utils/livePeSpread.ts';
-import { getMStockTypeBExchangeCode, getMStockTypeBHistoricalExchangeName } from './src/utils/mstockExchange.ts';
+import {
+  buildMStockTypeBHistoricalRequest,
+  buildMStockTypeBIntradayRequest,
+  buildMStockTypeBQuoteRequest
+} from './src/utils/mstockExchange.ts';
+import {
+  normalizeOptionStrike,
+  resolveNfoLotSize,
+  selectNearestAtmPeContract
+} from './src/utils/mstockOptionContract.ts';
 import {
   getMStockScanCandleRows,
   getMStockProviderFailure,
@@ -549,13 +558,23 @@ async function fetchMStockOrder(session: MStockSession, orderId: string | null, 
     null;
 }
 
+async function callMStockTypeBApi(
+  session: MStockSession,
+  requestSpec: { method: 'POST'; path: string; parameters: Record<string, unknown> }
+) {
+  return httpsJsonRequest(
+    requestSpec.method,
+    `${MSTOCK_BASE_URL}${requestSpec.path}`,
+    buildMStockAuthHeaders(session),
+    requestSpec.parameters
+  );
+}
+
 async function fetchMStockOptionCandleMark(session: MStockSession, token: string): Promise<{ price: number; timestamp: number } | null> {
   if (session.apiType !== 'typeb') return null;
-  const response = await httpsJsonRequest(
-    'POST',
-    `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`,
-    buildMStockAuthHeaders(session),
-    { exchange: getMStockTypeBExchangeCode('NFO'), symboltoken: token, interval: 'ONE_MINUTE' }
+  const response = await callMStockTypeBApi(
+    session,
+    buildMStockTypeBIntradayRequest('NFO', token, 'ONE_MINUTE')
   );
   if (!response.ok || !isMStockSuccess(response.data)) return null;
   const payload = response.data?.data;
@@ -1197,65 +1216,20 @@ async function getAvailableScripMasterRecords(session?: MStockSession | null): P
   };
 }
 
-function parseExpiryMs(expiry: string): number {
-  const s = String(expiry || '').trim().toUpperCase();
-  if (!s) return Number.MAX_SAFE_INTEGER;
-  const direct = Date.parse(s);
-  if (!Number.isNaN(direct)) return direct;
-  const m = s.match(/^(\d{1,2})[-\s]?([A-Z]{3})[-\s]?(\d{2,4})$/);
-  if (m) {
-    const day = Number(m[1]);
-    const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
-    const monIdx = months.indexOf(m[2]);
-    const yrRaw = Number(m[3]);
-    const yr = yrRaw < 100 ? 2000 + yrRaw : yrRaw;
-    if (monIdx >= 0 && day >= 1 && day <= 31) {
-      return Date.UTC(yr, monIdx, day);
-    }
-  }
-  return Number.MAX_SAFE_INTEGER;
-}
-
-function normalizeOptionStrike(rawStrike: number, spotRef: number): number {
-  if (!Number.isFinite(rawStrike) || rawStrike <= 0) return 0;
-  if (spotRef > 0 && rawStrike > spotRef * 20) {
-    return rawStrike / 100;
-  }
-  return rawStrike;
-}
-
 function resolveNfoLotSizeFromScripMaster(
   records: ScripRecord[],
   symbol: string,
-  preferredRecord?: ScripRecord | null
+  preferredRecord?: ScripRecord | null,
+  refIstDate = getIstDateString()
 ): number | null {
-  if (preferredRecord && preferredRecord.lotSize > 1) {
-    return preferredRecord.lotSize;
-  }
-  const symUp = symbol.toUpperCase();
-  const candidates = records.filter(r => {
-    if (r.exchange !== 'NFO' || r.lotSize <= 1) return false;
-    const nameUp = r.name.toUpperCase();
-    const rSymUp = r.symbol.toUpperCase();
-    const inst = r.instrumentType.toUpperCase();
-    const isDerivative = inst.startsWith('FUT') || inst.startsWith('OPT') || rSymUp.endsWith('FUT') || rSymUp.endsWith('PE') || rSymUp.endsWith('CE');
-    return isDerivative && (nameUp === symUp || rSymUp === symUp || rSymUp.startsWith(`${symUp}2`) || nameUp.startsWith(`${symUp}-`));
-  });
-  if (candidates.length === 0) return null;
-
-  const todayMs = Date.now() - 24 * 60 * 60 * 1000;
-  const sorted = candidates
-    .map(c => ({ rec: c, ts: parseExpiryMs(c.expiry) }))
-    .filter(x => x.ts >= todayMs || x.ts === Number.MAX_SAFE_INTEGER)
-    .sort((a, b) => a.ts - b.ts);
-  const chosen = sorted[0]?.rec || candidates[0];
-  return chosen.lotSize > 1 ? chosen.lotSize : null;
+  return resolveNfoLotSize(records, symbol, refIstDate, preferredRecord);
 }
 
 function resolveAllNiftyLotSizesFromScripMaster(records: ScripRecord[], symbols: string[]): Record<string, number> {
   const out: Record<string, number> = {};
+  const todayIst = getIstDateString();
   for (const sym of symbols) {
-    const lot = resolveNfoLotSizeFromScripMaster(records, sym);
+    const lot = resolveNfoLotSizeFromScripMaster(records, sym, null, todayIst);
     if (lot && lot > 1) {
       out[sym] = lot;
     }
@@ -1412,11 +1386,9 @@ async function createServer() {
             r => r.exchange === 'NSE' && (r.symbol === `${symbol}-EQ` || r.symbol === symbol || r.name === symbol)
           );
           if (found?.token && session.apiType === 'typeb') {
-            const qResp = await httpsJsonRequest(
-              'POST',
-              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
-              buildMStockAuthHeaders(session),
-              { mode: 'LTP', exchangeTokens: { NSE: [found.token] } }
+            const qResp = await callMStockTypeBApi(
+              session,
+              buildMStockTypeBQuoteRequest('LTP', 'NSE', [found.token])
             ).catch(() => null);
             const fetched = qResp?.data?.data?.fetched || [];
             if (Array.isArray(fetched) && fetched[0]) {
@@ -1634,11 +1606,9 @@ async function createServer() {
             const results = await Promise.all(batch.map(async ({ symbol, token }) => {
               let response;
               try {
-                response = await httpsJsonRequest(
-                  'POST',
-                  `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`,
-                  buildMStockAuthHeaders(session),
-                  { exchange: getMStockTypeBExchangeCode('NSE'), symboltoken: token, interval: 'ONE_MINUTE' }
+                response = await callMStockTypeBApi(
+                  session,
+                  buildMStockTypeBIntradayRequest('NSE', token, 'ONE_MINUTE')
                 );
               } catch (error) {
                 const message = error instanceof Error ? error.message : 'Network error';
@@ -2161,11 +2131,9 @@ async function createServer() {
         return;
       }
 
-      const spotCandleResponse = await httpsJsonRequest(
-        'POST',
-        `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`,
-        buildMStockAuthHeaders(session),
-        { exchange: getMStockTypeBExchangeCode('NSE'), symboltoken: spotInstrument.token, interval: 'ONE_MINUTE' }
+      const spotCandleResponse = await callMStockTypeBApi(
+        session,
+        buildMStockTypeBIntradayRequest('NSE', spotInstrument.token, 'ONE_MINUTE')
       ).catch(() => null);
       const spotCandlePayload = spotCandleResponse?.data?.data;
       const spotCandleRows = Array.isArray(spotCandlePayload?.candles)
@@ -2198,35 +2166,12 @@ async function createServer() {
         return;
       }
 
-      const peCandidates = scrip.filter(record => {
-        if (record.exchange !== 'NFO') return false;
-        const instrument = record.instrumentType.toUpperCase();
-        const symbolName = record.symbol.toUpperCase();
-        const name = record.name.toUpperCase();
-        const isPut = symbolName.endsWith('PE') || name.endsWith('PE');
-        const matchesUnderlying =
-          name === symbol ||
-          symbolName === symbol ||
-          (name.startsWith(symbol) && instrument.startsWith('OPT'));
-        return isPut && matchesUnderlying && record.strike > 0 && record.token;
-      });
-      if (!peCandidates.length) {
+      const selectedAtmPe = selectNearestAtmPeContract(scrip, symbol, spotPrice, clock.date, 'NFO');
+      if (!selectedAtmPe) {
         res.status(404).json({ ok: false, error: `No active NFO PE contract found for ${symbol}.` });
         return;
       }
-
-      const todayStartMs = Date.now() - 24 * 60 * 60 * 1000;
-      const nearestExpiry = Array.from(new Set(peCandidates.map(record => record.expiry).filter(Boolean)))
-        .map(expiry => ({ expiry, ts: parseExpiryMs(expiry) }))
-        .filter(item => item.ts >= todayStartMs || item.ts === Number.MAX_SAFE_INTEGER)
-        .sort((a, b) => a.ts - b.ts)[0]?.expiry || peCandidates[0].expiry;
-      const expiryPool = peCandidates.filter(record => record.expiry === nearestExpiry);
-      const expectedContract = expiryPool.reduce((best, current) =>
-        Math.abs(normalizeOptionStrike(current.strike, spotPrice) - spotPrice) <
-        Math.abs(normalizeOptionStrike(best.strike, spotPrice) - spotPrice)
-          ? current
-          : best
-      );
+      const expectedContract = selectedAtmPe.contract;
       if (expectedContract.token !== requestedPeToken) {
         res.status(400).json({ ok: false, error: 'The submitted PE is not the current nearest-expiry ATM contract for this live spot price.' });
         return;
@@ -2236,7 +2181,7 @@ async function createServer() {
         return;
       }
 
-      const lotSize = resolveNfoLotSizeFromScripMaster(scrip, symbol, expectedContract) ?? expectedContract.lotSize;
+      const lotSize = resolveNfoLotSizeFromScripMaster(scrip, symbol, expectedContract, clock.date) ?? expectedContract.lotSize;
       if (!Number.isInteger(lotSize) || lotSize < 1 || lotSize > 10000) {
         res.status(400).json({ ok: false, error: 'MStock did not provide a valid lot size for the selected PE contract.' });
         return;
@@ -2918,11 +2863,9 @@ async function createServer() {
         const allTokens = mapped.map(item => item.token);
         for (let idx = 0; idx < allTokens.length; idx += 25) {
           const tokenChunk = allTokens.slice(idx, idx + 25);
-          const qResp = await httpsJsonRequest(
-            'POST',
-            `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`,
-            buildMStockAuthHeaders(session),
-            { mode: 'OHLC', exchangeTokens: { NSE: tokenChunk } }
+          const qResp = await callMStockTypeBApi(
+            session,
+            buildMStockTypeBQuoteRequest('OHLC', 'NSE', tokenChunk)
           ).catch(() => null);
           const fetched = qResp?.ok && isMStockSuccess(qResp?.data) ? qResp?.data?.data?.fetched : null;
           if (Array.isArray(fetched)) {
@@ -2948,25 +2891,15 @@ async function createServer() {
             const prevCacheKey = `${marketDate}:${token}`;
             const cachedPrevClose = niftyScanPrevCloseCache.get(prevCacheKey) || null;
             const [intradayResponse, dailyResponse] = await Promise.all([
-              httpsJsonRequest(
-                'POST',
-                `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`,
-                buildMStockAuthHeaders(session),
-                { exchange: getMStockTypeBExchangeCode('NSE'), symboltoken: token, interval: 'ONE_MINUTE' }
+              callMStockTypeBApi(
+                session,
+                buildMStockTypeBIntradayRequest('NSE', token, 'ONE_MINUTE')
               ).catch(() => null),
               cachedPrevClose
                 ? Promise.resolve(null)
-                : httpsJsonRequest(
-                    'POST',
-                    `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
-                    buildMStockAuthHeaders(session),
-                    {
-                      exchange: getMStockTypeBHistoricalExchangeName('NSE'),
-                      symboltoken: token,
-                      interval: 'ONE_DAY',
-                      fromdate: `${fromDate} 09:15`,
-                      todate: `${marketDate} 15:30`
-                    }
+                : callMStockTypeBApi(
+                    session,
+                    buildMStockTypeBHistoricalRequest('NSE', token, 'ONE_DAY', fromDate, marketDate)
                   ).catch(() => null)
             ]);
             const intradayFailure = getMStockProviderFailure(intradayResponse, 'MStock intraday candle');
@@ -3142,29 +3075,13 @@ async function createServer() {
           }
 
           const [dailyResponse, intradayResponse] = await Promise.all([
-            httpsJsonRequest(
-              'POST',
-              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
-              buildMStockAuthHeaders(session),
-              {
-                exchange: getMStockTypeBHistoricalExchangeName('NSE'),
-                symboltoken: token,
-                interval: 'ONE_DAY',
-                fromdate: `${fromDate} 09:15`,
-                todate: `${marketDate} 15:30`
-              }
+            callMStockTypeBApi(
+              session,
+              buildMStockTypeBHistoricalRequest('NSE', token, 'ONE_DAY', fromDate, marketDate)
             ).catch(() => null),
-            httpsJsonRequest(
-              'POST',
-              `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
-              buildMStockAuthHeaders(session),
-              {
-                exchange: getMStockTypeBHistoricalExchangeName('NSE'),
-                symboltoken: token,
-                interval: 'ONE_MINUTE',
-                fromdate: `${marketDate} 09:15`,
-                todate: `${marketDate} 15:30`
-              }
+            callMStockTypeBApi(
+              session,
+              buildMStockTypeBHistoricalRequest('NSE', token, 'ONE_MINUTE', marketDate, marketDate)
             ).catch(() => null)
           ]);
 
@@ -3271,19 +3188,6 @@ async function createServer() {
         return;
       }
 
-      // Find nearest ATM Put Option (PE) in NFO scriptmaster (handles Type A & Type B symbol/name layouts)
-      const peCandidates = scrip.filter(r => {
-        if (r.exchange !== 'NFO') return false;
-        const symUp = r.symbol.toUpperCase();
-        const nameUp = r.name.toUpperCase();
-        const isPe = symUp.endsWith('PE') || nameUp.endsWith('PE');
-        const matchesUnderlying =
-          nameUp === symbol ||
-          symUp === symbol ||
-          (nameUp.startsWith(symbol) && r.instrumentType.toUpperCase().startsWith('OPT'));
-        return isPe && matchesUnderlying && r.strike > 0;
-      });
-
       // Fetch 1-minute intraday candles for Spot & ATM PE
       const fetchIntradayCandles = async (exchange: string, token: string) => {
         const expectedDate = getIstDateString();
@@ -3299,11 +3203,10 @@ async function createServer() {
             ? json.data
             : [];
         } else {
-          const intradayResp = await httpsJsonRequest('POST', `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`, buildMStockAuthHeaders(session), {
-            exchange: getMStockTypeBExchangeCode(exchange),
-            symboltoken: token,
-            interval: 'ONE_MINUTE'
-          }).catch(() => null);
+          const intradayResp = await callMStockTypeBApi(
+            session,
+            buildMStockTypeBIntradayRequest(exchange, token, 'ONE_MINUTE')
+          ).catch(() => null);
           if (!intradayResp?.ok) {
             throw new Error(formatMStockError(intradayResp?.data, 'Current-session MStock intraday candles are unavailable.'));
           }
@@ -3341,22 +3244,8 @@ async function createServer() {
         throw new Error('The latest current-date spot candle is missing or invalid; PE selection is blocked.');
       }
 
-      let nearestPe: ScripRecord | null = null;
-      if (peCandidates.length > 0) {
-        const todayStartMs = Date.now() - 24 * 60 * 60 * 1000;
-        const uniqueExpiries = Array.from(new Set(peCandidates.map(c => c.expiry).filter(Boolean)))
-          .map(exp => ({ exp, ts: parseExpiryMs(exp) }))
-          .filter(x => x.ts >= todayStartMs || x.ts === Number.MAX_SAFE_INTEGER)
-          .sort((a, b) => a.ts - b.ts);
-        const nearestExpiry = uniqueExpiries[0]?.exp || peCandidates[0].expiry;
-        const expiryPool = peCandidates.filter(c => c.expiry === nearestExpiry);
-        nearestPe = expiryPool.reduce((best, cur) =>
-          Math.abs(normalizeOptionStrike(cur.strike, currentSpotPrice) - currentSpotPrice) <
-          Math.abs(normalizeOptionStrike(best.strike, currentSpotPrice) - currentSpotPrice)
-            ? cur
-            : best
-        );
-      }
+      const selectedAtmPe = selectNearestAtmPeContract(scrip, symbol, currentSpotPrice, expectedDate, 'NFO');
+      const nearestPe: ScripRecord | null = selectedAtmPe?.contract || null;
       let peCandles: Array<{ time: string; open: number; high: number; low: number; close: number; volume: number }> = [];
       let peQuoteLtp: number | null = null;
 
@@ -3817,44 +3706,30 @@ async function createServer() {
         }
       } else {
         if (dateStr === todayStr && interval === 'ONE_MINUTE') {
-          const intradayResp = await httpsJsonRequest('POST', `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`, buildMStockAuthHeaders(session), {
-            exchange: getMStockTypeBExchangeCode(exchange),
-            symboltoken: token,
-            interval: 'ONE_MINUTE'
-          }).catch(() => null);
+          const intradayResp = await callMStockTypeBApi(
+            session,
+            buildMStockTypeBIntradayRequest(exchange, token, 'ONE_MINUTE')
+          ).catch(() => null);
           const d = intradayResp?.data?.data;
           if (intradayResp?.ok && (Array.isArray(d?.candles) || Array.isArray(d))) {
             rawList = Array.isArray(d?.candles) ? d.candles : d;
           }
         }
         if (rawList.length === 0 && !(dateStr === todayStr && interval === 'ONE_MINUTE')) {
-          // Send unambiguous YYYY-MM-DD HH:MM FIRST so MStock never confuses DD-MM-YYYY with MM-DD-YYYY
-          const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
-          const histExchange = getMStockTypeBHistoricalExchangeName(exchange);
-          const histResp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-            exchange: histExchange,
-            symboltoken: token,
-            interval,
-            fromdate: interval === 'ONE_DAY' ? `${fromPart} 09:15` : `${dateStr} 09:15`,
-            todate: `${dateStr} 15:30`
-          }).catch(() => null);
-          let j = histResp?.data;
+          const histResp = await callMStockTypeBApi(
+            session,
+            buildMStockTypeBHistoricalRequest(
+              exchange,
+              token,
+              interval as 'ONE_DAY' | 'ONE_MINUTE',
+              interval === 'ONE_DAY' ? fromPart : dateStr,
+              dateStr
+            )
+          ).catch(() => null);
+          const j = histResp?.data;
           const candidate1 = Array.isArray(j?.data?.candles) ? j.data.candles : Array.isArray(j?.data) ? j.data : [];
           if (isValidRange(candidate1)) {
             rawList = candidate1;
-          } else {
-            const histResp2 = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange: histExchange,
-              symboltoken: token,
-              interval,
-              fromdate: interval === 'ONE_DAY' ? fromDdMmYyyy : ddMmYyyy,
-              todate: ddMmYyyy
-            }).catch(() => null);
-            j = histResp2?.data;
-            const candidate2 = Array.isArray(j?.data?.candles) ? j.data.candles : Array.isArray(j?.data) ? j.data : [];
-            if (isValidRange(candidate2)) {
-              rawList = candidate2;
-            }
           }
         }
       }
@@ -4026,43 +3901,15 @@ async function createServer() {
           }
 
           // Resolve authentic ATM PE contract & real lot size from MStock NFO ScripMaster
-          const peCandidates = scrip.filter(r => {
-            if (r.exchange !== 'NFO') return false;
-            const symUp = r.symbol.toUpperCase();
-            const nameUp = r.name.toUpperCase();
-            const isPe = symUp.endsWith('PE') || nameUp.endsWith('PE');
-            const matchesUnderlying =
-              nameUp === picked.symbol ||
-              symUp === picked.symbol ||
-              (nameUp.startsWith(picked.symbol) && r.instrumentType.toUpperCase().startsWith('OPT'));
-            return isPe && matchesUnderlying && r.strike > 0;
-          });
-
-          const normalizeStrike = (rawStrike: number) =>
-            normalizeOptionStrike(rawStrike, underlyingOpen);
-
-          let nearestPe: ScripRecord | null = null;
-          if (peCandidates.length > 0) {
-            const refMs = Date.parse(dayStr) || Date.now();
-            const uniqueExpiries = Array.from(new Set(peCandidates.map(c => c.expiry).filter(Boolean)))
-              .map(exp => ({ exp, ts: parseExpiryMs(exp) }))
-              .filter(x => x.ts >= refMs - 24 * 60 * 60 * 1000)
-              .sort((a, b) => a.ts - b.ts);
-            const targetExpiry = uniqueExpiries[0]?.exp || peCandidates[0].expiry;
-            const pool = peCandidates.filter(c => c.expiry === targetExpiry);
-            nearestPe = pool.reduce((best, cur) =>
-              Math.abs(normalizeStrike(cur.strike) - underlyingOpen) < Math.abs(normalizeStrike(best.strike) - underlyingOpen)
-                ? cur
-                : best
-            );
-          }
+          const selectedAtmPe = selectNearestAtmPeContract(scrip, picked.symbol, underlyingOpen, dayStr, 'NFO');
+          const nearestPe: ScripRecord | null = selectedAtmPe?.contract || null;
 
           if (!nearestPe) {
             missingDates.push(`${dayStr} (${picked.symbol} ATM PE contract missing in ScripMaster)`);
             continue;
           }
 
-          const normalizedStrike = normalizeStrike(nearestPe.strike);
+          const normalizedStrike = selectedAtmPe!.normalizedStrike;
           if (Math.abs(normalizedStrike - underlyingOpen) / underlyingOpen > 0.12) {
             missingDates.push(
               `${dayStr} (${picked.symbol} strike sanity check failed: strike ₹${normalizedStrike} mismatches spot ₹${underlyingOpen.toFixed(2)})`
@@ -4071,7 +3918,7 @@ async function createServer() {
           }
 
           const peSymbol = nearestPe.name.toUpperCase().endsWith('PE') ? nearestPe.name : nearestPe.symbol;
-          const lotSize = resolveNfoLotSizeFromScripMaster(scrip, picked.symbol, nearestPe);
+          const lotSize = resolveNfoLotSizeFromScripMaster(scrip, picked.symbol, nearestPe, dayStr);
           if (!lotSize || lotSize <= 1) {
             missingDates.push(`${dayStr} (${picked.symbol} active F&O lot size unavailable in MStock ScripMaster — blocked)`);
             continue;
@@ -4584,43 +4431,30 @@ async function createServer() {
         }
       } else {
         if (dateStr === todayStr && interval === 'ONE_MINUTE') {
-          const intradayResp = await httpsJsonRequest('POST', `${MSTOCK_BASE_URL}/openapi/typeb/instruments/intraday`, buildMStockAuthHeaders(session), {
-            exchange: getMStockTypeBExchangeCode('NSE'),
-            symboltoken: token,
-            interval: 'ONE_MINUTE'
-          }).catch(() => null);
+          const intradayResp = await callMStockTypeBApi(
+            session,
+            buildMStockTypeBIntradayRequest('NSE', token, 'ONE_MINUTE')
+          ).catch(() => null);
           const d = intradayResp?.data?.data;
           if (intradayResp?.ok && (Array.isArray(d?.candles) || Array.isArray(d))) {
             rawList = Array.isArray(d?.candles) ? d.candles : d;
           }
         }
         if (rawList.length === 0 && !(dateStr === todayStr && interval === 'ONE_MINUTE')) {
-          const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
-          const histExchange = getMStockTypeBHistoricalExchangeName('NSE');
-          const histResp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-            exchange: histExchange,
-            symboltoken: token,
-            interval,
-            fromdate: interval === 'ONE_DAY' ? `${fromPart} 09:15` : `${dateStr} 09:15`,
-            todate: `${dateStr} 15:30`
-          }).catch(() => null);
-          let j = histResp?.data;
+          const histResp = await callMStockTypeBApi(
+            session,
+            buildMStockTypeBHistoricalRequest(
+              'NSE',
+              token,
+              interval as 'ONE_DAY' | 'ONE_MINUTE',
+              interval === 'ONE_DAY' ? fromPart : dateStr,
+              dateStr
+            )
+          ).catch(() => null);
+          const j = histResp?.data;
           const candidate1 = Array.isArray(j?.data?.candles) ? j.data.candles : Array.isArray(j?.data) ? j.data : [];
           if (isValidRange(candidate1)) {
             rawList = candidate1;
-          } else {
-            const histResp2 = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange: histExchange,
-              symboltoken: token,
-              interval,
-              fromdate: interval === 'ONE_DAY' ? fromDdMmYyyy : ddMmYyyy,
-              todate: ddMmYyyy
-            }).catch(() => null);
-            j = histResp2?.data;
-            const candidate2 = Array.isArray(j?.data?.candles) ? j.data.candles : Array.isArray(j?.data) ? j.data : [];
-            if (isValidRange(candidate2)) {
-              rawList = candidate2;
-            }
           }
         }
       }
@@ -4712,10 +4546,10 @@ async function createServer() {
           const tokens = Array.from(tokenToSym.keys());
           for (let i = 0; i < tokens.length; i += 25) {
             const batch = tokens.slice(i, i + 25);
-            const qResp = await httpsJsonRequest('POST', `${MSTOCK_BASE_URL}/openapi/typeb/instruments/quote`, buildMStockAuthHeaders(session), {
-              mode: 'OHLC',
-              exchangeTokens: { NSE: batch }
-            }).catch(() => null);
+            const qResp = await callMStockTypeBApi(
+              session,
+              buildMStockTypeBQuoteRequest('OHLC', 'NSE', batch)
+            ).catch(() => null);
             const fetched = qResp?.data?.data?.fetched || qResp?.data?.data || [];
             if (Array.isArray(fetched)) {
               for (const item of fetched) {
@@ -5271,14 +5105,10 @@ async function createServer() {
               rawList = Array.isArray(json?.data?.candles) ? json.data.candles : Array.isArray(json?.data) ? json.data : [];
             }
           } else {
-            const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
-            const resp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange: getMStockTypeBHistoricalExchangeName('NSE'),
-              symboltoken: found.token,
-              interval: 'ONE_DAY',
-              fromdate: `${startDate} 09:15`,
-              todate: `${endDate} 15:30`
-            });
+            const resp = await callMStockTypeBApi(
+              session,
+              buildMStockTypeBHistoricalRequest('NSE', found.token, 'ONE_DAY', startDate, endDate)
+            );
             const d = resp?.data?.data;
             rawList = Array.isArray(d?.candles) ? d.candles : Array.isArray(d) ? d : [];
           }

@@ -1,4 +1,9 @@
-import { getMStockTypeBExchangeCode } from './mstockExchange.ts';
+import {
+  buildMStockTypeBHistoricalRequest,
+  buildMStockTypeBIntradayRequest,
+  buildMStockTypeBQuoteRequest,
+  type MStockTypeBHistoricalInterval
+} from './mstockExchange.ts';
 
 export const MSTOCK_DOWNLOADER_INTERVALS = {
   intraday: [
@@ -87,15 +92,7 @@ export function buildMStockDataDownloadRequest(
     if (input.interval !== 'ONE_MINUTE' && input.interval !== 'FIVE_MINUTE') {
       throw new Error('Unsupported MStock intraday candle interval.');
     }
-    return {
-      method: 'POST',
-      path: '/openapi/typeb/instruments/intraday',
-      parameters: {
-        exchange: getMStockTypeBExchangeCode(input.exchange),
-        symboltoken: input.instrumentToken,
-        interval: input.interval
-      }
-    };
+    return buildMStockTypeBIntradayRequest(input.exchange, input.instrumentToken, input.interval);
   }
 
   if (input.operation === 'historical') {
@@ -103,26 +100,15 @@ export function buildMStockDataDownloadRequest(
       !MSTOCK_DOWNLOADER_INTERVALS.historical.some(item => item.value === input.interval) ||
       !input.fromDate || !input.toDate
     ) throw new Error('Historical candle parameters are incomplete or unsupported.');
-    return {
-      method: 'POST',
-      path: '/openapi/typeb/instruments/historical',
-      parameters: {
-        exchange: input.exchange,
-        symboltoken: input.instrumentToken,
-        interval: input.interval,
-        fromdate: `${input.fromDate} 09:15`,
-        todate: `${input.toDate} 15:30`
-      }
-    };
+    return buildMStockTypeBHistoricalRequest(
+      input.exchange,
+      input.instrumentToken,
+      input.interval as MStockTypeBHistoricalInterval,
+      input.fromDate,
+      input.toDate
+    );
   }
 
   if (input.quoteMode !== 'LTP' && input.quoteMode !== 'OHLC') throw new Error('Unsupported MStock quote mode.');
-  return {
-    method: 'POST',
-    path: '/openapi/typeb/instruments/quote',
-    parameters: {
-      mode: input.quoteMode,
-      exchangeTokens: { [input.exchange]: [input.instrumentToken] }
-    }
-  };
+  return buildMStockTypeBQuoteRequest(input.quoteMode, input.exchange, [input.instrumentToken]);
 }
