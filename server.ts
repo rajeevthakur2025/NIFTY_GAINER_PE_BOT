@@ -3482,16 +3482,22 @@ async function createServer() {
     try {
       const scrip = await getOrFetchScripMaster(session);
 
+      const nseSpotRec = findNseEquityScripRecord(scrip, symbol);
       if (!spotToken) {
-        const spotRec = scrip.find(
-          r => r.exchange === 'NSE' && (r.symbol === `${symbol}-EQ` || r.symbol === symbol || r.name === symbol)
-        );
-        if (spotRec) spotToken = spotRec.token;
+        if (nseSpotRec) spotToken = nseSpotRec.token;
       } else {
-        const spotRec = scrip.find(
-          r => r.exchange === 'NSE' && (r.symbol === `${symbol}-EQ` || r.symbol === symbol || r.name === symbol)
-        );
-        if (!spotRec || spotRec.token !== spotToken) {
+        const spotAliases = SYMBOL_ALIASES[symbol] || [symbol];
+        const matchesProvidedToken =
+          nseSpotRec?.token === spotToken ||
+          scrip.some(
+            r =>
+              r.exchange === 'NSE' &&
+              r.token === spotToken &&
+              spotAliases.some(
+                c => r.symbol === `${c}-EQ` || r.symbol === c || r.name === `${c}-EQ` || r.name === c
+              )
+          );
+        if (!matchesProvidedToken) {
           res.status(400).json({ ok: false, error: 'Provided NSE token does not match the requested symbol in the MStock Scrip Master.' });
           return;
         }
@@ -3505,35 +3511,39 @@ async function createServer() {
         return;
       }
 
-      // Fetch 1-minute intraday candles for Spot & ATM PE
+      // Fetch 1-minute intraday candles for Spot & ATM PE (full session backfilled from 09:15 for Type B)
       const fetchIntradayCandles = async (exchange: string, token: string) => {
         const expectedDate = getIstDateString();
-        let rawList: unknown = null;
-        if (session.apiType === 'typea') {
-          const url = `${MSTOCK_BASE_URL}/openapi/typea/instruments/intraday/${exchange}/${token}/minute`;
-          const resp = await fetch(url, { method: 'GET', headers: buildMStockAuthHeaders(session) });
-          const json: any = await resp.json().catch(() => ({}));
-          if (!resp.ok) throw new Error(json?.message || `Intraday HTTP ${resp.status}`);
-          rawList = Array.isArray(json?.data?.candles)
-            ? json.data.candles
-            : Array.isArray(json?.data)
-            ? json.data
-            : [];
-        } else {
-          const intradayResp = await callMStockTypeBApi(
+        if (session.apiType !== 'typea') {
+          const fullSession = await fetchMStockTypeBFullSessionIntradayCandles(
             session,
-            buildMStockTypeBIntradayRequest(exchange, token, 'ONE_MINUTE')
-          ).catch(() => null);
-          if (!intradayResp?.ok) {
-            throw new Error(formatMStockError(intradayResp?.data, 'Current-session MStock intraday candles are unavailable.'));
+            exchange,
+            token,
+            expectedDate
+          );
+          if (fullSession.error) {
+            throw new Error(fullSession.error);
           }
-          const payload = intradayResp.data?.data;
-          rawList = Array.isArray(payload?.candles)
-            ? payload.candles
-            : Array.isArray(payload)
-            ? payload
-            : [];
+          return fullSession.candles.map(candle => ({
+            time: `${expectedDate} ${candle.time}`,
+            timestamp: candle.timestamp,
+            open: candle.open,
+            high: candle.high,
+            low: candle.low,
+            close: candle.close,
+            volume: candle.volume
+          }));
         }
+
+        const url = `${MSTOCK_BASE_URL}/openapi/typea/instruments/intraday/${exchange}/${token}/minute`;
+        const resp = await fetch(url, { method: 'GET', headers: buildMStockAuthHeaders(session) });
+        const json: any = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(json?.message || `Intraday HTTP ${resp.status}`);
+        const rawList: unknown = Array.isArray(json?.data?.candles)
+          ? json.data.candles
+          : Array.isArray(json?.data)
+          ? json.data
+          : [];
 
         const validation = validateMStockIntradayCandles(rawList, expectedDate, Date.now());
         if (validation.error) throw new Error(validation.error);
@@ -4023,16 +4033,17 @@ async function createServer() {
         }
       } else {
         if (dateStr === todayStr && interval === 'ONE_MINUTE') {
-          const intradayResp = await callMStockTypeBApi(
+          const fullSession = await fetchMStockTypeBFullSessionIntradayCandles(
             session,
-            buildMStockTypeBIntradayRequest(exchange, token, 'ONE_MINUTE')
+            exchange,
+            token,
+            dateStr
           ).catch(() => null);
-          const d = intradayResp?.data?.data;
-          if (intradayResp?.ok && (Array.isArray(d?.candles) || Array.isArray(d))) {
-            rawList = Array.isArray(d?.candles) ? d.candles : d;
+          if (fullSession && !fullSession.error && fullSession.candles.length > 0) {
+            rawList = fullSession.candles.map(c => [`${dateStr} ${c.time}`, c.open, c.high, c.low, c.close, c.volume]);
           }
         }
-        if (rawList.length === 0 && !(dateStr === todayStr && interval === 'ONE_MINUTE')) {
+        if (rawList.length === 0) {
           const histResp = await callMStockTypeBApi(
             session,
             buildMStockTypeBHistoricalRequest(
@@ -4748,16 +4759,17 @@ async function createServer() {
         }
       } else {
         if (dateStr === todayStr && interval === 'ONE_MINUTE') {
-          const intradayResp = await callMStockTypeBApi(
+          const fullSession = await fetchMStockTypeBFullSessionIntradayCandles(
             session,
-            buildMStockTypeBIntradayRequest('NSE', token, 'ONE_MINUTE')
+            'NSE',
+            token,
+            dateStr
           ).catch(() => null);
-          const d = intradayResp?.data?.data;
-          if (intradayResp?.ok && (Array.isArray(d?.candles) || Array.isArray(d))) {
-            rawList = Array.isArray(d?.candles) ? d.candles : d;
+          if (fullSession && !fullSession.error && fullSession.candles.length > 0) {
+            rawList = fullSession.candles.map(c => [`${dateStr} ${c.time}`, c.open, c.high, c.low, c.close, c.volume]);
           }
         }
-        if (rawList.length === 0 && !(dateStr === todayStr && interval === 'ONE_MINUTE')) {
+        if (rawList.length === 0) {
           const histResp = await callMStockTypeBApi(
             session,
             buildMStockTypeBHistoricalRequest(
