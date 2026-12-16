@@ -71,6 +71,7 @@ import {
 } from './src/utils/nifty50HistoryAudit.ts';
 import {
   buildMStockDataDownloadRequest,
+  getDownloaderIntradayMaxAgeMs,
   MStockBulkIndexDownloadInput,
   MStockDataDownloadInput,
   MSTOCK_INDEX_BASKETS,
@@ -601,7 +602,8 @@ async function fetchMStockTypeBFullSessionIntradayCandles(
   session: MStockSession,
   exchange: string,
   token: string,
-  marketDate: string
+  marketDate: string,
+  maxAgeMs = LIVE_CANDLE_MAX_AGE_MS
 ): Promise<{
   candles: VerifiedIntradayCandle[];
   lastCandle: VerifiedIntradayCandle | null;
@@ -633,7 +635,27 @@ async function fetchMStockTypeBFullSessionIntradayCandles(
     : Array.isArray(payload)
       ? payload
       : null;
-  const validated = validateMStockIntradayCandles(rawCandles, marketDate, Date.now());
+  let validated = validateMStockIntradayCandles(rawCandles, marketDate, Date.now(), maxAgeMs);
+
+  if ((validated.error || !validated.lastCandle) && maxAgeMs > LIVE_CANDLE_MAX_AGE_MS) {
+    const histFallback = await callMStockTypeBApi(
+      session,
+      buildMStockTypeBHistoricalRequest(exchange, token, 'ONE_MINUTE', `${marketDate} 09:15`, `${marketDate} 15:30`)
+    ).catch(() => null);
+    if (histFallback?.ok && isMStockSuccess(histFallback.data)) {
+      const histPayload = histFallback.data?.data;
+      const rawHist = Array.isArray(histPayload?.candles)
+        ? histPayload.candles
+        : Array.isArray(histPayload)
+          ? histPayload
+          : null;
+      const histValidated = validateMStockIntradayCandles(rawHist, marketDate, Date.now(), maxAgeMs);
+      if (!histValidated.error && histValidated.lastCandle) {
+        validated = histValidated;
+      }
+    }
+  }
+
   if (validated.error || !validated.lastCandle) {
     return {
       candles: [],
@@ -3915,7 +3937,8 @@ async function createServer() {
                 session,
                 'NSE',
                 instrument.token,
-                todayStr
+                todayStr,
+                getDownloaderIntradayMaxAgeMs()
               );
               if (fullSession.error || fullSession.candles.length === 0) {
                 results[idx] = {

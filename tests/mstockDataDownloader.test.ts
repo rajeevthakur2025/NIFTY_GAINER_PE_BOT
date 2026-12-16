@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildMStockDataDownloadRequest,
+  getDownloaderIntradayMaxAgeMs,
   MSTOCK_INDEX_BASKETS,
   validateMStockBulkIndexDownloadInput,
   validateMStockDataDownloadInput
@@ -72,6 +73,13 @@ describe('MStock bulk index 1-minute downloader', () => {
     assert.match(String(validateMStockBulkIndexDownloadInput({
       indexKey: 'SENSEX', operation: 'historical', fromDate: '2026-12-15', toDate: '2026-12-16'
     }, latestDate)), /on or before/);
+  });
+
+  it('enforces 120s freshness during market hours and permits today finalized close after 15:32 IST', () => {
+    const liveMarketTs = Date.parse('2026-12-16T11:15:00+05:30');
+    const postCloseTs = Date.parse('2026-12-16T23:00:00+05:30');
+    assert.equal(getDownloaderIntradayMaxAgeMs(liveMarketTs), 120_000);
+    assert.equal(getDownloaderIntradayMaxAgeMs(postCloseTs), 9 * 60 * 60 * 1000);
   });
 });
 

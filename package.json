@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "npm --prefix phased-copy run dev",
     "build": "tsc && vite build",
     "start": "tsx server.ts",
     "lint": "tsc --noEmit",

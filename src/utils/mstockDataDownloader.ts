@@ -4,6 +4,14 @@ import {
   buildMStockTypeBQuoteRequest,
   type MStockTypeBHistoricalInterval
 } from './mstockExchange.ts';
+import { LIVE_CANDLE_MAX_AGE_MS } from '../breakout/liveQuote.ts';
+
+export function getDownloaderIntradayMaxAgeMs(now = Date.now()): number {
+  const ist = new Date(now + 330 * 60 * 1000);
+  const istMinutes = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  // Keep strict 120s live freshness during market hours; allow today's finalized session close after 15:32 IST.
+  return istMinutes >= 15 * 60 + 32 ? 9 * 60 * 60 * 1000 : LIVE_CANDLE_MAX_AGE_MS;
+}
 
 export const MSTOCK_DOWNLOADER_INTERVALS = {
   intraday: [
