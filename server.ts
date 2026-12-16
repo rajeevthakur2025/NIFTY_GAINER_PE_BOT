@@ -3147,7 +3147,7 @@ async function createServer() {
               `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
               buildMStockAuthHeaders(session),
               {
-                exchange: getMStockTypeBExchangeCode('NSE'),
+                exchange: getMStockTypeBHistoricalExchangeName('NSE'),
                 symboltoken: token,
                 interval: 'ONE_DAY',
                 fromdate: `${fromDate} 09:15`,
@@ -3159,7 +3159,7 @@ async function createServer() {
               `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`,
               buildMStockAuthHeaders(session),
               {
-                exchange: getMStockTypeBExchangeCode('NSE'),
+                exchange: getMStockTypeBHistoricalExchangeName('NSE'),
                 symboltoken: token,
                 interval: 'ONE_MINUTE',
                 fromdate: `${marketDate} 09:15`,
@@ -3830,8 +3830,9 @@ async function createServer() {
         if (rawList.length === 0 && !(dateStr === todayStr && interval === 'ONE_MINUTE')) {
           // Send unambiguous YYYY-MM-DD HH:MM FIRST so MStock never confuses DD-MM-YYYY with MM-DD-YYYY
           const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
+          const histExchange = getMStockTypeBHistoricalExchangeName(exchange);
           const histResp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-            exchange: getMStockTypeBExchangeCode(exchange),
+            exchange: histExchange,
             symboltoken: token,
             interval,
             fromdate: interval === 'ONE_DAY' ? `${fromPart} 09:15` : `${dateStr} 09:15`,
@@ -3843,7 +3844,7 @@ async function createServer() {
             rawList = candidate1;
           } else {
             const histResp2 = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange: getMStockTypeBExchangeCode(exchange),
+              exchange: histExchange,
               symboltoken: token,
               interval,
               fromdate: interval === 'ONE_DAY' ? fromDdMmYyyy : ddMmYyyy,
@@ -4595,8 +4596,9 @@ async function createServer() {
         }
         if (rawList.length === 0 && !(dateStr === todayStr && interval === 'ONE_MINUTE')) {
           const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
+          const histExchange = getMStockTypeBHistoricalExchangeName('NSE');
           const histResp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-            exchange: getMStockTypeBExchangeCode('NSE'),
+            exchange: histExchange,
             symboltoken: token,
             interval,
             fromdate: interval === 'ONE_DAY' ? `${fromPart} 09:15` : `${dateStr} 09:15`,
@@ -4608,7 +4610,7 @@ async function createServer() {
             rawList = candidate1;
           } else {
             const histResp2 = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange: getMStockTypeBExchangeCode('NSE'),
+              exchange: histExchange,
               symboltoken: token,
               interval,
               fromdate: interval === 'ONE_DAY' ? fromDdMmYyyy : ddMmYyyy,
@@ -5271,7 +5273,7 @@ async function createServer() {
           } else {
             const histUrl = `${MSTOCK_BASE_URL}/openapi/typeb/instruments/historical`;
             const resp = await httpsJsonRequest('POST', histUrl, buildMStockAuthHeaders(session), {
-              exchange: getMStockTypeBExchangeCode('NSE'),
+              exchange: getMStockTypeBHistoricalExchangeName('NSE'),
               symboltoken: found.token,
               interval: 'ONE_DAY',
               fromdate: `${startDate} 09:15`,
