@@ -20,6 +20,10 @@ config.local.yaml
 *.local.yaml
 .env
 .env.*
+!.env.example
+
+# AI Studio internal metadata
+.aistudio/
 
 # Oracle mTLS wallet files contain private connection credentials
 Wallet_PROD1TRADEBOT/
@@ -34,7 +38,7 @@ logs/
 .logger-config.json
 
 # Data
-data/
+/data/
 *.db
 *.db-wal
 *.db-shm
