@@ -1,12 +1,16 @@
 import { useState } from 'react';
-import { AlertCircle, CheckCircle2, Download, Search, Send, Shield, Table } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Download, Layers, Search, Send, Shield, Table } from 'lucide-react';
 import { getIstDateString, getMStockCandleIstDate } from '../breakout/liveQuote';
-import { MSTOCK_DOWNLOADER_INTERVALS } from '../utils/mstockDataDownloader';
+import {
+  MSTOCK_DOWNLOADER_INTERVALS,
+  MSTOCK_INDEX_BASKETS
+} from '../utils/mstockDataDownloader';
 import { readJsonApiResponse } from '../utils/apiResponse';
 import type {
   MStockDataDownloadExchange,
   MStockDataDownloadOperation,
-  MStockDataDownloadQuoteMode
+  MStockDataDownloadQuoteMode,
+  MStockIndexBasketKey
 } from '../utils/mstockDataDownloader';
 
 interface MStockInstrument {
@@ -46,6 +50,39 @@ interface MStockDataDownloaderTabProps {
   onGoToConfig: () => void;
 }
 
+interface BulkStockCandleResult {
+  symbol: string;
+  scripSymbol: string | null;
+  name: string | null;
+  token: string | null;
+  exchange: 'NSE';
+  status: 'ok' | 'missing_token' | 'no_candles' | 'error';
+  error: string | null;
+  candleCount: number;
+  firstTimestamp: string | null;
+  lastTimestamp: string | null;
+  candles: unknown[];
+}
+
+interface MStockBulkIndexResult {
+  ok: boolean;
+  indexKey?: MStockIndexBasketKey;
+  indexLabel?: string;
+  operation?: 'intraday' | 'historical';
+  interval?: 'ONE_MINUTE';
+  fromDate?: string;
+  toDate?: string;
+  source?: string;
+  requestedAt?: string;
+  instrumentMasterDate?: string | null;
+  symbolsRequested?: number;
+  symbolsSucceeded?: number;
+  symbolsFailed?: number;
+  totalCandles?: number;
+  stocks?: BulkStockCandleResult[];
+  error?: string;
+}
+
 function getProviderRows(result: MStockDownloadResult | null): { kind: 'candles' | 'quotes' | null; rows: any[] } {
   const data = result?.response?.data;
   if (Array.isArray(data?.candles)) return { kind: 'candles', rows: data.candles };
@@ -77,6 +114,7 @@ function downloadText(filename: string, content: string, mimeType: string): void
 
 export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: MStockDataDownloaderTabProps) {
   const today = getIstDateString();
+  const [downloadMode, setDownloadMode] = useState<'single' | 'bulk'>('single');
   const [operation, setOperation] = useState<MStockDataDownloadOperation>('intraday');
   const [exchange, setExchange] = useState<MStockDataDownloadExchange>('NSE');
   const [instrumentQuery, setInstrumentQuery] = useState('');
@@ -91,6 +129,14 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
   const [quoteMode, setQuoteMode] = useState<MStockDataDownloadQuoteMode>('OHLC');
   const [requestLoading, setRequestLoading] = useState(false);
   const [result, setResult] = useState<MStockDownloadResult | null>(null);
+
+  const [bulkIndexKey, setBulkIndexKey] = useState<MStockIndexBasketKey>('NIFTY50');
+  const [bulkOperation, setBulkOperation] = useState<'intraday' | 'historical'>('intraday');
+  const [bulkFromDate, setBulkFromDate] = useState(today);
+  const [bulkToDate, setBulkToDate] = useState(today);
+  const [bulkLoading, setBulkLoading] = useState(false);
+  const [bulkResult, setBulkResult] = useState<MStockBulkIndexResult | null>(null);
+  const [inspectedBulkSymbol, setInspectedBulkSymbol] = useState<string | null>(null);
 
   const searchInstruments = async () => {
     if (!sessionToken || instrumentQuery.trim().length < 2) return;
@@ -152,6 +198,40 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
     }
   };
 
+  const sendBulkIndexRequest = async () => {
+    if (!sessionToken) return;
+    setBulkLoading(true);
+    setBulkResult(null);
+    setInspectedBulkSymbol(null);
+    try {
+      const response = await fetch('/api/mstock/data-downloader/bulk-index', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`
+        },
+        body: JSON.stringify({
+          indexKey: bulkIndexKey,
+          operation: bulkOperation,
+          fromDate: bulkFromDate,
+          toDate: bulkToDate
+        })
+      });
+      const data = await readJsonApiResponse<MStockBulkIndexResult>(response, 'Bulk index 1-minute candle download');
+      setBulkResult(data as MStockBulkIndexResult);
+      const firstOk = Array.isArray(data?.stocks) ? data.stocks.find(s => s.status === 'ok') : null;
+      if (firstOk) setInspectedBulkSymbol(firstOk.symbol);
+    } catch (error: any) {
+      setBulkResult({
+        ok: false,
+        indexKey: bulkIndexKey,
+        error: error?.message || 'The bulk index 1-minute candle download could not be completed.'
+      });
+    } finally {
+      setBulkLoading(false);
+    }
+  };
+
   const providerRows = getProviderRows(result);
   const candleSessionDates = providerRows.kind === 'candles'
     ? Array.from(new Set(providerRows.rows.map(row => getMStockCandleIstDate(Array.isArray(row) ? row[0] : null)).filter((date): date is string => Boolean(date))))
@@ -187,6 +267,56 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
     downloadText(`${symbol}_${operation}_${new Date().toISOString().slice(0, 10)}.csv`, csv, 'text/csv;charset=utf-8');
   };
 
+  const exportBulkJson = () => {
+    if (!bulkResult) return;
+    const key = bulkResult.indexKey || bulkIndexKey;
+    downloadText(`${key}_1m_${bulkOperation}_${new Date().toISOString().replace(/[:.]/g, '-')}.json`, JSON.stringify(bulkResult, null, 2), 'application/json');
+  };
+
+  const exportBulkCsv = () => {
+    if (!bulkResult?.stocks?.length) return;
+    const rows: unknown[][] = [
+      ['Index', 'Symbol', 'ScripSymbol', 'Token', 'Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume']
+    ];
+    for (const stock of bulkResult.stocks) {
+      if (stock.status !== 'ok' || !Array.isArray(stock.candles)) continue;
+      for (const candle of stock.candles) {
+        const vals = Array.isArray(candle) ? candle : [];
+        rows.push([
+          bulkResult.indexKey || bulkIndexKey,
+          stock.symbol,
+          stock.scripSymbol || '',
+          stock.token || '',
+          vals[0] ?? '',
+          vals[1] ?? '',
+          vals[2] ?? '',
+          vals[3] ?? '',
+          vals[4] ?? '',
+          vals[5] ?? ''
+        ]);
+      }
+    }
+    if (rows.length <= 1) return;
+    const csv = rows.map(row => row.map(csvCell).join(',')).join('\r\n');
+    const key = bulkResult.indexKey || bulkIndexKey;
+    downloadText(`${key}_1m_${bulkOperation}_${bulkResult.fromDate || today}_to_${bulkResult.toDate || today}.csv`, csv, 'text/csv;charset=utf-8');
+  };
+
+  const exportSingleBulkStockCsv = (stock: BulkStockCandleResult) => {
+    if (!Array.isArray(stock.candles) || stock.candles.length === 0) return;
+    const rows: unknown[][] = [
+      ['Symbol', 'Token', 'Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume'],
+      ...stock.candles.map(candle => {
+        const vals = Array.isArray(candle) ? candle : [];
+        return [stock.symbol, stock.token || '', vals[0] ?? '', vals[1] ?? '', vals[2] ?? '', vals[3] ?? '', vals[4] ?? '', vals[5] ?? ''];
+      })
+    ];
+    const csv = rows.map(row => row.map(csvCell).join(',')).join('\r\n');
+    downloadText(`${stock.symbol}_1m_${bulkResult?.fromDate || today}.csv`, csv, 'text/csv;charset=utf-8');
+  };
+
+  const inspectedStock = bulkResult?.stocks?.find(s => s.symbol === inspectedBulkSymbol) || null;
+
   return (
     <div className="mx-auto w-full max-w-7xl space-y-5 p-4 sm:p-6">
       <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -218,8 +348,94 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
           <section aria-labelledby="downloader-request-title" className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-4 sm:p-5">
             <div>
               <h3 id="downloader-request-title" className="text-sm font-bold text-white">Request setup</h3>
-              <p className="mt-1 text-xs text-slate-400">Every request is validated on the server against the selected MStock instrument.</p>
+              <p className="mt-1 text-xs text-slate-400">Choose single-instrument query or bulk 1-minute download for all stocks in NIFTY50, BANKNIFTY, or SENSEX.</p>
             </div>
+
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-800 bg-slate-950 p-1">
+              <button
+                type="button"
+                onClick={() => setDownloadMode('single')}
+                className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'single' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+              >
+                Single Instrument
+              </button>
+              <button
+                type="button"
+                onClick={() => setDownloadMode('bulk')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'bulk' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+              >
+                <Layers className="h-3.5 w-3.5" /> Index Basket (1m)
+              </button>
+            </div>
+
+            {downloadMode === 'bulk' ? (
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <span className="block text-xs font-medium text-slate-300">Select index constituent basket</span>
+                  <div className="grid gap-2">
+                    {(Object.values(MSTOCK_INDEX_BASKETS) as Array<typeof MSTOCK_INDEX_BASKETS[MStockIndexBasketKey]>).map(basket => {
+                      const active = bulkIndexKey === basket.key;
+                      return (
+                        <button
+                          key={basket.key}
+                          type="button"
+                          onClick={() => { setBulkIndexKey(basket.key); setBulkResult(null); setInspectedBulkSymbol(null); }}
+                          className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-colors ${active ? 'border-cyan-500/40 bg-cyan-500/10 text-white' : 'border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700'}`}
+                        >
+                          <div>
+                            <div className="text-xs font-bold">{basket.label}</div>
+                            <div className="text-[11px] text-slate-400">{basket.description}</div>
+                          </div>
+                          <span className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-bold text-cyan-300">
+                            {basket.symbols.length} stocks
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <label className="grid gap-1.5 text-xs font-medium text-slate-300">
+                  1-Minute candle source
+                  <select
+                    value={bulkOperation}
+                    onChange={event => { setBulkOperation(event.target.value as 'intraday' | 'historical'); setBulkResult(null); }}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
+                  >
+                    <option value="intraday">Intraday · Today full session (09:15 IST onward)</option>
+                    <option value="historical">Historical · Date range (1-min, up to 31 days)</option>
+                  </select>
+                </label>
+
+                {bulkOperation === 'historical' && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="grid gap-1.5 text-xs font-medium text-slate-300">
+                      From date (IST)
+                      <input type="date" value={bulkFromDate} max={today} onChange={event => setBulkFromDate(event.target.value)} className="min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2 py-2.5 text-xs text-white" />
+                    </label>
+                    <label className="grid gap-1.5 text-xs font-medium text-slate-300">
+                      To date (IST)
+                      <input type="date" value={bulkToDate} max={today} onChange={event => setBulkToDate(event.target.value)} className="min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2 py-2.5 text-xs text-white" />
+                    </label>
+                    <p className="col-span-2 text-[10px] leading-relaxed text-slate-500">Fetches 1-minute NSE equity candles (09:15–15:30 IST) for every {MSTOCK_INDEX_BASKETS[bulkIndexKey].label} constituent. Max 31 calendar days per batch.</p>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={sendBulkIndexRequest}
+                  disabled={bulkLoading || (bulkOperation === 'historical' && (!bulkFromDate || !bulkToDate))}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-cyan-600 px-3 py-2.5 text-sm font-bold text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Download className="h-4 w-4" />
+                  {bulkLoading
+                    ? `Downloading ${MSTOCK_INDEX_BASKETS[bulkIndexKey].symbols.length} stocks…`
+                    : `Download all ${MSTOCK_INDEX_BASKETS[bulkIndexKey].symbols.length} ${MSTOCK_INDEX_BASKETS[bulkIndexKey].label} stocks (1m)`}
+                </button>
+                <p className="text-center text-[10px] text-slate-500">Downloads verified MStock 1-minute candles per constituent; missing symbols remain explicitly marked.</p>
+              </div>
+            ) : (
+              <>
 
             <label className="grid gap-1.5 text-xs font-medium text-slate-300">
               MStock data endpoint
@@ -361,9 +577,123 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
               <Send className="h-4 w-4" /> {requestLoading ? 'Requesting MStock…' : 'Send request to MStock'}
             </button>
             <p className="text-center text-[10px] text-slate-500">This downloads data only; it cannot place or modify a broker order.</p>
+              </>
+            )}
           </section>
 
           <section aria-labelledby="downloader-response-title" className="min-w-0 space-y-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-4 sm:p-5">
+            {downloadMode === 'bulk' ? (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 id="downloader-response-title" className="text-sm font-bold text-white">Bulk Index 1-Minute Candles</h3>
+                    <p className="mt-1 text-xs text-slate-400">All constituent NSE 1-minute OHLCV candles exported together as one CSV or JSON bundle.</p>
+                  </div>
+                  {bulkResult?.ok && (bulkResult.totalCandles || 0) > 0 && (
+                    <div className="flex gap-2">
+                      <button type="button" onClick={exportBulkCsv} className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-600/20 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-600/30"><Table className="h-3.5 w-3.5" /> Export All CSV</button>
+                      <button type="button" onClick={exportBulkJson} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"><Download className="h-3.5 w-3.5" /> JSON</button>
+                    </div>
+                  )}
+                </div>
+
+                {bulkLoading && (
+                  <div role="status" className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-cyan-100">
+                    Fetching MStock 1-minute candles for {MSTOCK_INDEX_BASKETS[bulkIndexKey].symbols.length} {MSTOCK_INDEX_BASKETS[bulkIndexKey].label} underlying stocks…
+                  </div>
+                )}
+
+                {bulkResult && (
+                  <>
+                    <div role={bulkResult.ok ? 'status' : 'alert'} className={`flex items-start gap-2 rounded-lg border p-3 text-xs ${bulkResult.ok ? 'border-emerald-500/20 bg-emerald-500/5 text-emerald-100' : 'border-rose-500/25 bg-rose-500/10 text-rose-100'}`}>
+                      {bulkResult.ok ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" /> : <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />}
+                      <div className="min-w-0">
+                        <strong>{bulkResult.ok ? `${bulkResult.indexLabel} download complete` : `${bulkResult.indexLabel || bulkIndexKey} bulk download failed`}</strong>
+                        <p className="mt-1 break-words">
+                          {bulkResult.error ||
+                            `${bulkResult.symbolsSucceeded ?? 0} of ${bulkResult.symbolsRequested ?? 0} stocks succeeded · ${(bulkResult.totalCandles ?? 0).toLocaleString()} total 1-minute candles · ${bulkResult.fromDate} to ${bulkResult.toDate}`}
+                        </p>
+                      </div>
+                    </div>
+
+                    {Array.isArray(bulkResult.stocks) && bulkResult.stocks.length > 0 && (
+                      <div className="max-h-72 overflow-auto rounded-xl border border-slate-800">
+                        <table className="w-full border-collapse text-left text-xs">
+                          <thead className="sticky top-0 bg-slate-950 text-slate-400">
+                            <tr>
+                              <th className="border-b border-slate-800 px-3 py-2">Symbol</th>
+                              <th className="border-b border-slate-800 px-3 py-2">Token</th>
+                              <th className="border-b border-slate-800 px-3 py-2">Status</th>
+                              <th className="border-b border-slate-800 px-3 py-2 text-right">Candles</th>
+                              <th className="border-b border-slate-800 px-3 py-2">Range</th>
+                              <th className="border-b border-slate-800 px-3 py-2 text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/70 text-slate-200">
+                            {bulkResult.stocks.map(stock => (
+                              <tr key={stock.symbol} className={inspectedBulkSymbol === stock.symbol ? 'bg-cyan-500/10' : 'hover:bg-slate-800/40'}>
+                                <td className="px-3 py-2 font-semibold text-white">{stock.symbol}</td>
+                                <td className="px-3 py-2 font-mono text-[11px] text-slate-400">{stock.token || '—'}</td>
+                                <td className="px-3 py-2">
+                                  {stock.status === 'ok' ? (
+                                    <span className="text-emerald-300">OK</span>
+                                  ) : (
+                                    <span className="text-rose-300" title={stock.error || undefined}>{stock.error || stock.status}</span>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono tabular-nums">{stock.candleCount.toLocaleString()}</td>
+                                <td className="px-3 py-2 font-mono text-[11px] text-slate-400">
+                                  {stock.firstTimestamp && stock.lastTimestamp ? `${stock.firstTimestamp} → ${stock.lastTimestamp}` : '—'}
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  {stock.status === 'ok' && (
+                                    <div className="inline-flex gap-1.5">
+                                      <button type="button" onClick={() => setInspectedBulkSymbol(stock.symbol)} className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700">Preview</button>
+                                      <button type="button" onClick={() => exportSingleBulkStockCsv(stock)} className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-cyan-200 hover:bg-slate-700">CSV</button>
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    {inspectedStock && inspectedStock.candles.length > 0 && (
+                      <div>
+                        <p className="mb-2 text-xs text-slate-300">
+                          Previewing <strong>{inspectedStock.symbol}</strong> ({inspectedStock.candleCount.toLocaleString()} 1-minute candles)
+                        </p>
+                        <div className="max-h-72 overflow-auto rounded-xl border border-slate-800">
+                          <table className="min-w-[680px] w-full border-collapse text-left text-xs">
+                            <thead className="sticky top-0 bg-slate-950 text-slate-400">
+                              <tr>{['Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume'].map(h => <th key={h} className="border-b border-slate-800 px-3 py-2">{h}</th>)}</tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums text-slate-200">
+                              {inspectedStock.candles.slice(0, 500).map((row, idx) => (
+                                <tr key={`${inspectedStock.symbol}-${idx}`}>
+                                  {[0, 1, 2, 3, 4, 5].map(col => <td key={col} className="whitespace-nowrap px-3 py-1.5">{Array.isArray(row) ? String(row[col] ?? '—') : '—'}</td>)}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {!bulkResult && !bulkLoading && (
+                  <div className="flex min-h-64 flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center">
+                    <Layers className="h-8 w-8 text-slate-600" />
+                    <p className="mt-3 text-sm font-semibold text-slate-300">Select NIFTY50, BANKNIFTY, or SENSEX</p>
+                    <p className="mt-1 max-w-sm text-xs text-slate-500">Download 1-minute OHLCV candles for every underlying constituent stock at once and export them in one CSV or JSON file.</p>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 id="downloader-response-title" className="text-sm font-bold text-white">Provider response</h3>
@@ -460,6 +790,8 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                 <p className="mt-3 text-sm font-semibold text-slate-300">No request sent yet</p>
                 <p className="mt-1 max-w-sm text-xs text-slate-500">Search and select an instrument, choose an endpoint and parameters, then send a read-only request to MStock.</p>
               </div>
+            )}
+              </>
             )}
           </section>
         </div>

@@ -71,7 +71,11 @@ import {
 } from './src/utils/nifty50HistoryAudit.ts';
 import {
   buildMStockDataDownloadRequest,
+  MStockBulkIndexDownloadInput,
   MStockDataDownloadInput,
+  MSTOCK_INDEX_BASKETS,
+  MStockIndexBasketKey,
+  validateMStockBulkIndexDownloadInput,
   validateMStockDataDownloadInput
 } from './src/utils/mstockDataDownloader.ts';
 import {
@@ -3832,6 +3836,235 @@ async function createServer() {
         source: 'MSTOCK_TYPEB_REST',
         requestedAt: new Date().toISOString(),
         error: error?.message || 'MStock data request failed.'
+      });
+    }
+  });
+
+  app.post('/api/mstock/data-downloader/bulk-index', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    const session: MStockSession = (req as any).mstockSession;
+    if (session.apiType !== 'typeb' || !session.accessToken) {
+      res.status(503).json({ ok: false, error: 'Bulk index downloader requires an authenticated MStock Type B session.' });
+      return;
+    }
+
+    const todayStr = getIstDateStr();
+    const rawKey = String(req.body?.indexKey || '').trim().toUpperCase() as MStockIndexBasketKey;
+    const input: MStockBulkIndexDownloadInput = {
+      indexKey: rawKey,
+      operation: req.body?.operation,
+      fromDate: req.body?.fromDate,
+      toDate: req.body?.toDate
+    };
+    const validationError = validateMStockBulkIndexDownloadInput(input, todayStr);
+    if (validationError) {
+      res.status(400).json({ ok: false, error: validationError });
+      return;
+    }
+
+    const basket = MSTOCK_INDEX_BASKETS[input.indexKey];
+    try {
+      let records = await getOrFetchScripMaster(session);
+      if (!cachedScripMaster || cachedScripMaster.dateStr !== todayStr) {
+        records = await getOrFetchScripMaster(session, true);
+      }
+
+      type BulkStockResult = {
+        symbol: string;
+        scripSymbol: string | null;
+        name: string | null;
+        token: string | null;
+        exchange: 'NSE';
+        status: 'ok' | 'missing_token' | 'no_candles' | 'error';
+        error: string | null;
+        candleCount: number;
+        firstTimestamp: string | null;
+        lastTimestamp: string | null;
+        candles: unknown[];
+      };
+
+      const symbols = [...basket.symbols];
+      const results: BulkStockResult[] = new Array(symbols.length);
+      let cursor = 0;
+      const concurrency = 4;
+
+      const runWorker = async () => {
+        while (cursor < symbols.length) {
+          const idx = cursor++;
+          const symbol = symbols[idx];
+          const instrument = findNseEquityScripRecord(records, symbol);
+          if (!instrument || !/^\d{1,12}$/.test(instrument.token)) {
+            results[idx] = {
+              symbol,
+              scripSymbol: null,
+              name: null,
+              token: null,
+              exchange: 'NSE',
+              status: 'missing_token',
+              error: `NSE equity token for ${symbol} not found in MStock ScripMaster.`,
+              candleCount: 0,
+              firstTimestamp: null,
+              lastTimestamp: null,
+              candles: []
+            };
+            continue;
+          }
+
+          try {
+            if (input.operation === 'intraday') {
+              const fullSession = await fetchMStockTypeBFullSessionIntradayCandles(
+                session,
+                'NSE',
+                instrument.token,
+                todayStr
+              );
+              if (fullSession.error || fullSession.candles.length === 0) {
+                results[idx] = {
+                  symbol,
+                  scripSymbol: instrument.symbol,
+                  name: instrument.name || null,
+                  token: instrument.token,
+                  exchange: 'NSE',
+                  status: fullSession.error && !fullSession.error.toLowerCase().includes('no ') ? 'error' : 'no_candles',
+                  error: fullSession.error || `No current-date 1-minute candles returned for ${symbol}.`,
+                  candleCount: 0,
+                  firstTimestamp: null,
+                  lastTimestamp: null,
+                  candles: []
+                };
+                continue;
+              }
+
+              const rows = fullSession.candles.map(c => [`${todayStr} ${c.time}`, c.open, c.high, c.low, c.close, c.volume]);
+              results[idx] = {
+                symbol,
+                scripSymbol: instrument.symbol,
+                name: instrument.name || null,
+                token: instrument.token,
+                exchange: 'NSE',
+                status: 'ok',
+                error: null,
+                candleCount: rows.length,
+                firstTimestamp: String(rows[0]?.[0] || ''),
+                lastTimestamp: String(rows[rows.length - 1]?.[0] || ''),
+                candles: rows
+              };
+            } else {
+              const upstreamRequest = buildMStockTypeBHistoricalRequest(
+                'NSE',
+                instrument.token,
+                'ONE_MINUTE',
+                String(input.fromDate),
+                String(input.toDate)
+              );
+              const upstreamResponse = await httpsJsonRequest(
+                upstreamRequest.method,
+                `${MSTOCK_BASE_URL}${upstreamRequest.path}`,
+                buildMStockAuthHeaders(session),
+                upstreamRequest.parameters
+              );
+              if (!upstreamResponse.ok || !isMStockSuccess(upstreamResponse.data)) {
+                results[idx] = {
+                  symbol,
+                  scripSymbol: instrument.symbol,
+                  name: instrument.name || null,
+                  token: instrument.token,
+                  exchange: 'NSE',
+                  status: 'error',
+                  error: String(
+                    upstreamResponse.data?.message ||
+                    upstreamResponse.data?.error ||
+                    `MStock returned HTTP ${upstreamResponse.status}.`
+                  ),
+                  candleCount: 0,
+                  firstTimestamp: null,
+                  lastTimestamp: null,
+                  candles: []
+                };
+                continue;
+              }
+              const rawRows = getMStockCandleRows(upstreamResponse.data);
+              if (rawRows.length === 0) {
+                results[idx] = {
+                  symbol,
+                  scripSymbol: instrument.symbol,
+                  name: instrument.name || null,
+                  token: instrument.token,
+                  exchange: 'NSE',
+                  status: 'no_candles',
+                  error: `MStock returned 0 historical 1-minute candles for ${symbol}.`,
+                  candleCount: 0,
+                  firstTimestamp: null,
+                  lastTimestamp: null,
+                  candles: []
+                };
+                continue;
+              }
+              results[idx] = {
+                symbol,
+                scripSymbol: instrument.symbol,
+                name: instrument.name || null,
+                token: instrument.token,
+                exchange: 'NSE',
+                status: 'ok',
+                error: null,
+                candleCount: rawRows.length,
+                firstTimestamp: String((rawRows[0] as any)?.[0] || ''),
+                lastTimestamp: String((rawRows[rawRows.length - 1] as any)?.[0] || ''),
+                candles: rawRows
+              };
+            }
+          } catch (err: any) {
+            results[idx] = {
+              symbol,
+              scripSymbol: instrument.symbol,
+              name: instrument.name || null,
+              token: instrument.token,
+              exchange: 'NSE',
+              status: 'error',
+              error: err?.message || `Failed to download 1-minute candles for ${symbol}.`,
+              candleCount: 0,
+              firstTimestamp: null,
+              lastTimestamp: null,
+              candles: []
+            };
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, symbols.length) }, () => runWorker()));
+
+      const symbolsSucceeded = results.filter(r => r.status === 'ok').length;
+      const totalCandles = results.reduce((sum, r) => sum + r.candleCount, 0);
+      res.json({
+        ok: symbolsSucceeded > 0,
+        indexKey: basket.key,
+        indexLabel: basket.label,
+        operation: input.operation,
+        interval: 'ONE_MINUTE',
+        fromDate: input.operation === 'historical' ? input.fromDate : todayStr,
+        toDate: input.operation === 'historical' ? input.toDate : todayStr,
+        source: input.operation === 'intraday'
+          ? 'MSTOCK_TYPEB_FULL_SESSION_INTRADAY'
+          : 'MSTOCK_TYPEB_HISTORICAL_ONE_MINUTE',
+        requestedAt: new Date().toISOString(),
+        instrumentMasterDate: cachedScripMaster?.dateStr || null,
+        symbolsRequested: results.length,
+        symbolsSucceeded,
+        symbolsFailed: results.length - symbolsSucceeded,
+        totalCandles,
+        stocks: results,
+        ...(symbolsSucceeded === 0
+          ? { error: `No 1-minute candles were returned for any constituent in ${basket.label}.` }
+          : {})
+      });
+    } catch (error: any) {
+      res.status(502).json({
+        ok: false,
+        indexKey: basket.key,
+        operation: input.operation,
+        source: 'MSTOCK_TYPEB_REST',
+        requestedAt: new Date().toISOString(),
+        error: error?.message || `Bulk ${basket.label} 1-minute candle download failed.`
       });
     }
   });

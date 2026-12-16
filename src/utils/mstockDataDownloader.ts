@@ -112,3 +112,99 @@ export function buildMStockDataDownloadRequest(
   if (input.quoteMode !== 'LTP' && input.quoteMode !== 'OHLC') throw new Error('Unsupported MStock quote mode.');
   return buildMStockTypeBQuoteRequest(input.quoteMode, input.exchange, [input.instrumentToken]);
 }
+
+export const NIFTY_50_CONSTITUENTS: readonly string[] = [
+  'RELIANCE', 'TCS', 'HDFCBANK', 'ICICIBANK', 'HINDUNILVR', 'INFY', 'ITC', 'SBIN',
+  'BHARTIARTL', 'KOTAKBANK', 'LT', 'AXISBANK', 'BAJFINANCE', 'ASIANPAINT', 'MARUTI',
+  'SUNPHARMA', 'TITAN', 'ULTRACEMCO', 'NESTLEIND', 'WIPRO', 'POWERGRID', 'NTPC',
+  'TECHM', 'TATAMOTORS', 'BAJAJFINSV', 'HCLTECH', 'ADANIENT', 'ADANIPORTS',
+  'COALINDIA', 'GRASIM', 'JSWSTEEL', 'HINDALCO', 'INDUSINDBK', 'CIPLA', 'DRREDDY',
+  'EICHERMOT', 'BRITANNIA', 'APOLLOHOSP', 'DIVISLAB', 'HDFCLIFE', 'SBILIFE',
+  'HEROMOTOCO', 'BPCL', 'ONGC', 'TATASTEEL', 'BAJAJ-AUTO', 'M&M', 'TRENT',
+  'SHRIRAMFIN', 'BEL'
+];
+
+export const BANKNIFTY_CONSTITUENTS: readonly string[] = [
+  'HDFCBANK', 'ICICIBANK', 'SBIN', 'KOTAKBANK', 'AXISBANK', 'INDUSINDBK',
+  'BANKBARODA', 'PNB', 'CANBK', 'AUBANK', 'FEDERALBNK', 'IDFCFIRSTB'
+];
+
+export const SENSEX_30_CONSTITUENTS: readonly string[] = [
+  'RELIANCE', 'HDFCBANK', 'BHARTIARTL', 'TCS', 'ICICIBANK', 'SBIN', 'INFY',
+  'BAJFINANCE', 'HINDUNILVR', 'ITC', 'LT', 'HCLTECH', 'KOTAKBANK', 'SUNPHARMA',
+  'M&M', 'MARUTI', 'AXISBANK', 'TITAN', 'ULTRACEMCO', 'NTPC', 'TATASTEEL',
+  'BAJAJFINSV', 'POWERGRID', 'ADANIPORTS', 'BEL', 'ASIANPAINT', 'TECHM',
+  'TRENT', 'ETERNAL', 'INDIGO'
+];
+
+export type MStockIndexBasketKey = 'NIFTY50' | 'BANKNIFTY' | 'SENSEX';
+
+export interface MStockIndexBasketDefinition {
+  key: MStockIndexBasketKey;
+  label: string;
+  description: string;
+  exchange: 'NSE';
+  symbols: readonly string[];
+}
+
+export const MSTOCK_INDEX_BASKETS: Record<MStockIndexBasketKey, MStockIndexBasketDefinition> = {
+  NIFTY50: {
+    key: 'NIFTY50',
+    label: 'NIFTY 50',
+    description: 'All 50 Nifty underlying equities (NSE)',
+    exchange: 'NSE',
+    symbols: NIFTY_50_CONSTITUENTS
+  },
+  BANKNIFTY: {
+    key: 'BANKNIFTY',
+    label: 'BANKNIFTY',
+    description: '12 Nifty Bank underlying banking equities (NSE)',
+    exchange: 'NSE',
+    symbols: BANKNIFTY_CONSTITUENTS
+  },
+  SENSEX: {
+    key: 'SENSEX',
+    label: 'SENSEX 30',
+    description: '30 BSE Sensex constituent equities (NSE ScripMaster)',
+    exchange: 'NSE',
+    symbols: SENSEX_30_CONSTITUENTS
+  }
+};
+
+export interface MStockBulkIndexDownloadInput {
+  indexKey: MStockIndexBasketKey;
+  operation: 'intraday' | 'historical';
+  fromDate?: string;
+  toDate?: string;
+}
+
+export function validateMStockBulkIndexDownloadInput(
+  input: unknown,
+  latestAllowedDate: string
+): string | null {
+  if (!input || typeof input !== 'object') return 'A bulk index download request is required.';
+  const request = input as Partial<MStockBulkIndexDownloadInput>;
+  const indexKey = String(request.indexKey || '').toUpperCase();
+  if (indexKey !== 'NIFTY50' && indexKey !== 'BANKNIFTY' && indexKey !== 'SENSEX') {
+    return 'Choose NIFTY50, BANKNIFTY, or SENSEX.';
+  }
+  if (request.operation !== 'intraday' && request.operation !== 'historical') {
+    return 'Choose intraday (today) or historical (date range) for 1-minute candle download.';
+  }
+  if (request.operation === 'intraday') return null;
+
+  const fromDate = String(request.fromDate || '');
+  const toDate = String(request.toDate || '');
+  if (!isValidDate(fromDate) || !isValidDate(toDate)) {
+    return 'Enter valid historical start and end dates in YYYY-MM-DD format.';
+  }
+  if (fromDate > toDate) return 'Historical start date must not be later than the end date.';
+  if (!isValidDate(latestAllowedDate) || toDate > latestAllowedDate) {
+    return `Historical dates must be on or before ${latestAllowedDate}.`;
+  }
+  const rangeDays = getInclusiveDateRangeDays(fromDate, toDate);
+  if (rangeDays > 31) {
+    return 'Limit bulk 1-minute historical downloads to 31 calendar days or fewer.';
+  }
+  return null;
+}

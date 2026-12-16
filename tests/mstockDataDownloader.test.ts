@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildMStockDataDownloadRequest,
+  MSTOCK_INDEX_BASKETS,
+  validateMStockBulkIndexDownloadInput,
   validateMStockDataDownloadInput
 } from '../src/utils/mstockDataDownloader.ts';
 
@@ -39,6 +41,37 @@ describe('MStock data downloader request validation', () => {
     assert.match(String(validateMStockDataDownloadInput({
       operation: 'quote', exchange: 'NSE', instrumentToken: '3045', quoteMode: 'FULL'
     }, latestDate)), /LTP or OHLC/);
+  });
+});
+
+describe('MStock bulk index 1-minute downloader', () => {
+  it('defines distinct constituent lists for NIFTY50 (50), BANKNIFTY (12), and SENSEX (30)', () => {
+    assert.equal(new Set(MSTOCK_INDEX_BASKETS.NIFTY50.symbols).size, 50);
+    assert.equal(new Set(MSTOCK_INDEX_BASKETS.BANKNIFTY.symbols).size, 12);
+    assert.equal(new Set(MSTOCK_INDEX_BASKETS.SENSEX.symbols).size, 30);
+    assert.ok(MSTOCK_INDEX_BASKETS.BANKNIFTY.symbols.includes('HDFCBANK'));
+    assert.ok(MSTOCK_INDEX_BASKETS.SENSEX.symbols.includes('ETERNAL'));
+  });
+
+  it('validates index selection, intraday/historical modes, and 31-day date caps', () => {
+    assert.equal(validateMStockBulkIndexDownloadInput({
+      indexKey: 'NIFTY50', operation: 'intraday'
+    }, latestDate), null);
+    assert.equal(validateMStockBulkIndexDownloadInput({
+      indexKey: 'BANKNIFTY', operation: 'historical', fromDate: '2026-12-01', toDate: latestDate
+    }, latestDate), null);
+    assert.equal(validateMStockBulkIndexDownloadInput({
+      indexKey: 'SENSEX', operation: 'historical', fromDate: '2026-12-10', toDate: latestDate
+    }, latestDate), null);
+    assert.match(String(validateMStockBulkIndexDownloadInput({
+      indexKey: 'FINNIFTY', operation: 'intraday'
+    }, latestDate)), /NIFTY50, BANKNIFTY, or SENSEX/);
+    assert.match(String(validateMStockBulkIndexDownloadInput({
+      indexKey: 'NIFTY50', operation: 'historical', fromDate: '2026-11-01', toDate: latestDate
+    }, latestDate)), /31 calendar days/);
+    assert.match(String(validateMStockBulkIndexDownloadInput({
+      indexKey: 'SENSEX', operation: 'historical', fromDate: '2026-12-15', toDate: '2026-12-16'
+    }, latestDate)), /on or before/);
   });
 });
 
