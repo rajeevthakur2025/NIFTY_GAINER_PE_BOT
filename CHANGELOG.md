@@ -1,5 +1,11 @@
 # Changelog
 
+## [2026-12-17] - Environment-Only MStock Login
+### Changed
+- Removed the MStock credential, access-token, and OTP entry UI and stopped the header button from opening a dialog; it now starts login using server `.env` values.
+- Removed direct-token and manual OTP verification routes. Automatic login uses `MSTOCK_TOTP_SECRET` and does not create an unauthenticated pending session when OTP is unavailable.
+- Cleared old browser-stored MStock credentials and updated the setup guide for the header-based login flow.
+
 ## [2026-12-15] - Oracle TLS and mTLS Connection Test
 ### Added
 - Added TLS and wallet-based mTLS choices to the Oracle connection smoke test. The server reads wallet location/password only from `.env`, validates required mTLS configuration, and never receives the wallet password from the browser.

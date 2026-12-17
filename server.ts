@@ -4,7 +4,7 @@ import fs from 'fs';
 import https from 'https';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { appLogger } from './logger';
+import { appLogger, sanitizeForLog } from './logger';
 import { NIFTY_500_UNIVERSE } from './src/breakout/nifty500Universe.ts';
 import {
   readCachedCandles,
@@ -71,10 +71,16 @@ import {
 } from './src/utils/nifty50HistoryAudit.ts';
 import {
   buildMStockDataDownloadRequest,
+  findMStockIndexInstrument,
+  getMStockBulkPersistenceStatus,
+  getMStockBulkPersistenceTable,
   getDownloaderIntradayMaxAgeMs,
+  normalizeMStockBulkCandleRow,
+  retryMStockRateLimitedRequest,
   MStockBulkIndexDownloadInput,
   MStockDataDownloadInput,
   MSTOCK_INDEX_BASKETS,
+  MSTOCK_INDEX_INSTRUMENTS,
   MStockIndexBasketKey,
   validateMStockBulkIndexDownloadInput,
   validateMStockDataDownloadInput
@@ -120,6 +126,23 @@ if (fs.existsSync(envPath)) {
 }
 
 appLogger.reloadFromEnv();
+
+function logOciPersistenceToTerminal(
+  action: string,
+  details: Record<string, unknown>,
+  level: 'INFO' | 'WARN' | 'ERROR'
+) {
+  const entry = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    level,
+    category: 'OCI_PERSISTENCE',
+    action,
+    details: sanitizeForLog(details)
+  });
+  if (level === 'ERROR') console.error(entry);
+  else if (level === 'WARN') console.warn(entry);
+  else console.info(entry);
+}
 
 const MSTOCK_BASE_URL = 'https://api.mstock.trade';
 const MSTOCK_WEBSOCKET_URL = 'wss://ws.mstock.trade';
@@ -203,7 +226,7 @@ function httpsJsonRequest(
   headers: Record<string, string>,
   bodyObj?: unknown,
   allowLiveTrading = false
-): Promise<{ status: number; ok: boolean; data: any }> {
+): Promise<{ status: number; ok: boolean; data: any; retryAfter?: string }> {
   const parsed = allowLiveTrading
     ? assertLiveTradingMStockUrl(targetUrl, method)
     : method !== 'DELETE'
@@ -241,6 +264,7 @@ function httpsJsonRequest(
             parsedJson = { raw };
           }
           const ok = status >= 200 && status < 300;
+          const retryAfterHeader = res.headers['retry-after'];
           appLogger.log(
             'MSTOCK_API',
             `${method} ${parsed.pathname}`,
@@ -257,7 +281,8 @@ function httpsJsonRequest(
           resolve({
             status,
             ok,
-            data: parsedJson
+            data: parsedJson,
+            retryAfter: Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader
           });
         });
       }
@@ -1404,23 +1429,6 @@ async function createServer() {
       );
     });
     next();
-  });
-
-  // Configurable application logger endpoints (save space on C: drive by moving logs elsewhere)
-  app.get('/api/logger/config', (_req: Request, res: Response) => {
-    res.json({ ok: true, ...appLogger.getConfig() });
-  });
-
-  app.post('/api/logger/config', (req: Request, res: Response) => {
-    const requestedPath = typeof req.body?.logFilePath === 'string' ? req.body.logFilePath : '';
-    const maxFileSizeMb =
-      req.body?.maxFileSizeMb !== undefined ? Number(req.body.maxFileSizeMb) : undefined;
-    const updated = appLogger.setConfig(requestedPath, maxFileSizeMb);
-    if (updated.ok === false) {
-      res.status(400).json({ ok: false, error: updated.error });
-      return;
-    }
-    res.json({ ok: true, ...updated.config });
   });
 
   // Frontend user/app action logging endpoint (backtests, matrix sweeps, paper trades, config edits)
@@ -2741,62 +2749,23 @@ async function createServer() {
     });
   });
 
-  // Connect directly with an already-issued MStock daily access token
-  app.post('/api/mstock/session-token', (req: Request, res: Response) => {
-    const env = getServerEnvCreds();
-    const apiKey = normalizeToken(req.body?.apiKey) || env.apiKey;
-    const accessToken = normalizeToken(req.body?.accessToken);
-    const clientCode = normalizeToken(req.body?.clientCode) || env.clientCode || 'LIVE_USER';
-    const apiType = req.body?.apiType === 'typea' ? 'typea' : 'typeb';
-
-    if (!apiKey || !accessToken) {
-      res.status(400).json({ ok: false, error: 'Both MStock API Key and Access Token are required.' });
-      return;
-    }
-
-    const sessionId = crypto.randomBytes(32).toString('hex');
-    const newSession: MStockSession = {
-      sessionId,
-      apiKey,
-      clientCode,
-      password: '',
-      totpSecret: '',
-      apiType,
-      accessToken,
-      pendingRequestToken: null,
-      authenticated: true,
-      createdAt: Date.now()
-    };
-    sessions.set(sessionId, newSession);
-    attachLivePeTradesToSession(newSession);
-    void getOrFetchScripMaster(newSession).catch(() => {});
-
-    res.json({
-      ok: true,
-      authenticated: true,
-      readOnlyMode: !LIVE_TRADING_ENABLED,
-      liveTradingEnabled: LIVE_TRADING_ENABLED,
-      sessionToken: sessionId,
-      clientCodeMasked: maskClientCode(clientCode),
-      apiType
-    });
-  });
-
-  // Step 1: Real MStock Login (+ automatic TOTP verification if TOTP secret or 6-digit code provided)
-  app.post('/api/mstock/login', async (req: Request, res: Response) => {
+  // Authenticate exclusively with server-side environment credentials.
+  app.post('/api/mstock/login', async (_req: Request, res: Response) => {
     try {
       const env = getServerEnvCreds();
-      const apiKey = normalizeToken(req.body?.apiKey) || env.apiKey;
-      const clientCode = normalizeToken(req.body?.clientCode) || env.clientCode;
-      const password = normalizeToken(req.body?.password) || env.password;
-      const totpSecret = normalizeToken(req.body?.totpSecret) || env.totpSecret;
-      const totpCodeInput = normalizeToken(req.body?.totpCode);
-      const apiType = req.body?.apiType === 'typea' ? 'typea' : req.body?.apiType === 'typeb' ? 'typeb' : env.apiType;
+      const { apiKey, clientCode, password, totpSecret, apiType } = env;
 
       if (!apiKey || !clientCode || !password) {
         res.status(400).json({
           ok: false,
-          error: 'Missing MStock API Key, Client Code, or Password. Set them in .env or enter them in the form.'
+          error: 'Missing MStock API Key, Client Code, or Password. Set them in the server .env.'
+        });
+        return;
+      }
+      if (apiType === 'typeb' && !totpSecret) {
+        res.status(400).json({
+          ok: false,
+          error: 'Set MSTOCK_TOTP_SECRET in the server .env for automatic Type B login.'
         });
         return;
       }
@@ -2825,7 +2794,7 @@ async function createServer() {
           ? JSON.stringify({
               clientcode: clientCode,
               password,
-              totp: totpCodeInput || '',
+              totp: totpSecret ? generateTotpCode(totpSecret) : '',
               state: ''
             })
           : new URLSearchParams({ username: clientCode, password }).toString();
@@ -2908,8 +2877,8 @@ async function createServer() {
         return;
       }
 
-      // Attempt automatic TOTP verification if TOTP secret or manual 6-digit TOTP code is available
-      const resolvedTotp = totpCodeInput || (totpSecret ? generateTotpCode(totpSecret) : null);
+      // Complete Type B login with the server-configured TOTP secret; no interactive OTP fallback is available.
+      const resolvedTotp = totpSecret ? generateTotpCode(totpSecret) : null;
       if (resolvedTotp) {
         const totpUrl =
           apiType === 'typeb'
@@ -2978,152 +2947,23 @@ async function createServer() {
           return;
         }
 
-        // Fall through to manual OTP prompt if TOTP failed or MStock requires SMS/email OTP
-        res.status(200).json({
-          ok: true,
-          authenticated: false,
-          requiresOtp: true,
-          sessionToken: sessionId,
-          message:
-            verifyJson?.message ||
-            'Login succeeded. Enter the 6-digit OTP sent to your registered mobile/email or current TOTP to complete session.',
-          clientCodeMasked: maskClientCode(clientCode),
-          apiType
+        sessions.delete(sessionId);
+        res.status(401).json({
+          ok: false,
+          error: formatMStockError(verifyJson, 'Automatic MStock TOTP verification failed. Check MSTOCK_TOTP_SECRET in the server .env.')
         });
         return;
       }
 
-      res.json({
-        ok: true,
-        authenticated: false,
-        requiresOtp: true,
-        sessionToken: sessionId,
-        message: 'Credentials accepted. Enter your MStock OTP or TOTP code to activate live candles.',
-        clientCodeMasked: maskClientCode(clientCode),
-        apiType
+      sessions.delete(sessionId);
+      res.status(400).json({
+        ok: false,
+        error: 'MStock requires an OTP to complete login. Configure MSTOCK_TOTP_SECRET in the server .env for automatic authentication.'
       });
     } catch (err: any) {
       res.status(502).json({
         ok: false,
         error: `Failed to reach api.mstock.trade: ${err?.message || 'Network error'}`
-      });
-    }
-  });
-
-  // Step 2: Verify OTP or TOTP on pending session
-  app.post('/api/mstock/verify-otp', async (req: Request, res: Response) => {
-    try {
-      const session = extractSession(req);
-      if (!session) {
-        res.status(401).json({ ok: false, error: 'Pending session expired or not found.' });
-        return;
-      }
-
-      const otpCode = normalizeToken(req.body?.otpCode);
-      const mode = req.body?.mode === 'totp' ? 'totp' : 'otp';
-      if (!otpCode) {
-        res.status(400).json({ ok: false, error: 'Please enter the 6-digit OTP or TOTP code.' });
-        return;
-      }
-
-      let endpoint =
-        session.apiType === 'typeb'
-          ? `${MSTOCK_BASE_URL}/openapi/typeb/session/token`
-          : `${MSTOCK_BASE_URL}/openapi/typea/session/token`;
-
-      let headers: Record<string, string> = {
-        'X-Mirae-Version': '1',
-        'X-PrivateKey': session.apiKey,
-        'Content-Type': 'application/x-www-form-urlencoded'
-      };
-
-      let body: string;
-      if (mode === 'totp') {
-        endpoint =
-          session.apiType === 'typeb'
-            ? `${MSTOCK_BASE_URL}/openapi/typeb/session/verifytotp`
-            : `${MSTOCK_BASE_URL}/openapi/typea/session/verifytotp`;
-        headers['Content-Type'] = 'application/json';
-        body = JSON.stringify(
-          session.apiType === 'typeb'
-            ? {
-                api_key: session.apiKey,
-                refreshToken: session.pendingRequestToken || undefined,
-                totp: otpCode
-              }
-            : {
-                api_key: session.apiKey,
-                user_id: session.clientCode,
-                totp: otpCode,
-                refreshToken: session.pendingRequestToken || undefined
-              }
-        );
-      } else if (session.apiType === 'typeb') {
-        headers['Content-Type'] = 'application/json';
-        body = JSON.stringify({
-          refreshToken: session.pendingRequestToken || undefined,
-          otp: otpCode
-        });
-      } else {
-        const checksum = crypto
-          .createHash('sha256')
-          .update(`${session.apiKey}${otpCode}${session.apiKey}`)
-          .digest('hex');
-        body = new URLSearchParams({
-          api_key: session.apiKey,
-          request_token: otpCode,
-          checksum
-        }).toString();
-      }
-
-      assertReadOnlyMStockUrl(endpoint);
-      const otpStartedAt = Date.now();
-      const resp = await fetch(endpoint, { method: 'POST', headers, body });
-      const json: any = await resp.json().catch(() => ({}));
-      appLogger.log(
-        'MSTOCK_API',
-        `POST ${new URL(endpoint).pathname}`,
-        {
-          apiType: session.apiType,
-          mode,
-          clientCodeMasked: maskClientCode(session.clientCode),
-          httpStatus: resp.status,
-          durationMs: Date.now() - otpStartedAt,
-          response: json
-        },
-        resp.ok ? 'INFO' : 'WARN'
-      );
-      const verifyFalse =
-        json?.status === false || json?.status === 'false' || json?.status === 'error';
-      const token = json?.data?.jwtToken || json?.data?.access_token || null;
-
-      if (!resp.ok || verifyFalse || !token) {
-        res.status(resp.ok ? 401 : resp.status || 401).json({
-          ok: false,
-          error: formatMStockError(json, `OTP/TOTP verification rejected by MStock (HTTP ${resp.status}).`),
-          mstockDetails: json
-        });
-        return;
-      }
-
-      session.accessToken = token;
-      session.authenticated = true;
-      attachLivePeTradesToSession(session);
-      void getOrFetchScripMaster(session).catch(() => {});
-
-      res.json({
-        ok: true,
-        authenticated: true,
-        readOnlyMode: !LIVE_TRADING_ENABLED,
-        liveTradingEnabled: LIVE_TRADING_ENABLED,
-        sessionToken: session.sessionId,
-        clientCodeMasked: maskClientCode(session.clientCode),
-        apiType: session.apiType
-      });
-    } catch (err: any) {
-      res.status(502).json({
-        ok: false,
-        error: `MStock verification failed: ${err?.message || 'Network error'}`
       });
     }
   });
@@ -3650,15 +3490,20 @@ async function createServer() {
     const session: MStockSession = (req as any).mstockSession;
     const exchange = String(req.query.exchange || '').trim().toUpperCase();
     const query = String(req.query.query || '').trim().toUpperCase();
+    const indexKey = String(req.query.indexKey || '').trim().toUpperCase();
     if (session.apiType !== 'typeb' || !session.accessToken) {
       res.status(503).json({ ok: false, error: 'The data downloader requires an authenticated MStock Type B session.' });
       return;
     }
-    if (exchange !== 'NSE' && exchange !== 'NFO') {
+    if (indexKey && !Object.hasOwn(MSTOCK_INDEX_INSTRUMENTS, indexKey)) {
+      res.status(400).json({ ok: false, error: 'Choose NIFTY50 or BANKNIFTY as the index instrument.' });
+      return;
+    }
+    if (!indexKey && exchange !== 'NSE' && exchange !== 'NFO') {
       res.status(400).json({ ok: false, error: 'Choose NSE or NFO as the exchange.' });
       return;
     }
-    if (query.length < 2 || query.length > 40 || !/^[A-Z0-9& ._-]+$/.test(query)) {
+    if (!indexKey && (query.length < 2 || query.length > 40 || !/^[A-Z0-9& ._-]+$/.test(query))) {
       res.status(400).json({ ok: false, error: 'Enter 2–40 letters, numbers, spaces, or symbol characters to search the instrument master.' });
       return;
     }
@@ -3667,6 +3512,26 @@ async function createServer() {
       let records = await getOrFetchScripMaster(session);
       if (!cachedScripMaster || cachedScripMaster.dateStr !== getIstDateStr()) {
         records = await getOrFetchScripMaster(session, true);
+      }
+      if (indexKey) {
+        const instrument = findMStockIndexInstrument(records, indexKey);
+        if (!instrument) {
+          res.status(404).json({
+            ok: false,
+            error: `The ${MSTOCK_INDEX_INSTRUMENTS[indexKey as keyof typeof MSTOCK_INDEX_INSTRUMENTS].label} cash index was not found in the current NSE MStock ScripMaster.`
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          source: 'MSTOCK_TYPEB_SCRIPMASTER',
+          indexKey,
+          instrumentMasterDate: cachedScripMaster?.dateStr || null,
+          instrumentMasterFetchedAt: cachedScripMaster ? new Date(cachedScripMaster.fetchedAt).toISOString() : null,
+          resultsCount: 1,
+          instruments: [instrument]
+        });
+        return;
       }
       const matches = records
         .filter(record => {
@@ -3875,6 +3740,7 @@ async function createServer() {
     const input: MStockBulkIndexDownloadInput = {
       indexKey: rawKey,
       operation: req.body?.operation,
+      interval: req.body?.interval,
       fromDate: req.body?.fromDate,
       toDate: req.body?.toDate
     };
@@ -3908,7 +3774,7 @@ async function createServer() {
       const symbols = [...basket.symbols];
       const results: BulkStockResult[] = new Array(symbols.length);
       let cursor = 0;
-      const concurrency = 4;
+      const concurrency = input.operation === 'historical' ? 1 : 4;
 
       const runWorker = async () => {
         while (cursor < symbols.length) {
@@ -3976,16 +3842,16 @@ async function createServer() {
               const upstreamRequest = buildMStockTypeBHistoricalRequest(
                 'NSE',
                 instrument.token,
-                'ONE_MINUTE',
+                input.interval || 'ONE_MINUTE',
                 String(input.fromDate),
                 String(input.toDate)
               );
-              const upstreamResponse = await httpsJsonRequest(
+              const upstreamResponse = await retryMStockRateLimitedRequest(() => httpsJsonRequest(
                 upstreamRequest.method,
                 `${MSTOCK_BASE_URL}${upstreamRequest.path}`,
                 buildMStockAuthHeaders(session),
                 upstreamRequest.parameters
-              );
+              ));
               if (!upstreamResponse.ok || !isMStockSuccess(upstreamResponse.data)) {
                 results[idx] = {
                   symbol,
@@ -3994,11 +3860,13 @@ async function createServer() {
                   token: instrument.token,
                   exchange: 'NSE',
                   status: 'error',
-                  error: String(
-                    upstreamResponse.data?.message ||
-                    upstreamResponse.data?.error ||
-                    `MStock returned HTTP ${upstreamResponse.status}.`
-                  ),
+                  error: upstreamResponse.status === 429
+                    ? 'MStock rate limit persisted after automatic retries (HTTP 429). Please try this symbol again later.'
+                    : String(
+                      upstreamResponse.data?.message ||
+                      upstreamResponse.data?.error ||
+                      `MStock returned HTTP ${upstreamResponse.status}.`
+                    ),
                   candleCount: 0,
                   firstTimestamp: null,
                   lastTimestamp: null,
@@ -4008,6 +3876,7 @@ async function createServer() {
               }
               const rawRows = getMStockCandleRows(upstreamResponse.data);
               if (rawRows.length === 0) {
+                const dataLabel = input.interval === 'ONE_DAY' ? 'daily OHLC' : 'historical 1-minute';
                 results[idx] = {
                   symbol,
                   scripSymbol: instrument.symbol,
@@ -4015,7 +3884,7 @@ async function createServer() {
                   token: instrument.token,
                   exchange: 'NSE',
                   status: 'no_candles',
-                  error: `MStock returned 0 historical 1-minute candles for ${symbol}.`,
+                  error: `MStock returned 0 ${dataLabel} rows for ${symbol}.`,
                   candleCount: 0,
                   firstTimestamp: null,
                   lastTimestamp: null,
@@ -4023,6 +3892,7 @@ async function createServer() {
                 };
                 continue;
               }
+              const rows = rawRows.map(row => normalizeMStockBulkCandleRow(row, input.interval || 'ONE_MINUTE'));
               results[idx] = {
                 symbol,
                 scripSymbol: instrument.symbol,
@@ -4031,10 +3901,10 @@ async function createServer() {
                 exchange: 'NSE',
                 status: 'ok',
                 error: null,
-                candleCount: rawRows.length,
-                firstTimestamp: String((rawRows[0] as any)?.[0] || ''),
-                lastTimestamp: String((rawRows[rawRows.length - 1] as any)?.[0] || ''),
-                candles: rawRows
+                candleCount: rows.length,
+                firstTimestamp: String((rows[0] as any)?.[0] || ''),
+                lastTimestamp: String((rows[rows.length - 1] as any)?.[0] || ''),
+                candles: rows
               };
             }
           } catch (err: any) {
@@ -4045,7 +3915,7 @@ async function createServer() {
               token: instrument.token,
               exchange: 'NSE',
               status: 'error',
-              error: err?.message || `Failed to download 1-minute candles for ${symbol}.`,
+              error: err?.message || `Failed to download constituent data for ${symbol}.`,
               candleCount: 0,
               firstTimestamp: null,
               lastTimestamp: null,
@@ -4064,12 +3934,14 @@ async function createServer() {
         indexKey: basket.key,
         indexLabel: basket.label,
         operation: input.operation,
-        interval: 'ONE_MINUTE',
+        interval: input.operation === 'intraday' ? 'ONE_MINUTE' : input.interval || 'ONE_MINUTE',
         fromDate: input.operation === 'historical' ? input.fromDate : todayStr,
         toDate: input.operation === 'historical' ? input.toDate : todayStr,
         source: input.operation === 'intraday'
           ? 'MSTOCK_TYPEB_FULL_SESSION_INTRADAY'
-          : 'MSTOCK_TYPEB_HISTORICAL_ONE_MINUTE',
+          : input.interval === 'ONE_DAY'
+            ? 'MSTOCK_TYPEB_HISTORICAL_ONE_DAY'
+            : 'MSTOCK_TYPEB_HISTORICAL_ONE_MINUTE',
         requestedAt: new Date().toISOString(),
         instrumentMasterDate: cachedScripMaster?.dateStr || null,
         symbolsRequested: results.length,
@@ -4078,7 +3950,7 @@ async function createServer() {
         totalCandles,
         stocks: results,
         ...(symbolsSucceeded === 0
-          ? { error: `No 1-minute candles were returned for any constituent in ${basket.label}.` }
+          ? { error: `No constituent data was returned for any symbol in ${basket.label}.` }
           : {})
       });
     } catch (error: any) {
@@ -4088,22 +3960,30 @@ async function createServer() {
         operation: input.operation,
         source: 'MSTOCK_TYPEB_REST',
         requestedAt: new Date().toISOString(),
-        error: error?.message || `Bulk ${basket.label} 1-minute candle download failed.`
+        error: error?.message || `Bulk ${basket.label} constituent download failed.`
       });
     }
   });
 
   app.post('/api/mstock/data-downloader/persist', requireAuthenticatedSession, async (req: Request, res: Response) => {
     if (!isOracleConfigured()) {
+      const error = 'OCI Autonomous Database is not configured. Set ORACLE_DB_USER, ORACLE_DB_PASSWORD, and ORACLE_DB_DSN in .env.';
+      appLogger.log('OCI_PERSISTENCE', 'MSTOCK_BULK_PERSISTENCE_NOT_CONFIGURED', { indexKey: req.body?.indexKey, error }, 'ERROR');
+      logOciPersistenceToTerminal('MSTOCK_BULK_PERSISTENCE_NOT_CONFIGURED', { indexKey: req.body?.indexKey, error }, 'ERROR');
       res.status(503).json({
         ok: false,
-        error: 'OCI Autonomous Database is not configured. Set ORACLE_DB_USER, ORACLE_DB_PASSWORD, and ORACLE_DB_DSN in .env.'
+        error
       });
       return;
     }
 
     try {
       const { stocks, indexKey, source, operation } = req.body;
+      const interval = req.body?.interval === undefined ? 'ONE_MINUTE' : req.body.interval;
+      if ((interval !== 'ONE_MINUTE' && interval !== 'ONE_DAY') || (operation === 'intraday' && interval !== 'ONE_MINUTE')) {
+        res.status(400).json({ ok: false, error: 'Choose a supported bulk candle interval.' });
+        return;
+      }
       if (!Array.isArray(stocks) || stocks.length === 0) {
         res.status(400).json({ ok: false, error: 'No stock candle data provided for persistence.' });
         return;
@@ -4113,53 +3993,140 @@ async function createServer() {
       await oracleDb.ensureRawTables();
 
       const startedAtUtc = new Date().toISOString();
-      const batchId = `BULK_${String(indexKey || 'INDEX')}_${Date.now()}`;
-      let candlesWritten = 0;
+      const batchKey = String(indexKey || 'INDEX').toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 12) || 'INDEX';
+      const batchId = `BULK_${batchKey}_${crypto.randomBytes(16).toString('hex')}`;
+      const targetTable = getMStockBulkPersistenceTable(interval);
+      let rowsAffected = 0;
       let symbolsStored = 0;
       const errors: string[] = [];
 
       for (const stock of stocks) {
         if (stock.status !== 'ok' || !Array.isArray(stock.candles) || stock.candles.length === 0) continue;
         try {
-          const dbRes = await oracleDb.upsertRawCandles({
-            exchange: stock.exchange || 'NSE',
-            token: String(stock.token || '0'),
-            tradingSymbol: stock.scripSymbol || `${stock.symbol}-EQ`,
-            underlyingSymbol: stock.symbol,
-            timeframe: '1M',
-            dataSource: source || 'MSTOCK_DOWNLOADER',
-            candles: stock.candles,
-            lotSize: stock.lotSize || 1,
-            batchId
-          });
-          candlesWritten += dbRes.candlesWritten;
-          symbolsStored++;
+          const written = interval === 'ONE_DAY'
+            ? (await oracleDb.upsertRawOhlc({
+              exchange: stock.exchange || 'NSE',
+              token: String(stock.token || '0'),
+              tradingSymbol: stock.scripSymbol || `${stock.symbol}-EQ`,
+              underlyingSymbol: stock.symbol,
+              dataSource: source || 'MSTOCK_DOWNLOADER',
+              rows: stock.candles,
+              lotSize: stock.lotSize || 1,
+              batchId
+            })).rowsWritten
+            : (await oracleDb.upsertRawCandles({
+              exchange: stock.exchange || 'NSE',
+              token: String(stock.token || '0'),
+              tradingSymbol: stock.scripSymbol || `${stock.symbol}-EQ`,
+              underlyingSymbol: stock.symbol,
+              timeframe: '1M',
+              dataSource: source || 'MSTOCK_DOWNLOADER',
+              candles: stock.candles,
+              lotSize: stock.lotSize || 1,
+              batchId
+            })).candlesWritten;
+          rowsAffected += written;
+          if (written > 0) symbolsStored++;
         } catch (err: any) {
-          errors.push(`${stock.symbol}: ${err?.message || 'OCI raw candle ingestion failed'}`);
+          errors.push(`${stock.symbol}: ${err?.message || `OCI ${targetTable} ingestion failed`}`);
         }
       }
 
-      await oracleDb.recordRawIngestionRun({
-        tradeDate: getIstDateStr(),
-        dataSource: source || 'MSTOCK_DOWNLOADER',
-        runType: operation === 'historical' ? 'BULK_HIST_PERSIST' : 'BULK_INTRA_PERSIST',
-        targetTable: 'RAW_MSTOCK_CANDLES',
-        status: errors.length > 0 && candlesWritten === 0 ? 'FAILED' : errors.length > 0 ? 'PARTIAL' : 'SUCCESS',
-        instrumentsCount: symbolsStored,
-        rowsWritten: candlesWritten,
-        startedAtUtc,
-        details: { batchId, indexKey, symbolsStored, errorSample: errors.slice(0, 10) }
-      });
+      let rowsVerified = 0;
+      let schemaName: string | null = null;
+      try {
+        const verification = await oracleDb.verifyRawBatch(targetTable, batchId);
+        rowsVerified = verification.rows;
+        schemaName = verification.schemaName;
+      } catch (err: any) {
+        errors.push(`Batch verification: ${err?.message || 'OCI could not verify the persisted rows.'}`);
+      }
+
+      const status = getMStockBulkPersistenceStatus(rowsAffected, rowsVerified, errors.length);
+      const ok = status === 'SUCCESS';
+      const errorMessage = ok
+        ? undefined
+        : status === 'FAILED'
+          ? `No OCI rows were confirmed for batch ${batchId} in ${schemaName || 'the configured OCI schema'}.${rowsAffected > 0 ? ` Oracle reported ${rowsAffected} affected rows, but the batch query found ${rowsVerified}.` : ' No valid rows were written for this request.'}${errors.length ? ` ${errors.slice(0, 5).join('; ')}` : ''}`
+          : `Partial OCI persistence: ${rowsVerified} of ${rowsAffected} affected rows were confirmed for batch ${batchId} in ${schemaName || 'the configured OCI schema'}.${errors.length ? ` ${errors.slice(0, 5).join('; ')}` : ''}`;
+
+      let auditError: string | null = null;
+      try {
+        await oracleDb.recordRawIngestionRun({
+          tradeDate: getIstDateStr(),
+          dataSource: source || 'MSTOCK_DOWNLOADER',
+          runType: operation === 'intraday' ? 'BULK_INTRA_PERSIST' : interval === 'ONE_DAY' ? 'BULK_DAILY_OHLC_PERSIST' : 'BULK_HIST_PERSIST',
+          targetTable,
+          status,
+          instrumentsCount: symbolsStored,
+          rowsWritten: rowsVerified,
+          startedAtUtc,
+          details: {
+            batchId,
+            indexKey,
+            interval,
+            symbolsStored,
+            rowsAffected,
+            rowsVerified,
+            schemaName,
+            errorSample: errors.slice(0, 10)
+          }
+        });
+      } catch (err: any) {
+        auditError = err?.message || 'OCI ingestion audit record could not be saved.';
+      }
+
+      appLogger.log('OCI_PERSISTENCE', 'MSTOCK_BULK_PERSISTENCE_RESULT', {
+        indexKey,
+        interval,
+        targetTable,
+        batchId,
+        status,
+        symbolsStored,
+        rowsAffected,
+        rowsVerified,
+        schemaName,
+        errors: errors.slice(0, 10),
+        auditError
+      }, ok ? 'INFO' : 'ERROR');
+      logOciPersistenceToTerminal('MSTOCK_BULK_PERSISTENCE_RESULT', {
+        indexKey,
+        interval,
+        targetTable,
+        batchId,
+        status,
+        symbolsStored,
+        rowsAffected,
+        rowsVerified,
+        schemaName,
+        errors: errors.slice(0, 10),
+        auditError
+      }, status === 'FAILED' ? 'ERROR' : status === 'PARTIAL' ? 'WARN' : 'INFO');
 
       res.json({
-        ok: true,
-        targetTable: 'RAW_MSTOCK_CANDLES',
+        ok,
+        status,
+        targetTable,
         batchId,
         symbolsStored,
-        candlesWritten,
-        errors
+        rowsAffected,
+        rowsWritten: rowsVerified,
+        schemaName,
+        errors,
+        ...(errorMessage ? { error: errorMessage } : {}),
+        ...(auditError ? { auditError } : {})
       });
     } catch (err: any) {
+      appLogger.log('OCI_PERSISTENCE', 'MSTOCK_BULK_PERSISTENCE_FAILED', {
+        indexKey: req.body?.indexKey,
+        interval: req.body?.interval,
+        error: err?.message || 'OCI raw persistence failed.'
+      }, 'ERROR');
+      logOciPersistenceToTerminal('MSTOCK_BULK_PERSISTENCE_FAILED', {
+        indexKey: req.body?.indexKey,
+        interval: req.body?.interval,
+        error: err?.message || 'OCI raw persistence failed.'
+      }, 'ERROR');
       res.status(500).json({ ok: false, error: err?.message || 'OCI raw persistence failed.' });
     }
   });
@@ -4283,6 +4250,136 @@ async function createServer() {
       });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'Single instrument OCI persistence failed.' });
+    }
+  });
+
+  // POST /api/oci/candles/ingest-daily - Ingest daily OHLC data into candles table
+  // Supports two input formats:
+  // 1. CSV format: { rows: [{ symbol, token?, timestamp (DD-MM-YYYY HH:MM or ISO), open, high, low, close, volume }] }
+  // 2. MStock API response format: { symbol, token?, candles: [[timestamp, open, high, low, close, volume], ...] }
+  // Maps symbols to instrument_id via instruments table
+  app.post('/api/oci/candles/ingest-daily', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    if (!process.env.ORACLE_DB_DSN) {
+      res.status(503).json({ ok: false, error: 'OCI not configured.' });
+      return;
+    }
+    const session: MStockSession = (req as any).mstockSession;
+    if (session.apiType !== 'typeb' || !session.accessToken) {
+      res.status(503).json({ ok: false, error: 'Requires MStock Type B session.' });
+      return;
+    }
+
+    const exchange = String(req.body?.exchange || 'NSE').toUpperCase();
+    let rows: Array<{
+      symbol: string;
+      token?: string;
+      timestamp: string;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+    }> = [];
+
+    // Format 1: CSV-style rows array
+    if (Array.isArray(req.body?.rows)) {
+      rows = req.body.rows;
+    }
+    // Format 2: MStock API response - candles array per symbol
+    else if (req.body?.candles && typeof req.body.candles === 'object') {
+      const symbol = String(req.body.symbol || '').toUpperCase();
+      const token = String(req.body.token || '');
+      if (!symbol) {
+        res.status(400).json({ ok: false, error: 'symbol required when using MStock candles format' });
+        return;
+      }
+      const candleArrays = req.body.candles as any[];
+      if (!Array.isArray(candleArrays)) {
+        res.status(400).json({ ok: false, error: 'candles must be an array of [timestamp, open, high, low, close, volume]' });
+        return;
+      }
+      rows = candleArrays.map(c => ({
+        symbol,
+        token,
+        timestamp: c[0],
+        open: Number(c[1]),
+        high: Number(c[2]),
+        low: Number(c[3]),
+        close: Number(c[4]),
+        volume: Number(c[5] || 0)
+      }));
+    } else {
+      res.status(400).json({ ok: false, error: 'Provide either "rows" array (CSV format) or "candles" array (MStock format) with "symbol"' });
+      return;
+    }
+
+    if (!rows.length) {
+      res.status(400).json({ ok: false, error: 'No valid rows to ingest' });
+      return;
+    }
+
+    try {
+      const oracleDb = getOracleLakehouseDb();
+
+      // Build symbol -> instrument_id map from instruments table
+      const symbols = [...new Set(rows.map(r => r.symbol.toUpperCase()))];
+      const placeholders = symbols.map((_, i) => `:s${i}`).join(',');
+      const symbolBinds: Record<string, any> = {};
+      symbols.forEach((s, i) => { symbolBinds[`s${i}`] = s; });
+
+      const instrumentMap = new Map<string, number>();
+      await oracleDb.withConnection(async conn => {
+        const sql = `SELECT instrument_id, symbol FROM instruments WHERE exchange = :exch AND symbol IN (${placeholders})`;
+        const result = await conn.execute(sql, { exch: exchange, ...symbolBinds }, { outFormat: oracleDb.oracledb.OUT_FORMAT_OBJECT });
+        (result.rows as any[]).forEach(r => instrumentMap.set(String(r.SYMBOL).toUpperCase(), Number(r.INSTRUMENT_ID)));
+      });
+
+      const missingSymbols = symbols.filter(s => !instrumentMap.has(s.toUpperCase()));
+      if (missingSymbols.length > 0) {
+        res.status(400).json({ ok: false, error: `Symbols not found in instruments table: ${missingSymbols.join(', ')}. Run /api/oci/instruments/refresh first.` });
+        return;
+      }
+
+      // Parse timestamps - support MStock ISO format and CSV DD-MM-YYYY HH:MM format
+      function parseTimestamp(ts: string): Date {
+        // MStock format: "2026-12-01T09:15:00+05:30" or "2026-12-01T09:15:00Z"
+        if (ts.includes('T') || ts.includes('Z') || (ts.match(/-/g) || []).length === 2 && ts.includes(':')) {
+          return new Date(ts);
+        }
+        // CSV format: "01-12-2026 09:15" or "01-12-2026"
+        const parts = ts.split(' ');
+        const datePart = parts[0];
+        const timePart = parts[1] || '09:15';
+        const [dd, mm, yyyy] = datePart.split('-').map(Number);
+        const [hh, min] = timePart.split(':').map(Number);
+        return new Date(yyyy, mm - 1, dd, hh || 9, min || 15);
+      }
+
+      // Prepare candle inputs
+      const candleInputs = rows.map(r => {
+        const instId = instrumentMap.get(r.symbol.toUpperCase())!;
+        const ts = parseTimestamp(r.timestamp);
+        return {
+          instrumentId: instId,
+          timeframe: '1d' as const,
+          openPrice: r.open,
+          highPrice: r.high,
+          lowPrice: r.low,
+          closePrice: r.close,
+          volume: r.volume,
+          vwap: undefined,
+          oi: undefined,
+          oiChange: undefined,
+          timestamp: ts,
+          isComplete: true,
+          source: 'CSV_IMPORT'
+        };
+      });
+
+      const upserted = await oracleDb.upsertCandlesNew(candleInputs);
+      res.json({ ok: true, upserted, processed: rows.length, exchange });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to ingest daily candles.' });
     }
   });
 
@@ -6171,15 +6268,12 @@ async function createServer() {
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
     startLivePeTradeMonitor();
-    const loggerCfg = appLogger.getConfig();
     appLogger.log('SYSTEM', 'SERVER_STARTED', {
       port,
-      logFilePath: loggerCfg.logFilePath,
-      maxFileSizeMb: loggerCfg.maxFileSizeMb,
       liveTradingEnabled: LIVE_TRADING_ENABLED,
       genericOrderRoutesBlocked: true
     });
-    console.log(`Server listening on http://0.0.0.0:${port} (MStock live strategy orders ${LIVE_TRADING_ENABLED ? 'opt-in enabled' : 'disabled'}, logs: ${loggerCfg.logFilePath})`);
+    console.log(`Server listening on http://0.0.0.0:${port} (MStock live strategy orders ${LIVE_TRADING_ENABLED ? 'opt-in enabled' : 'disabled'})`);
   });
 }
 

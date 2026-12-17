@@ -10,15 +10,6 @@ export interface LogEntry {
   details?: unknown;
 }
 
-export interface LoggerConfigSnapshot {
-  logFilePath: string;
-  maxFileSizeMb: number;
-  currentFileSizeBytes: number;
-  envConfigured: boolean;
-  platform: NodeJS.Platform;
-}
-
-const CONFIG_PERSIST_PATH = path.resolve(process.cwd(), '.logger-config.json');
 const DEFAULT_LOG_FILE = path.resolve(process.cwd(), 'logs', 'mstock-app.log');
 const ALLOWED_EXTENSIONS = new Set(['.log', '.txt', '.jsonl', '.ndjson']);
 const SENSITIVE_KEY_RE =
@@ -130,7 +121,6 @@ export function validateAndResolveLogPath(rawInput: string): { ok: true; resolve
 class AppLogger {
   private logFilePath: string = DEFAULT_LOG_FILE;
   private maxFileSizeMb: number = 10;
-  private envConfigured = false;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor() {
@@ -142,49 +132,16 @@ class AppLogger {
   }
 
   private initConfig() {
-    const envMax = Number(
-      process.env.APP_LOG_MAX_MB ||
-        process.env.LOG_MAX_SIZE_MB ||
-        process.env.LOG_MAX_MB ||
-        process.env.VITE_APP_LOG_MAX_MB ||
-        ''
-    );
-    if (Number.isFinite(envMax) && envMax >= 1 && envMax <= 500) {
-      this.maxFileSizeMb = Math.round(envMax);
-    }
+    const envMax = Number(process.env.APP_LOG_MAX_MB || '');
+    this.maxFileSizeMb = Number.isFinite(envMax) && envMax >= 1 && envMax <= 500 ? Math.round(envMax) : 10;
 
-    const envPath =
-      process.env.APP_LOG_PATH ||
-      process.env.LOG_FILE_PATH ||
-      process.env.LOG_PATH ||
-      process.env.LOG_DIR ||
-      process.env.VITE_APP_LOG_PATH ||
-      '';
+    const envPath = process.env.APP_LOG_PATH || '';
+    this.logFilePath = DEFAULT_LOG_FILE;
 
     if (envPath.trim()) {
       const check = validateAndResolveLogPath(envPath);
       if (check.ok && this.ensureDirWritable(check.resolvedPath)) {
         this.logFilePath = check.resolvedPath;
-        this.envConfigured = true;
-        return;
-      }
-    }
-
-    if (fs.existsSync(CONFIG_PERSIST_PATH)) {
-      try {
-        const saved = JSON.parse(fs.readFileSync(CONFIG_PERSIST_PATH, 'utf-8'));
-        if (typeof saved?.maxFileSizeMb === 'number' && saved.maxFileSizeMb >= 1 && saved.maxFileSizeMb <= 500) {
-          this.maxFileSizeMb = Math.round(saved.maxFileSizeMb);
-        }
-        if (typeof saved?.logFilePath === 'string') {
-          const check = validateAndResolveLogPath(saved.logFilePath);
-          if (check.ok && this.ensureDirWritable(check.resolvedPath)) {
-            this.logFilePath = check.resolvedPath;
-            return;
-          }
-        }
-      } catch {
-        // Ignore malformed persisted config and use default
       }
     }
 
@@ -248,65 +205,6 @@ class AppLogger {
       });
   }
 
-  public setConfig(newPathInput: string, maxFileSizeMb?: number): { ok: true; config: LoggerConfigSnapshot } | { ok: false; error: string } {
-    const check = validateAndResolveLogPath(newPathInput);
-    if (check.ok === false) {
-      return { ok: false, error: check.error };
-    }
-
-    if (!this.ensureDirWritable(check.resolvedPath)) {
-      return {
-        ok: false,
-        error: `Directory for "${check.resolvedPath}" is not writable or does not exist on this host.`
-      };
-    }
-
-    const oldPath = this.logFilePath;
-    const nextMax =
-      typeof maxFileSizeMb === 'number' && Number.isFinite(maxFileSizeMb)
-        ? Math.min(500, Math.max(1, Math.round(maxFileSizeMb)))
-        : this.maxFileSizeMb;
-
-    this.logFilePath = check.resolvedPath;
-    this.maxFileSizeMb = nextMax;
-
-    try {
-      fs.writeFileSync(
-        CONFIG_PERSIST_PATH,
-        JSON.stringify({ logFilePath: this.logFilePath, maxFileSizeMb: this.maxFileSizeMb }, null, 2),
-        'utf-8'
-      );
-    } catch {
-      // Non-fatal if config file cannot persist
-    }
-
-    this.log('CONFIG', 'LOG_PATH_UPDATED', {
-      previousLogFilePath: oldPath,
-      newLogFilePath: this.logFilePath,
-      maxFileSizeMb: this.maxFileSizeMb
-    });
-
-    return { ok: true, config: this.getConfig() };
-  }
-
-  public getConfig(): LoggerConfigSnapshot {
-    let currentFileSizeBytes = 0;
-    try {
-      if (fs.existsSync(this.logFilePath)) {
-        currentFileSizeBytes = fs.statSync(this.logFilePath).size;
-      }
-    } catch {
-      currentFileSizeBytes = 0;
-    }
-
-    return {
-      logFilePath: this.logFilePath,
-      maxFileSizeMb: this.maxFileSizeMb,
-      currentFileSizeBytes,
-      envConfigured: this.envConfigured,
-      platform: process.platform
-    };
-  }
 }
 
 export const appLogger = new AppLogger();

@@ -32,9 +32,9 @@ import {
   Percent,
   PieChart,
   Grid,
-  HardDrive,
   TrendingUp,
-  Database
+  Database,
+  Code
 } from 'lucide-react';
 import janHistoricalData from '../backtest_jan_full.json';
 import HistoricMatrixTab from './components/HistoricMatrixTab';
@@ -42,8 +42,8 @@ import LivePaperMonitorTab from './components/LivePaperMonitorTab';
 import BreakoutScannerTab from './components/BreakoutScannerTab';
 import MarketDatabaseTab from './components/MarketDatabaseTab';
 import MStockDataDownloaderTab from './components/MStockDataDownloaderTab';
+import ApiTesterTab from './components/ApiTesterTab';
 import StockShortBacktestTab from './components/StockShortBacktestTab';
-import MStockConnectPanel from './components/MStockConnectPanel';
 import EntryTimeWindowFields from './components/EntryTimeWindowFields';
 import { logAppAction } from './utils/appLogger';
 import {
@@ -236,7 +236,7 @@ const historicalGains: Record<string, number> = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'replay' | 'verification' | 'live' | 'database' | 'downloader' | 'config' | 'guide'>('runner');
+  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'replay' | 'verification' | 'live' | 'database' | 'downloader' | 'apiTester' | 'config' | 'guide'>('runner');
   const [hasUnresolvedPositions, setHasUnresolvedPositions] = useState(() => localStorage.getItem('mstock_unresolved_positions') === 'true');
 
   useEffect(() => {
@@ -320,60 +320,11 @@ export default function App() {
     setTimeout(() => setStrategySaveMessage(null), 4000);
   };
 
-  // Configurable Server Log File Location (save space on C: drive)
-  const [logFilePathInput, setLogFilePathInput] = useState('');
-  const [logMaxSizeMb, setLogMaxSizeMb] = useState(10);
-  const [activeLogFilePath, setActiveLogFilePath] = useState('');
-  const [logFileSizeBytes, setLogFileSizeBytes] = useState(0);
-  const [logPlatform, setLogPlatform] = useState('linux');
-  const [logEnvConfigured, setLogEnvConfigured] = useState(false);
-  const [logSaveStatus, setLogSaveStatus] = useState<{ ok: boolean; msg: string } | null>(null);
-
-  const loadLoggerConfig = () => {
-    fetch('/api/logger/config')
-      .then(r => r.json())
-      .then(cfg => {
-        if (cfg?.ok) {
-          setLogFilePathInput(cfg.logFilePath || '');
-          setActiveLogFilePath(cfg.logFilePath || '');
-          setLogMaxSizeMb(cfg.maxFileSizeMb || 10);
-          setLogFileSizeBytes(cfg.currentFileSizeBytes || 0);
-          setLogPlatform(cfg.platform || 'linux');
-          setLogEnvConfigured(Boolean(cfg.envConfigured));
-        }
-      })
-      .catch(() => {});
-  };
-
-  const saveLoggerConfig = async () => {
-    setLogSaveStatus(null);
-    try {
-      const resp = await fetch('/api/logger/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          logFilePath: logFilePathInput.trim(),
-          maxFileSizeMb: logMaxSizeMb
-        })
-      });
-      const json = await resp.json();
-      if (!resp.ok || !json.ok) {
-        setLogSaveStatus({ ok: false, msg: json.error || 'Could not update log file location.' });
-        return;
-      }
-      setActiveLogFilePath(json.logFilePath);
-      setLogFilePathInput(json.logFilePath);
-      setLogMaxSizeMb(json.maxFileSizeMb);
-      setLogFileSizeBytes(json.currentFileSizeBytes || 0);
-      setLogSaveStatus({ ok: true, msg: `Logs now writing to: ${json.logFilePath}` });
-    } catch (err: any) {
-      setLogSaveStatus({ ok: false, msg: err?.message || 'Network error saving log config.' });
-    }
-  };
-
   // Server-managed MStock live session (Bearer token kept in React memory only)
   const [liveSessionToken, setLiveSessionToken] = useState<string | null>(null);
   const [serverEnvConfigured, setServerEnvConfigured] = useState(false);
+  const [mstockLoginLoading, setMstockLoginLoading] = useState(false);
+  const [mstockLoginError, setMstockLoginError] = useState<string | null>(null);
   const [liveScripMasterLots, setLiveScripMasterLots] = useState<Record<string, number>>({});
   const [scripMasterMeta, setScripMasterMeta] = useState<{ dateStr: string | null; isToday: boolean; source: string }>({
     dateStr: null,
@@ -381,26 +332,47 @@ export default function App() {
     source: 'NONE'
   });
 
-  // Configuration state for custom date testing
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('mstock_api_key') || '');
-  const [clientCode, setClientCode] = useState(() => localStorage.getItem('mstock_client_code') || '');
-  const [password, setPassword] = useState(() => localStorage.getItem('mstock_password') || '');
-  const [totpSecret, setTotpSecret] = useState(() => localStorage.getItem('mstock_totp_secret') || '');
+  const [clientCode, setClientCode] = useState('');
 
   useEffect(() => {
-    loadLoggerConfig();
+    ['mstock_api_key', 'mstock_client_code', 'mstock_password', 'mstock_totp_secret'].forEach(key => localStorage.removeItem(key));
     fetch('/api/mstock/status')
       .then(r => r.json())
       .then(data => {
-        if (data?.ok && data.envConfigured) {
-          setServerEnvConfigured(true);
-          if (!clientCode && data.envClientCodeMasked) {
-            setClientCode(data.envClientCodeMasked);
-          }
+        if (data?.ok) {
+          setServerEnvConfigured(Boolean(data.envConfigured));
+          setClientCode(data.sessionClientCodeMasked || data.envClientCodeMasked || '');
         }
       })
       .catch(() => {});
   }, []);
+
+  const connectMStockFromEnv = async () => {
+    if (liveSessionToken || mstockLoginLoading) return;
+    setMstockLoginLoading(true);
+    setMstockLoginError(null);
+    try {
+      const response = await fetch('/api/mstock/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const data = await response.json();
+      if (!response.ok || !data?.ok) {
+        throw new Error(data?.error || 'MStock login failed. Check the server .env configuration.');
+      }
+      if (!data.authenticated || !data.sessionToken) {
+        throw new Error(data.message || 'MStock did not complete environment-based authentication. Check MSTOCK_TOTP_SECRET in the server .env.');
+      }
+      setLiveSessionToken(data.sessionToken);
+      setClientCode(data.clientCodeMasked || '');
+      setServerEnvConfigured(true);
+    } catch (error: unknown) {
+      setMstockLoginError(error instanceof Error ? error.message : 'Unable to connect to MStock using server .env values.');
+    } finally {
+      setMstockLoginLoading(false);
+    }
+  };
 
   // Sync constituent NFO lot sizes from today's MStock ScripMaster (live when connected, or latest daily disk snapshot)
   useEffect(() => {
@@ -516,14 +488,6 @@ export default function App() {
     }
     return () => clearInterval(interval);
   }, [isPlaying, selectedTrade, simulationResult]);
-
-  const saveCredentials = () => {
-    localStorage.setItem('mstock_api_key', apiKey);
-    localStorage.setItem('mstock_client_code', clientCode);
-    localStorage.setItem('mstock_password', password);
-    localStorage.setItem('mstock_totp_secret', totpSecret);
-    alert("MStock API credentials successfully saved and activated! You can now run backtests across any date range.");
-  };
 
   const getTradeActiveMetrics = (t: Trade, mode: 'custom' | '15m' | '30m' | '45m') => {
     if (mode === '15m') return { exitPrice: t.exit_0930_price, pnl: t.exit_0930_pnl, exitTime: t.exit_0930_time || '09:30:00', duration: t.exit_0930_duration_minutes || 14 };
@@ -1008,21 +972,28 @@ export default function App() {
           <div>
             <h1 className="text-lg font-bold tracking-tight text-white flex items-center gap-2">
               Nifty Top Gainer PE Bot
-              {isLiveConfigured ? (
-                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center gap-1.5 shadow-sm">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                  MStock API Session ({clientCode || 'Connected'})
-                </span>
-              ) : (
-                <button
-                  onClick={() => setActiveTab('config')}
-                  className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 transition cursor-pointer"
-                >
-                  {serverEnvConfigured ? 'Env Ready · Connect MStock' : 'Offline · Connect MStock'}
-                </button>
-              )}
+              <button
+                onClick={connectMStockFromEnv}
+                disabled={mstockLoginLoading}
+                title={mstockLoginError || 'Connect using MStock credentials from the server .env'}
+                className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border transition cursor-pointer disabled:opacity-70 ${
+                  isLiveConfigured
+                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/20'
+                    : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border-amber-500/30'
+                }`}
+              >
+                {mstockLoginLoading ? 'Connecting MStock…' : isLiveConfigured ? (
+                  <span className="flex items-center gap-1.5 shadow-sm">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                    MStock API Session ({clientCode || 'Connected'})
+                  </span>
+                ) : (
+                  serverEnvConfigured ? 'Env Configured · Connect MStock' : 'Connect MStock'
+                )}
+              </button>
             </h1>
             <p className="text-xs text-slate-400">Nifty 50 Opening Ranker & Historical Candle Replay</p>
+            {mstockLoginError && <p role="alert" className="mt-1 max-w-xl text-[11px] text-rose-300">{mstockLoginError}</p>}
           </div>
         </div>
 
@@ -1159,6 +1130,18 @@ export default function App() {
           >
             <Download className="w-4 h-4 text-cyan-400" />
             <span>Data Downloader</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('apiTester')}
+            aria-current={activeTab === 'apiTester' ? 'page' : undefined}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'apiTester'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <Code className="w-4 h-4 text-cyan-400" />
+            <span>API Tester</span>
           </button>
           <button
             onClick={() => setActiveTab('config')}
@@ -2319,7 +2302,6 @@ export default function App() {
                   setLiveSessionToken(token);
                   if (maskedClient) setClientCode(maskedClient);
                 }}
-                onGoToConfig={() => setActiveTab('config')}
                 onUnresolvedPositionsChange={setHasUnresolvedPositions}
                 waitMinutes={waitMinutes}
                 openingDropThresholdPct={openingDropThresholdPct}
@@ -2332,92 +2314,6 @@ export default function App() {
           {/* Configuration Tab */}
           {activeTab === 'config' && (
             <div className="max-w-3xl mx-auto space-y-6">
-              <div className="bg-slate-900/80 p-6 rounded-3xl border border-slate-800 space-y-2">
-                <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                  <Settings className="w-6 h-6 text-emerald-400" />
-                  MStock connection
-                </h2>
-                <p className="text-sm text-slate-400">
-                  Connect for market data across the app using server <code className="text-cyan-300">.env</code> credentials, credentials + OTP/TOTP, or a daily access token. Live orders are separately gated in Live Monitor.
-                </p>
-              </div>
-
-              <MStockConnectPanel
-                sessionToken={liveSessionToken}
-                onSessionTokenChange={(token, maskedClient) => {
-                  setLiveSessionToken(token);
-                  if (maskedClient) setClientCode(maskedClient);
-                }}
-              />
-
-              {/* Application Log Storage Location Configuration */}
-              <div className="bg-slate-900/90 p-6 md:p-8 rounded-3xl border border-slate-800 space-y-5 shadow-xl">
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between border-b border-slate-800 pb-4 gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-cyan-500/20 to-indigo-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
-                      <HardDrive className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <h3 className="text-lg font-bold text-white">Application logs</h3>
-                      <p className="text-xs text-slate-400">
-                        Stores app actions and market/backtest activity with sensitive credentials redacted. Choose a file path and size limit.
-                      </p>
-                    </div>
-                  </div>
-                  <span className="text-xs font-mono px-3 py-1 rounded-full bg-slate-950 border border-slate-800 text-slate-300 self-start sm:self-auto">
-                    {(logFileSizeBytes / 1024).toFixed(1)} KB / {logMaxSizeMb} MB max
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <div className="md:col-span-2 space-y-1.5">
-                    <label className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                      Log file path · <span className="text-cyan-300 font-mono normal-case">APP_LOG_PATH</span> ({logPlatform === 'win32' ? 'e.g. D:\\MStockLogs\\mstock-app.log' : 'e.g. /tmp/mstock-logs/mstock-app.log'})
-                    </label>
-                    <input
-                      type="text"
-                      value={logFilePathInput}
-                      onChange={(e) => setLogFilePathInput(e.target.value)}
-                      placeholder={logPlatform === 'win32' ? 'D:\\MStockLogs\\mstock-app.log' : '/tmp/mstock-logs/mstock-app.log'}
-                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                      Maximum size (MB) · <span className="text-cyan-300 font-mono normal-case">APP_LOG_MAX_MB</span>
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={500}
-                      value={logMaxSizeMb}
-                      onChange={(e) => setLogMaxSizeMb(Math.min(500, Math.max(1, Number(e.target.value) || 10)))}
-                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-sm text-slate-200 font-mono"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2 border-t border-slate-800">
-                  <div className="text-xs space-y-0.5">
-                    <div className="text-slate-400 font-mono">
-                      Active log file: <strong className="text-cyan-300">{activeLogFilePath || 'Loading...'}</strong>
-                      {logEnvConfigured && <span className="ml-2 text-emerald-400">(from .env)</span>}
-                    </div>
-                    {logSaveStatus && (
-                      <div className={logSaveStatus.ok ? 'text-emerald-400 font-medium' : 'text-rose-400 font-medium'}>
-                        {logSaveStatus.msg}
-                      </div>
-                    )}
-                  </div>
-                  <button
-                    onClick={saveLoggerConfig}
-                    className="px-5 py-2.5 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold rounded-xl text-xs transition whitespace-nowrap"
-                  >
-                    Save log settings
-                  </button>
-                </div>
-              </div>
-
               {/* Strategy Rules & Gainer Ranking Configuration */}
               <div className="bg-slate-900/90 p-6 md:p-8 rounded-3xl border border-slate-800 space-y-6 shadow-xl">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between border-b border-slate-800 pb-4 gap-3">
@@ -2987,7 +2883,7 @@ export default function App() {
                 <div className="space-y-3">
                   <h3 id="guide-live" className="font-bold text-white text-base border-b border-slate-800 pb-2">6. Live Market Monitor (Paper Mode · Real Entries Blocked)</h3>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    Connect in <strong>Configuration</strong> using an authenticated MStock Type B session for current-date candles. New real entries return HTTP 503 until timestamped WebSocket Snap Quote depth can be validated; setting <code>MSTOCK_LIVE_TRADING_ENABLED=true</code> does not override this safety block. Paper entries require the configured ≥{openingDropThresholdPct.toFixed(2)}% opening-drop signal, while existing positions are reconciled from fresh date-checked PE candles. There is no stop-loss. Closing the browser warns about unresolved positions; server-side management requires the server and authenticated MStock session to remain active.
+                    Use the header’s <strong>Connect MStock</strong> button to sign in with server <code>.env</code> values for current-date candles; automatic Type B login requires <code>MSTOCK_TOTP_SECRET</code>. New real entries return HTTP 503 until timestamped WebSocket Snap Quote depth can be validated; setting <code>MSTOCK_LIVE_TRADING_ENABLED=true</code> does not override this safety block. Paper entries require the configured ≥{openingDropThresholdPct.toFixed(2)}% opening-drop signal, while existing positions are reconciled from fresh date-checked PE candles. There is no stop-loss. Closing the browser warns about unresolved positions; server-side management requires the server and authenticated MStock session to remain active.
                   </p>
                 </div>
 
@@ -3049,6 +2945,8 @@ export default function App() {
               onGoToConfig={() => setActiveTab('config')}
             />
           )}
+
+          {activeTab === 'apiTester' && <ApiTesterTab sessionToken={liveSessionToken} />}
 
           {/* Equity Stock Short / PE Proxy Tab */}
           {activeTab === 'stockShort' && (

@@ -64,21 +64,278 @@ Replay displays date-specific minute candles only when a selected trade contains
 9. **Live Market Monitor (`Live Monitor` tab)**:
    - Uses a backend Express proxy to fetch current-date Type B minute candles; the screen labels its source, each rank row includes the date and latest candle time, and previous close includes its source date. Old rows are cleared if a refresh fails validation or the newest candle becomes older than 120 seconds.
    - **Historical Nifty 50 Opening-Gain Verification**: choose a market date and load the 50 symbols in the app’s configured Nifty list. The table shows each available previous close/date, exact 09:15 candle open and opening-gap percentage, session daily close, full-day change, ranks for both percentages, verification status, and a CSV export. Missing candles remain unavailable; today’s full-day percentage is withheld until 15:30 IST. This uses MStock Type B historical candles and does not independently reconstruct historical Nifty membership or certify provider timestamps against the exchange.
-   - Uses **MStock Type B API** only, supporting `.env` auto-login, 2-step **6-digit TOTP / SMS OTP verification**, or pasting a daily access token.
+   - Uses **MStock Type B API** only. Click the header’s **Connect MStock** button to log in using server `.env` values; set `MSTOCK_TOTP_SECRET` for automatic TOTP. Credentials, OTPs, and access tokens cannot be entered in the UI.
    - Polls only current-date spot/PE candles that pass source-date and freshness checks. A persistent source note explains that MStock timestamps are provider supplied. Configure one IST Start/End window; automatic entries use the shared opening-drop threshold from **Configuration** (default `0.20%`). Manual paper entry and mark/exit updates require a fresh PE candle.
    - **Real orders are disabled by default**. New entries require both `MSTOCK_LIVE_TRADING_ENABLED=true` on the server and the separate Live Monitor auto-order opt-in, plus an authenticated Type B session. Before each buy, the server subscribes to MStock's WebSocket Snap Quote for the exact PE token and requires a current-IST-date exchange timestamp no more than 5 seconds old, valid two-sided depth, and a midpoint spread ≤`0.50%`; unavailable or invalid data fails closed. The timestamp is MStock supplied, not independently exchange-certified, and a market order can slip after the snapshot.
    - Existing positions are reconciled using fresh date-checked PE candles; time-based and window exits remain managed by the server while it and the authenticated MStock session are active. If price candles are stale, target checks are not made using the old mark. There is no stop-loss.
-   - **Closing or disconnecting:** Closing the browser shows a warning when unresolved positions exist. Server-side exits continue only while the server is running and the MStock session remains authenticated. Disconnecting from Live Monitor or Configuration requires confirmation when live orders are unresolved; confirm that the position is closed or that you are taking over monitoring in MStock.
-9. **Configurable Application Action Logger (`Configuration` tab & `.env`)**:
+   - **Closing or disconnecting:** Closing the browser shows a warning when unresolved positions exist. Server-side exits continue only while the server is running and the MStock session remains authenticated. Disconnecting from Live Monitor requires confirmation when live orders are unresolved; confirm that the position is closed or that you are taking over monitoring in MStock.
+9. **Application Action Logger (`.env` only)**:
    - Every server endpoint call, outbound MStock response, backtest, combination matrix run, paper/live trade event, and CSV export is logged in structured JSON lines (with API keys, passwords, TOTP secrets, and tokens automatically `[REDACTED]`).
-   - Configure `APP_LOG_PATH` (e.g. `D:\MStockLogs\mstock-app.log` on Windows to save space on `C:` drive) and `APP_LOG_MAX_MB` (auto-rotation cap, default `10` MB) in `.env` or in **Configuration → Application logs**.
+   - Configure `APP_LOG_PATH` (e.g. `D:\MStockLogs\mstock-app.log` on Windows to save space on `C:` drive) and `APP_LOG_MAX_MB` (auto-rotation cap, default `10` MB) in the server-side `.env`; restart the server to apply changes.
 
 ## MStock Data Downloader (`Data Downloader` tab)
 
-- Connect an authenticated **Type B** MStock session, choose NSE or NFO, search for a symbol/contract in the MStock ScripMaster, and select the returned token before requesting data. The page never accepts an arbitrary URL or token that is not revalidated against ScripMaster.
-- Supported read-only endpoints are **Intraday Candles** (current market date; 1-minute or 5-minute), **Historical Candles** (1-minute, 5-minute, or daily; choose a date range), and **Market Quote** (LTP or OHLC). Historical requests are limited to 31 calendar days for minute candles or 366 days for daily candles and request the 09:15–15:30 IST session.
-- The page shows the exact upstream method, path, safe request parameters, MStock HTTP status, response-received time, provider error message, and raw response. Candle rows also show the latest earlier date-stamped MStock daily close for each candle session; historical daily rows are matched to their preceding trading-session candle, so weekends and holidays are skipped. The close and its source date are included in candle CSV exports; when no valid prior daily candle is returned, the value remains unavailable. The additional read-only daily-history lookup and its status/parameters are shown separately, while the original provider response remains unchanged in JSON.
-- Market values shown here are returned by MStock for that request; the page does not substitute cached or synthetic prices. REST timestamps are provider supplied and cannot be independently certified by the exchange. Quotes may not include a timestamp, so a response-received time is not proof of quote freshness. This page cannot place, modify, or cancel orders.
+- Connect an authenticated **Type B** MStock session from the app header. Requests are read-only and go through the app server; the UI cannot submit arbitrary URLs, unverified instrument tokens, or broker orders.
+
+### Choose a download mode
+
+Select one of the three buttons under **Request setup** based on whether you want a single security, the stocks in an index, or the index value itself:
+
+| Mode | Use it for | Result and date controls |
+|---|---|---|
+| **Single Instrument** | One selected NSE equity or NFO contract. | Download current-date intraday candles, historical candles for a date range, or a current LTP/OHLC quote snapshot. |
+| **Index Constituents** | The constituent stocks of **NIFTY 50**, **BANKNIFTY**, or **SENSEX 30**. | Downloads each stock separately. Choose daily OHLC-only history (date range, up to 366 days), 1-minute historical OHLCV (up to 31 days), or today's 1-minute OHLCV. |
+| **Index Instrument** | The **NIFTY 50** or **NIFTY BANK** index instrument itself. | Download historical or current-date candles, or get a current LTP/OHLC quote snapshot. A date range appears only for historical candles. |
+
+**Index Constituents** is the mode to use for historical OHLC for individual stocks in an index—for example, daily OHLC per NIFTY 50 constituent. **Index Instrument** does not loop through stocks; it requests the index itself. Persisted single/index quotes go to `RAW_MSTOCK_QUOTES`, daily constituent OHLC goes to `RAW_MSTOCK_OHLC`, and candle series go to `RAW_MSTOCK_CANDLES`.
+
+### Instrument search and selection
+
+In **Single Instrument**, choose **NSE** for an equity or **NFO** for a derivative contract, enter at least two characters of a symbol, and select **Search instrument master**. Select the matching result before sending a market-data request. The selected instrument provides the exchange, token, symbol, and other metadata used by the request; the server checks it against the current MStock ScripMaster again when the data request is made.
+
+An instrument-search response has this shape (values are illustrative):
+
+```json
+{
+  "ok": true,
+  "source": "MSTOCK_TYPEB_SCRIPMASTER",
+  "instrumentMasterDate": "2026-12-17",
+  "instrumentMasterFetchedAt": "2026-12-17T09:00:00.000Z",
+  "resultsCount": 1,
+  "instruments": [
+    {
+      "token": "2885",
+      "symbol": "RELIANCE",
+      "name": "RELIANCE-EQ",
+      "expiry": "",
+      "strike": 0,
+      "lotSize": 1,
+      "instrumentType": "EQ",
+      "exchange": "NSE"
+    }
+  ]
+}
+```
+
+### Index Instrument
+
+Choose **Index Instrument** for a one-action request for **NIFTY 50** or **NIFTY BANK** itself. Under **Index data request**, select **Historical candles** or **Intraday candles** for an OHLC time series, or **Market quote · LTP / OHLC** for a quote snapshot. Candle requests let you choose the interval; historical candles also need a date range and allow up to 31 calendar days for minute intervals or 366 days for daily candles, using 09:15–15:30 IST bounds. For a quote, choose **LTP** or **OHLC**; it is a snapshot, not a historical quote or candle series. Select **Historical candles · date range** to make the From/To date fields appear.
+
+The app resolves the cash-index token from the authenticated current NSE MStock ScripMaster and revalidates it before requesting data; it never substitutes an index future or a basket of constituent stocks. If that cash-index entry is unavailable in the provider's current master, the app reports that instead of using a guessed token. Candle results persist to `RAW_MSTOCK_CANDLES`; quote snapshots persist to `RAW_MSTOCK_QUOTES`.
+
+This index workflow is different from **Index Constituents**, which loops through constituent equities and downloads their OHLC data individually. Daily constituent OHLC persists to `RAW_MSTOCK_OHLC`; index-instrument candles use `RAW_MSTOCK_CANDLES`. Results can be inspected and exported, then persisted using the OCI action for that result type.
+
+### Single Instrument
+
+Choose one value under **MStock data endpoint**:
+
+| Option | What it downloads | Other choices / limits |
+|---|---|---|
+| **Intraday candles · current date** | Candle rows for the current market date for the selected NSE/NFO instrument. | Choose **1 minute** or **5 minutes**. It is not a historical-date selector. |
+| **Historical candles · date range** | Candle rows for the selected instrument over the requested dates. | Choose **1 minute**, **5 minutes**, or **1 day**; minute requests allow up to 31 calendar days, daily requests up to 366. The requested session bounds are 09:15–15:30 IST. |
+| **Market quote · LTP / OHLC** | A quote snapshot for the selected instrument, not a time series. | **LTP** requests the lighter last-traded-price quote; **OHLC** requests quote fields including available OHLC values. |
+
+For candles, the timestamp and OHLCV values come from MStock's `data.candles` rows, normally shaped as `[timestamp, open, high, low, close, volume, open_interest]` (open interest can be absent). The app displays the first six values as timestamp, open, high, low, close, and volume. The following is an illustrative **app response** for a successful historical candle request; the original MStock payload is nested under `response`:
+
+```json
+{
+  "ok": true,
+  "operation": "historical",
+  "source": "MSTOCK_TYPEB_REST",
+  "requestedAt": "2026-12-17T11:22:32.098Z",
+  "instrument": {
+    "token": "2885",
+    "symbol": "RELIANCE",
+    "name": "RELIANCE-EQ",
+    "exchange": "NSE"
+  },
+  "request": {
+    "method": "POST",
+    "path": "/openapi/typeb/instruments/historical",
+    "parameters": {
+      "exchange": "NSE",
+      "symboltoken": "2885",
+      "interval": "ONE_MINUTE",
+      "fromdate": "2026-12-16 09:15",
+      "todate": "2026-12-16 15:30"
+    }
+  },
+  "providerHttpStatus": 200,
+  "previousCloseLookup": {
+    "source": "MStock Type B historical daily candles",
+    "providerHttpStatus": 200,
+    "byCandleDate": {
+      "2026-12-16": { "date": "2026-12-15", "close": 1260.5 }
+    }
+  },
+  "response": {
+    "data": {
+      "candles": [
+        ["2026-12-16 09:15", 1261.2, 1261.4, 1260.1, 1260.2, 37570, 0],
+        ["2026-12-16 09:16", 1260.2, 1261.0, 1260.0, 1260.8, 18240, 0]
+      ]
+    }
+  }
+}
+```
+
+Intraday candle responses use the same outer fields, with `operation: "intraday"` and the intraday request path/parameters. Successful candle requests may also include `previousCloseLookup`, which reports the earlier daily candle used to enrich the display and CSV; it does not change MStock's original candle response. Missing candles are not generated or filled in by the app.
+
+Example intraday response excerpt (the returned timestamps and candle count depend on MStock):
+
+```json
+{
+  "ok": true,
+  "operation": "intraday",
+  "source": "MSTOCK_TYPEB_REST",
+  "request": {
+    "method": "POST",
+    "path": "/openapi/typeb/instruments/intraday",
+    "parameters": { "exchange": "1", "symboltoken": "2885", "interval": "ONE_MINUTE" }
+  },
+  "providerHttpStatus": 200,
+  "response": {
+    "data": {
+      "candles": [["2026-12-17 09:15", 2500.0, 2505.0, 2498.0, 2503.0, 12345]]
+    }
+  }
+}
+```
+
+For a quote, the MStock payload is under `response.data.fetched`. The selected quote mode is also visible in `request.parameters`. Example OHLC quote (illustrative):
+
+```json
+{
+  "ok": true,
+  "operation": "quote",
+  "source": "MSTOCK_TYPEB_REST",
+  "providerHttpStatus": 200,
+  "request": {
+    "method": "POST",
+    "path": "/openapi/typeb/instruments/quote",
+    "parameters": { "mode": "OHLC", "exchangeTokens": { "NSE": ["2885"] } }
+  },
+  "response": {
+    "data": {
+      "fetched": [
+        {
+          "last_price": 2503.0,
+          "ohlc": { "open": 2500.0, "high": 2505.0, "low": 2498.0, "close": 2495.0 },
+          "volume": 12345,
+          "last_trade_time": "2026-12-17T09:15:00+05:30"
+        }
+      ]
+    }
+  }
+}
+```
+
+With **LTP**, the same response envelope is used, but the request has `"mode": "LTP"` and the fetched item typically contains the last price rather than the OHLC group. Provider fields and timestamps can vary. A failed request instead has `ok: false`, an `error`, and (when returned by MStock) its `providerResponse`; check the MStock HTTP status and message shown in the result.
+
+Example LTP provider payload (nested under the app response's `response` field):
+
+```json
+{
+  "data": {
+    "fetched": [
+      { "last_price": 2503.0 }
+    ]
+  }
+}
+```
+
+### Index Constituents
+
+Choose **Index Constituents** to loop through and download NSE equity data for the constituents of **NIFTY 50** (50 stocks), **BANKNIFTY** (12 stocks), or **SENSEX 30** (30 stocks). This downloads each listed constituent equity individually; it does **not** download the index instrument's own OHLC series. Daily historical OHLC is selected by default, so the From/To date fields appear immediately. If you are on **Index Instrument**, use **Configure daily constituent OHLC** to switch to the matching constituent list. Under **Constituent data request**, select:
+
+- **Historical · Date range (daily OHLC only, up to 366 days)** for one row per constituent per trading day. The result and CSV contain date, Open, High, Low, and Close—no minute-by-minute bars or volume. For example, to download daily OHLC for Dec 1–16, choose this option and set From to `2026-12-01` and To to `2026-12-16`.
+- **Historical · Date range (1-minute OHLCV, up to 31 days)** for intraday time-series bars; each date uses 09:15–15:30 IST bounds.
+- **Intraday · Today full session (1-minute OHLCV)** to retrieve today's minute data.
+
+Daily OHLC result rows are returned as `[date, open, high, low, close]`; minute rows remain `[timestamp, open, high, low, close, volume]`. A daily response example (the date text is supplied by MStock):
+
+```json
+{
+  "indexKey": "NIFTY50",
+  "operation": "historical",
+  "interval": "ONE_DAY",
+  "fromDate": "2026-12-01",
+  "toDate": "2026-12-16",
+  "source": "MSTOCK_TYPEB_HISTORICAL_ONE_DAY",
+  "stocks": [
+    {
+      "symbol": "RELIANCE",
+      "status": "ok",
+      "candleCount": 12,
+      "candles": [
+        ["<MStock date>", 1261.2, 1270.0, 1255.0, 1268.5]
+      ]
+    }
+  ]
+}
+```
+
+For minute downloads, the result summarizes requested/succeeded/failed symbol counts and total candles. Each `stocks` entry includes its symbol, token, status, error (if any), candle count, first/last timestamps, and candle rows. A missing token, empty response, or request failure is shown for that symbol; an overall `ok: true` means at least one constituent succeeded, not that every constituent has complete session data. This abbreviated example shows one successful entry; the full response includes an entry for every basket symbol:
+
+```json
+{
+  "ok": true,
+  "indexKey": "NIFTY50",
+  "indexLabel": "NIFTY 50",
+  "operation": "historical",
+  "interval": "ONE_MINUTE",
+  "fromDate": "2026-12-16",
+  "toDate": "2026-12-16",
+  "source": "MSTOCK_TYPEB_HISTORICAL_ONE_MINUTE",
+  "requestedAt": "2026-12-17T11:22:32.098Z",
+  "instrumentMasterDate": "2026-12-17",
+  "symbolsRequested": 50,
+  "symbolsSucceeded": 50,
+  "symbolsFailed": 0,
+  "totalCandles": 16900,
+  "stocks": [
+    {
+      "symbol": "RELIANCE",
+      "scripSymbol": "RELIANCE",
+      "name": "RELIANCE-EQ",
+      "token": "2885",
+      "exchange": "NSE",
+      "status": "ok",
+      "error": null,
+      "candleCount": 338,
+      "firstTimestamp": "2026-12-16 09:15",
+      "lastTimestamp": "2026-12-16 15:29",
+      "candles": [
+        ["2026-12-16 09:15", 1261.2, 1261.4, 1260.1, 1260.2, 37570],
+        ["2026-12-16 09:16", 1260.2, 1261.0, 1260.0, 1260.8, 18240]
+      ]
+    }
+  ]
+}
+```
+
+The displayed total counts are illustrative; the shown `stocks` array is shortened for readability. Bulk intraday responses have the same shape, with `operation: "intraday"`, today's dates, and source `MSTOCK_TYPEB_FULL_SESSION_INTRADAY`. The requested session begins at 09:15 IST, but the first returned candle can be later and candle gaps can occur if MStock does not supply those bars; the app does not synthesize missing data. Minute rows have the timestamp/OHLCV layout shown above, while daily rows omit volume.
+
+### Inspect, export, and persist results
+
+- The result panel shows the app operation status, MStock HTTP status, response-received time, upstream endpoint and safe request parameters. **Raw MStock response** shows the provider payload (not the outer app envelope). The displayed timestamp is provider supplied and is not independently exchange-certified; a response-received time does not prove a quote is fresh.
+- For a successful single-instrument result, **CSV** exports candle rows with previous-close date/value columns, or quote fields as returned. **JSON** exports the complete app result, including request metadata and the provider response. For a bulk result, **Export All CSV** includes daily date/OHLC fields only in daily mode, or timestamp/OHLCV in minute mode; **JSON** exports the bulk result. Select a stock in the bulk table to inspect its rows and export that constituent where available.
+- **Auto-persist downloads to OCI Raw Tables** is an optional, initially unchecked toggle. When checked, each subsequent successful download is persisted automatically; checking it does not save an existing result, and the toggle is not a saved preference. Alternatively, use **Persist to OCI Raw Tables** on a completed result. Persistence requires OCI configuration in the server `.env`.
+
+### Auto-persist: response-to-table mapping
+
+The same mapping applies to automatic and manual persistence:
+
+| Downloader result | OCI table | Data saved |
+|---|---|---|
+| Single-instrument intraday or historical candles | `RAW_MSTOCK_CANDLES` | Extracted candle rows: timestamp, OHLC, volume, and open interest, with instrument/token, timeframe, trade date, lot size, source, batch, and ingestion metadata. The candle table stores normalized rows, not the whole response JSON. Matching exchange/token/timeframe/timestamp keys are updated rather than duplicated. |
+| Single-instrument or index market quote (LTP or OHLC) | `RAW_MSTOCK_QUOTES` | One quote row using the first item in MStock's `data.fetched` list: LTP and any available OHLC, volume, and quote timestamp, plus instrument metadata. The complete MStock response is also retained in `raw_payload_json`. |
+| Bulk index constituent 1-minute candles (intraday or historical) | `RAW_MSTOCK_CANDLES` | OHLCV rows for constituents with a successful status and non-empty candle data, stored with timeframe `1M`. Failed or empty constituents are skipped. |
+| Bulk index constituent daily OHLC history | `RAW_MSTOCK_OHLC` | Date and Open/High/Low/Close values, with instrument/token, lot size, source, batch, and ingestion metadata. This table has no candle timeframe, volume, or open-interest columns. Failed or empty constituents are skipped. |
+
+Each completed persistence operation also writes an audit record to `RAW_INGESTION_RUNS` with the target table, source, operation type, status, counts, timing, and batch/details; this table tracks ingestion and is not the market-data payload. The previous-close lookup is display/export enrichment, not a separate record persisted by this Downloader action.
+
+`RAW_MSTOCK_OHLC` is created along with the other tables by **Create Raw Tables in OCI**. If you create tables manually, use the updated `scripts/oci_raw_tables.sql` or download the current Raw Tables DDL from **Market Database** before persisting daily constituent OHLC.
 
 ---
 
@@ -102,9 +359,9 @@ Replay displays date-specific minute candles only when a selected trade contains
 Because MStock's historical API only serves **1-minute option candles for active (unexpired) NFO contracts**, the dashboard provides two distinct backtesting workflows. The configurable PE entry window and shared opening-drop threshold (default `0.20%`) apply to **PE Backtest** and Live Monitor; **Stock Short (PE Proxy)** retains its own entry settings.
 
 ### Step 0: Connect MStock Once (Shared Across All Tabs)
-1. Click **Configuration** in the left sidebar (or click the **Offline · Connect MStock** / **Env Ready · Connect MStock** pill in the top navbar).
-2. Click **Connect Using .env** (or enter API Key + Password/TOTP, or paste a Daily Access Token).
-3. Once connected, the top navbar turns green (**MStock Live API**) and all tabs share that session.
+1. Configure `MSTOCK_API_KEY`, `MSTOCK_CLIENT_CODE`, `MSTOCK_PASSWORD`, and `MSTOCK_TOTP_SECRET` in the server `.env` file.
+2. Click **Connect MStock** in the top header. The button signs in using those environment values and does not open a dialog; no credentials, OTPs, or access tokens can be entered in the UI.
+3. Once connected, the header shows the active MStock session and all tabs share it.
 
 ---
 
@@ -145,7 +402,7 @@ Use this for **older / expired contract dates** (e.g., last month or last year) 
   - Calls `POST /api/mstock/stock-short-backtest` using your active MStock session.
   - Fetches daily + 1-minute NSE equity candles for the selected universe & date range and **automatically saves them to local SQLite (`data/market_history.db`)** so repeat runs are near-instant.
   - Ranks only from date-stamped daily candles, cross-checks the daily open against the 09:15 minute candle, and uses exact source candles for entry, exit, and checkpoints. If any required bar is missing, that result is omitted instead of carrying forward a prior price.
-- **`Connect MStock Session in Configuration First`** *(shown if not connected)*: Takes you straight to the **Configuration** tab to authenticate your single shared MStock session.
+- When disconnected, use the header’s **Connect MStock** button to authenticate with the server `.env` values.
 
 ---
 
@@ -155,7 +412,7 @@ Use this for **older / expired contract dates** (e.g., last month or last year) 
 # 1. Install dependencies
 npm install
 
-# 2. Configure .env (MStock creds + optional APP_LOG_PATH / APP_LOG_MAX_MB)
+# 2. Configure .env (MStock credentials and optional application logger settings)
 cp .env.example .env
 
 # 3. Start the dev server (Express + Vite on port 3000)

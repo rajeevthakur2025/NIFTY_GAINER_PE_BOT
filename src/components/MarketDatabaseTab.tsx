@@ -29,6 +29,7 @@ type SubView = 'explorer' | 'import' | 'migration';
 
 const EXPORT_RAW_TABLES = [
   'RAW_MSTOCK_CANDLES',
+  'RAW_MSTOCK_OHLC',
   'RAW_MSTOCK_SCRIP_MASTER',
   'RAW_MSTOCK_QUOTES',
   'RAW_INGESTION_RUNS'
@@ -337,7 +338,7 @@ export default function MarketDatabaseTab({
             <h2 className="text-xl font-bold text-white">OCI Raw Tables &amp; Market Lakehouse</h2>
           </div>
           <p className="text-xs text-slate-400 max-w-2xl">
-            Zero-SQLite architecture. Create raw Bronze landing tables in Oracle Cloud Autonomous Database (<code className="text-cyan-300">RAW_MSTOCK_*</code>) first, then persist downloaded MStock candles, ScripMaster snapshots, and quotes directly into OCI.
+            Zero-SQLite architecture. Create raw Bronze landing tables in Oracle Cloud Autonomous Database (<code className="text-cyan-300">RAW_MSTOCK_*</code>) first, then persist downloaded MStock candles, daily OHLC, ScripMaster snapshots, and quotes directly into OCI.
           </p>
         </div>
 
@@ -422,12 +423,13 @@ export default function MarketDatabaseTab({
       )}
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
         {renderTableCard(
           'RAW_MSTOCK_CANDLES',
           'RAW_MSTOCK_CANDLES',
-          stats?.dateRange?.minDate ? `${stats.dateRange.minDate} → ${stats.dateRange.maxDate}` : '1M / 1D OHLCV bars'
+          stats?.dateRange?.minDate ? `${stats.dateRange.minDate} → ${stats.dateRange.maxDate}` : 'Intraday / candle OHLCV bars'
         )}
+        {renderTableCard('RAW_MSTOCK_OHLC', 'RAW_MSTOCK_OHLC', 'Daily date/OHLC rows (no volume)')}
         {renderTableCard('RAW_MSTOCK_SCRIP_MASTER', 'RAW_MSTOCK_SCRIP_MASTER', 'NSE / NFO tokens & lot sizes')}
         {renderTableCard('RAW_MSTOCK_QUOTES', 'RAW_MSTOCK_QUOTES', 'LTP & OHLC quote payloads')}
         {renderTableCard('RAW_INGESTION_RUNS', 'RAW_INGESTION_RUNS', 'Batch audit history')}

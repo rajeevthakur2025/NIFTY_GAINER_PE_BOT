@@ -46,6 +46,25 @@ CREATE TABLE RAW_MSTOCK_CANDLES (
 CREATE INDEX idx_raw_cand_date_tf ON RAW_MSTOCK_CANDLES (trade_date, timeframe);
 CREATE INDEX idx_raw_cand_sym_tf ON RAW_MSTOCK_CANDLES (trading_symbol, timeframe, trade_date);
 
+CREATE TABLE RAW_MSTOCK_OHLC (
+  exchange_code      VARCHAR2(12)   NOT NULL,
+  symbol_token       VARCHAR2(32)   NOT NULL,
+  trading_symbol     VARCHAR2(64)   NOT NULL,
+  underlying_symbol  VARCHAR2(32),
+  trade_date         VARCHAR2(10)   NOT NULL,
+  open_price         NUMBER(14, 4)  NOT NULL,
+  high_price         NUMBER(14, 4)  NOT NULL,
+  low_price          NUMBER(14, 4)  NOT NULL,
+  close_price        NUMBER(14, 4)  NOT NULL,
+  lot_size           NUMBER(10)     DEFAULT 1,
+  data_source        VARCHAR2(32)   NOT NULL,
+  batch_id           VARCHAR2(64),
+  ingested_at_utc    VARCHAR2(32)   NOT NULL,
+  CONSTRAINT pk_raw_ohlc PRIMARY KEY (exchange_code, symbol_token, trade_date)
+);
+
+CREATE INDEX idx_raw_ohlc_date ON RAW_MSTOCK_OHLC (trade_date, trading_symbol);
+
 CREATE TABLE RAW_MSTOCK_QUOTES (
   quote_id           VARCHAR2(64)   NOT NULL,
   exchange_code      VARCHAR2(12)   NOT NULL,

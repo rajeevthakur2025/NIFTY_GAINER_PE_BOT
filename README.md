@@ -90,12 +90,12 @@ MSTOCK_TOTP_SECRET=your_totp_secret
 MSTOCK_API_TYPE=typeb
 # Real Live Monitor orders are disabled by default; enable only after strategy testing.
 MSTOCK_LIVE_TRADING_ENABLED=false
-# Configurable application logger (set a D:\ path on Windows to save C: drive space)
+# Application logger settings are server-side .env only; restart the server after changes.
 APP_LOG_PATH=logs/mstock-app.log
 APP_LOG_MAX_MB=10
 ```
 For Oracle Database, fill `ORACLE_DB_USER`, `ORACLE_DB_PASSWORD`, and `ORACLE_DB_DSN` in the same server-side `.env`. To use wallet-based mTLS, set `ORACLE_WALLET_DIR` to the extracted wallet folder and `ORACLE_WALLET_PASSWORD` to the wallet download password, then choose **mTLS wallet** in **Market Candle Database → Test Oracle**. The wallet password is not the database password and is never sent to the browser; wallet files and ZIPs must not be committed. See [DB_IMPLEMENTATION_GUIDE.md](DB_IMPLEMENTATION_GUIDE.md).
-Then open **Configuration** and authenticate for market-data use. Live orders remain disabled unless `MSTOCK_LIVE_TRADING_ENABLED=true` is set on the server and **Auto LIVE MStock Orders** is explicitly armed in Live Monitor. When enabled, new buys require a fresh current-date Type B WebSocket Snap Quote for the exact PE token and a midpoint spread no greater than `0.50%`; unavailable, malformed, wrong-token, stale, future-dated, or wide depth fails closed. MStock's exchange timestamp is provider supplied and cannot be independently certified by this app; the market-order fill may differ from the observed book. Existing positions continue to be reconciled using fresh date-checked PE candles while the server and authenticated MStock session remain active. Closing the browser warns about unresolved positions; disconnecting requires confirmation. Every server API call and MStock response is logged with secrets redacted and automatic size rotation.
+After starting the app, click **Connect MStock** in the header to authenticate using server `.env` values only. Type B automatic login requires `MSTOCK_TOTP_SECRET`; interactive credentials, OTPs, and pasted access tokens are not accepted. Live orders remain disabled unless `MSTOCK_LIVE_TRADING_ENABLED=true` is set on the server and **Auto LIVE MStock Orders** is explicitly armed in Live Monitor. When enabled, new buys require a fresh current-date Type B WebSocket Snap Quote for the exact PE token and a midpoint spread no greater than `0.50%`; unavailable, malformed, wrong-token, stale, future-dated, or wide depth fails closed. MStock's exchange timestamp is provider supplied and cannot be independently certified by this app; the market-order fill may differ from the observed book. Existing positions continue to be reconciled using fresh date-checked PE candles while the server and authenticated MStock session remain active. Closing the browser warns about unresolved positions; disconnecting requires confirmation. Every server API call and MStock response is logged with secrets redacted and automatic size rotation.
 
 ### 3. Start Development Server
 ```bash
@@ -130,7 +130,7 @@ git checkout v1.0-nifty-gainer-pe-baseline
 
 ## 🛠️ Recent Updates & Progress (2026-12-14 / 15)
 
-- **Single-Place MStock Authentication**: Consolidated MStock login (`.env` 1-click connect, credentials + OTP/TOTP, or daily access token) into the **Configuration** tab (`src/components/MStockConnectPanel.tsx`) with a clickable status badge in the top navbar.
+- **MStock Authentication**: The header button signs in using server `.env` credentials only; interactive credentials, OTP entry, and direct access-token login are unavailable.
 - **Merged PE Backtest Tab + Profit Target % Exit**: Combined **Date Range Fetcher** and **Backtest Trades** into a single **PE Backtest** tab (`src/App.tsx`), and added an optional **Profit Target % Exit Trigger** (`targetProfitPct`) that scans 1-minute `PE` candles and exits early when the target is hit before the time cutoff (`server.ts`).
 - **Two Backtesting Modes Documented**: Added step-by-step examples and button-by-button explanations in [USER_GUIDE.md](USER_GUIDE.md) for **Unexpired PE Contracts** (`PE Backtest`) vs. **Expired Contracts** (`Stock Short (PE Proxy)`).
 - **Multi-Day Ranking & Session Fixes**: Fixed multi-day vs. single-day `ONE_DAY` ranking drift in `/api/mstock/backtest` (`server.ts`), fixed `StockShortBacktestTab.tsx` session header auth, and restored `src/data/candleData.ts`.

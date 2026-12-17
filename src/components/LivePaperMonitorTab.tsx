@@ -7,7 +7,6 @@ import {
   RefreshCw,
   Download,
   AlertCircle,
-  CheckCircle2,
   Key,
   Clock,
   TrendingDown,
@@ -140,7 +139,6 @@ interface PaperTradeRecord {
 interface LivePaperMonitorTabProps {
   sessionToken: string | null;
   onSessionTokenChange: (token: string | null, maskedClient?: string) => void;
-  onGoToConfig: () => void;
   onUnresolvedPositionsChange: (hasUnresolvedPositions: boolean) => void;
   waitMinutes: number;
   openingDropThresholdPct: number;
@@ -151,7 +149,6 @@ interface LivePaperMonitorTabProps {
 export default function LivePaperMonitorTab({
   sessionToken,
   onSessionTokenChange,
-  onGoToConfig,
   onUnresolvedPositionsChange,
   waitMinutes,
   openingDropThresholdPct,
@@ -159,28 +156,10 @@ export default function LivePaperMonitorTab({
   stockLotSizes
 }: LivePaperMonitorTabProps) {
   const [envStatus, setEnvStatus] = useState<{
-    envConfigured: boolean;
-    hasEnvTotp: boolean;
-    envClientCodeMasked: string;
     liveTradingEnabled: boolean;
     liveOrderSupported: boolean;
   } | null>(null);
 
-  // Connection form state (in React memory only, never saved to localStorage)
-  const [authMode, setAuthMode] = useState<'credentials' | 'token'>('credentials');
-  const [apiKeyInput, setApiKeyInput] = useState('');
-  const [clientCodeInput, setClientCodeInput] = useState('');
-  const [passwordInput, setPasswordInput] = useState('');
-  const [totpInput, setTotpInput] = useState('');
-  const [directAccessToken, setDirectAccessToken] = useState('');
-
-  const [pendingSessionToken, setPendingSessionToken] = useState<string | null>(null);
-  const [otpPromptMessage, setOtpPromptMessage] = useState<string | null>(null);
-  const [otpInput, setOtpInput] = useState('');
-  const [otpMode, setOtpMode] = useState<'otp' | 'totp'>('otp');
-
-  const [authLoading, setAuthLoading] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
   const [maskedClient, setMaskedClient] = useState('');
 
   // Live Market Scanner & Candles State
@@ -288,9 +267,6 @@ export default function LivePaperMonitorTab({
       const data = await resp.json();
       if (data?.ok) {
         setEnvStatus({
-          envConfigured: Boolean(data.envConfigured),
-          hasEnvTotp: Boolean(data.hasEnvTotp),
-          envClientCodeMasked: data.envClientCodeMasked || '',
           liveTradingEnabled: Boolean(data.liveTradingEnabled),
           liveOrderSupported: Boolean(data.liveOrderSupported)
         });
@@ -328,110 +304,6 @@ export default function LivePaperMonitorTab({
       setLivePeTradesLoaded(false);
     }
   }, [sessionToken]);
-
-  const handleLogin = async (useEnvOnly = false) => {
-    setAuthLoading(true);
-    setAuthError(null);
-    setOtpPromptMessage(null);
-    try {
-      const resp = await fetch('/api/mstock/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          useEnvOnly
-            ? { apiType: 'typeb' }
-            : {
-                apiKey: apiKeyInput.trim() || undefined,
-                clientCode: clientCodeInput.trim() || undefined,
-                password: passwordInput.trim() || undefined,
-                totpCode: /^\d{6}$/.test(totpInput.trim()) ? totpInput.trim() : undefined,
-                totpSecret: !/^\d{6}$/.test(totpInput.trim()) && totpInput.trim() ? totpInput.trim() : undefined,
-                apiType: 'typeb'
-              }
-        )
-      });
-      const json = await resp.json();
-      if (!resp.ok || !json.ok) {
-        setAuthError(json.error || 'MStock login failed.');
-        setAuthLoading(false);
-        return;
-      }
-
-      if (json.authenticated && json.sessionToken) {
-        onSessionTokenChange(json.sessionToken, json.clientCodeMasked);
-        setMaskedClient(json.clientCodeMasked || '');
-        setPendingSessionToken(null);
-      } else if (json.requiresOtp && json.sessionToken) {
-        setPendingSessionToken(json.sessionToken);
-        setOtpPromptMessage(json.message || 'Enter your 6-digit OTP or TOTP code to finish connecting.');
-      }
-    } catch (err: any) {
-      setAuthError(err?.message || 'Unable to connect to local MStock proxy.');
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleVerifyOtp = async () => {
-    if (!pendingSessionToken || !otpInput.trim()) return;
-    setAuthLoading(true);
-    setAuthError(null);
-    try {
-      const resp = await fetch('/api/mstock/verify-otp', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${pendingSessionToken}`
-        },
-        body: JSON.stringify({ otpCode: otpInput.trim(), mode: otpMode })
-      });
-      const json = await resp.json();
-      if (!resp.ok || !json.ok || !json.authenticated) {
-        setAuthError(json.error || 'OTP/TOTP verification failed.');
-        setAuthLoading(false);
-        return;
-      }
-      onSessionTokenChange(json.sessionToken, json.clientCodeMasked);
-      setMaskedClient(json.clientCodeMasked || '');
-      setPendingSessionToken(null);
-      setOtpPromptMessage(null);
-      setOtpInput('');
-    } catch (err: any) {
-      setAuthError(err?.message || 'Verification failed.');
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleDirectTokenConnect = async () => {
-    setAuthLoading(true);
-    setAuthError(null);
-    try {
-      const resp = await fetch('/api/mstock/session-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey: apiKeyInput.trim() || undefined,
-          accessToken: directAccessToken.trim().replace(/^Bearer\s+/i, ''),
-          clientCode: clientCodeInput.trim() || undefined,
-          apiType: 'typeb'
-        })
-      });
-      const json = await resp.json();
-      if (!resp.ok || !json.ok || !json.sessionToken) {
-        setAuthError(json.error || 'Failed to activate direct access token.');
-        setAuthLoading(false);
-        return;
-      }
-      onSessionTokenChange(json.sessionToken, json.clientCodeMasked);
-      setMaskedClient(json.clientCodeMasked || '');
-      setDirectAccessToken('');
-    } catch (err: any) {
-      setAuthError(err?.message || 'Failed to save session token.');
-    } finally {
-      setAuthLoading(false);
-    }
-  };
 
   const handleDisconnect = async () => {
     let confirmedHandoff = false;
@@ -492,7 +364,6 @@ export default function LivePaperMonitorTab({
         setLastUpdated(null);
         if (scanResp.status === 401) {
           setIsPolling(false);
-          setAuthError(msg);
           onSessionTokenChange(null);
         } else {
           setFeedError(msg);
@@ -557,7 +428,7 @@ export default function LivePaperMonitorTab({
           setPeContract(null);
           if (cResp.status === 401) {
             setIsPolling(false);
-            setAuthError(msg);
+            setFeedError(msg);
             onSessionTokenChange(null);
           } else {
             setFeedError(msg);
@@ -1125,15 +996,9 @@ export default function LivePaperMonitorTab({
               MStock Session Required
             </h3>
             <p className="text-xs text-slate-400 mt-1">
-              Connect once in Configuration (using <code className="text-cyan-300">.env</code>, OTP/TOTP, or daily token) to stream live market data across all tabs.
+              Use the MStock button in the header to sign in with server <code className="text-cyan-300">.env</code> values. Automatic Type B login requires <code className="text-cyan-300">MSTOCK_TOTP_SECRET</code>.
             </p>
           </div>
-          <button
-            onClick={onGoToConfig}
-            className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition whitespace-nowrap"
-          >
-            Connect MStock in Configuration
-          </button>
         </div>
       )}
 

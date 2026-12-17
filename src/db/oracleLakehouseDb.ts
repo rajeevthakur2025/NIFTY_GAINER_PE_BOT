@@ -139,6 +139,11 @@ export class OracleLakehouseDb {
   private pool: any = null;
   private poolInitPromise: Promise<any> | null = null;
 
+  /** Expose the oracledb module for OUT_FORMAT_OBJECT etc. */
+  get oracledb(): any {
+    return this.oracledbMod;
+  }
+
   constructor(config?: Partial<OracleLakehouseConfig>) {
     this.config = loadOracleConfigFromEnv(config);
   }
@@ -952,7 +957,7 @@ export class OracleLakehouseDb {
 
     return this.withConnection(async conn => {
       const existingRes = await conn.execute(
-        `SELECT table_name FROM user_tables WHERE table_name IN ('RAW_MSTOCK_CANDLES','RAW_MSTOCK_SCRIP_MASTER','RAW_MSTOCK_QUOTES','RAW_INGESTION_RUNS')`
+        `SELECT table_name FROM user_tables WHERE table_name IN ('RAW_MSTOCK_CANDLES','RAW_MSTOCK_OHLC','RAW_MSTOCK_SCRIP_MASTER','RAW_MSTOCK_QUOTES','RAW_INGESTION_RUNS')`
       );
       const existingSet = new Set<string>(
         (existingRes?.rows || []).map((r: any) => String(r.TABLE_NAME || r.table_name || '').toUpperCase())
@@ -1008,6 +1013,30 @@ export class OracleLakehouseDb {
         tables,
         dateRange: { minDate, maxDate },
         recentRuns
+      };
+    });
+  }
+
+  async verifyRawBatch(
+    tableName: string,
+    batchId: string
+  ): Promise<{ rows: number; schemaName: string | null }> {
+    const table = String(tableName || '').toUpperCase();
+    if (table !== 'RAW_MSTOCK_CANDLES' && table !== 'RAW_MSTOCK_OHLC') {
+      throw new Error(`Unsupported raw persistence table: ${table || '(empty)'}`);
+    }
+
+    return this.withConnection(async conn => {
+      const result = await conn.execute(
+        `SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS SCHEMA_NAME, COUNT(*) AS ROW_COUNT FROM ${table} WHERE batch_id = :batchId`,
+        { batchId },
+        { outFormat: this.oracledbMod.OUT_FORMAT_OBJECT }
+      );
+      const row = result?.rows?.[0] || {};
+      const rawSchemaName = row.SCHEMA_NAME ?? row.schema_name;
+      return {
+        rows: Number(row.ROW_COUNT ?? row.row_count ?? 0),
+        schemaName: rawSchemaName ? String(rawSchemaName) : null
       };
     });
   }
@@ -1120,12 +1149,115 @@ export class OracleLakehouseDb {
     await this.withConnection(async conn => {
       for (let i = 0; i < binds.length; i += chunkSize) {
         const chunk = binds.slice(i, i + chunkSize);
-        await conn.executeMany(sql, chunk, { autoCommit: true });
-        totalWritten += chunk.length;
+        const result = await conn.executeMany(sql, chunk, { autoCommit: true });
+        totalWritten += Number(result?.rowsAffected ?? 0);
       }
     });
 
     return { candlesWritten: totalWritten };
+  }
+
+  async upsertRawOhlc(params: {
+    exchange: string;
+    token: string;
+    tradingSymbol: string;
+    underlyingSymbol?: string;
+    dataSource: string;
+    rows: any[];
+    lotSize?: number;
+    batchId?: string;
+  }): Promise<{ rowsWritten: number }> {
+    if (!Array.isArray(params.rows) || params.rows.length === 0) {
+      return { rowsWritten: 0 };
+    }
+    const nowUtc = new Date().toISOString();
+    const exchange = String(params.exchange || 'NSE').toUpperCase().slice(0, 12);
+    const token = String(params.token || '0').slice(0, 32);
+    const tradingSymbol = String(params.tradingSymbol || `${token}`).toUpperCase().slice(0, 64);
+    const underlyingSymbol = String(params.underlyingSymbol || tradingSymbol.replace(/-EQ$/i, '')).toUpperCase().slice(0, 32);
+    const dataSource = String(params.dataSource || 'MSTOCK').slice(0, 32);
+    const batchId = params.batchId ? String(params.batchId).slice(0, 64) : null;
+    const lotSize = Number(params.lotSize || 1);
+    const binds: any[] = [];
+
+    for (const row of params.rows) {
+      const values = Array.isArray(row)
+        ? row
+        : [row?.timestamp ?? row?.time ?? row?.date, row?.open, row?.high, row?.low, row?.close];
+      const dateValue = String(values[0] || '').trim().slice(0, 10);
+      const [year, month, day] = dateValue.split('-').map(Number);
+      const parsedDate = new Date(Date.UTC(year, month - 1, day));
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(dateValue) ||
+        parsedDate.getUTCFullYear() !== year || parsedDate.getUTCMonth() !== month - 1 || parsedDate.getUTCDate() !== day
+      ) continue;
+
+      const open = Number(values[1]);
+      const high = Number(values[2]);
+      const low = Number(values[3]);
+      const close = Number(values[4]);
+      if (![open, high, low, close].every(value => Number.isFinite(value) && value > 0)) continue;
+
+      binds.push({
+        exchangeCode: exchange,
+        symbolToken: token,
+        tradingSymbol,
+        underlyingSymbol,
+        tradeDate: dateValue,
+        openPrice: open,
+        highPrice: high,
+        lowPrice: low,
+        closePrice: close,
+        lotSize: Number.isFinite(lotSize) && lotSize > 0 ? lotSize : 1,
+        dataSource,
+        batchId,
+        ingestedAtUtc: nowUtc
+      });
+    }
+
+    if (binds.length === 0) return { rowsWritten: 0 };
+
+    const sql = `
+      MERGE INTO RAW_MSTOCK_OHLC tgt
+      USING (
+        SELECT :exchangeCode AS exchange_code, :symbolToken AS symbol_token, :tradeDate AS trade_date
+        FROM DUAL
+      ) src
+      ON (
+        tgt.exchange_code = src.exchange_code
+        AND tgt.symbol_token = src.symbol_token
+        AND tgt.trade_date = src.trade_date
+      )
+      WHEN MATCHED THEN UPDATE SET
+        tgt.trading_symbol    = :tradingSymbol,
+        tgt.underlying_symbol = :underlyingSymbol,
+        tgt.open_price        = :openPrice,
+        tgt.high_price        = :highPrice,
+        tgt.low_price         = :lowPrice,
+        tgt.close_price       = :closePrice,
+        tgt.lot_size          = :lotSize,
+        tgt.data_source       = :dataSource,
+        tgt.batch_id          = :batchId,
+        tgt.ingested_at_utc   = :ingestedAtUtc
+      WHEN NOT MATCHED THEN INSERT (
+        exchange_code, symbol_token, trading_symbol, underlying_symbol, trade_date,
+        open_price, high_price, low_price, close_price, lot_size, data_source, batch_id, ingested_at_utc
+      ) VALUES (
+        :exchangeCode, :symbolToken, :tradingSymbol, :underlyingSymbol, :tradeDate,
+        :openPrice, :highPrice, :lowPrice, :closePrice, :lotSize, :dataSource, :batchId, :ingestedAtUtc
+      )`;
+
+    let totalWritten = 0;
+    const chunkSize = 1000;
+    await this.withConnection(async conn => {
+      for (let i = 0; i < binds.length; i += chunkSize) {
+        const chunk = binds.slice(i, i + chunkSize);
+        const result = await conn.executeMany(sql, chunk, { autoCommit: true });
+        totalWritten += Number(result?.rowsAffected ?? 0);
+      }
+    });
+
+    return { rowsWritten: totalWritten };
   }
 
   async upsertRawScripMaster(

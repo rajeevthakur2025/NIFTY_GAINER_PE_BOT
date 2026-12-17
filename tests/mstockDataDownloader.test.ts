@@ -2,8 +2,16 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildMStockDataDownloadRequest,
+  findMStockIndexInstrument,
+  getMStockBulkPersistenceStatus,
+  getMStockBulkPersistenceTable,
+  getMStockRateLimitDelayMs,
+  normalizeMStockBulkPersistenceResponse,
+  retryMStockRateLimitedRequest,
   getDownloaderIntradayMaxAgeMs,
   MSTOCK_INDEX_BASKETS,
+  MSTOCK_INDEX_INSTRUMENTS,
+  normalizeMStockBulkCandleRow,
   validateMStockBulkIndexDownloadInput,
   validateMStockDataDownloadInput
 } from '../src/utils/mstockDataDownloader.ts';
@@ -45,7 +53,94 @@ describe('MStock data downloader request validation', () => {
   });
 });
 
-describe('MStock bulk index 1-minute downloader', () => {
+describe('MStock bulk index downloader', () => {
+  it('retries rate-limited requests using Retry-After and returns the successful response', async () => {
+    let calls = 0;
+    const waits: number[] = [];
+    const response = await retryMStockRateLimitedRequest(async () => {
+      calls += 1;
+      return calls < 3
+        ? { status: 429, retryAfter: '2' }
+        : { status: 200, retryAfter: undefined };
+    }, async delayMs => { waits.push(delayMs); });
+
+    assert.equal(calls, 3);
+    assert.deepEqual(waits, [2000, 2000]);
+    assert.equal(response.status, 200);
+  });
+
+  it('uses bounded exponential backoff when Retry-After is absent or invalid', () => {
+    assert.equal(getMStockRateLimitDelayMs(undefined, 0), 1000);
+    assert.equal(getMStockRateLimitDelayMs('not-a-delay', 1), 2000);
+    assert.equal(getMStockRateLimitDelayMs('120', 0), 30000);
+    assert.equal(
+      getMStockRateLimitDelayMs('Wed, 21 Oct 2015 07:28:00 GMT', 0, Date.parse('Wed, 21 Oct 2015 07:27:55 GMT')),
+      5000
+    );
+  });
+
+  it('stops retrying after the configured limit instead of looping forever', async () => {
+    let calls = 0;
+    const waits: number[] = [];
+    const response = await retryMStockRateLimitedRequest(async () => {
+      calls += 1;
+      return { status: 429, retryAfter: undefined };
+    }, async delayMs => { waits.push(delayMs); }, 2);
+
+    assert.equal(calls, 3);
+    assert.deepEqual(waits, [1000, 2000]);
+    assert.equal(response.status, 429);
+  });
+
+  it('does not retry responses other than HTTP 429', async () => {
+    let calls = 0;
+    const waits: number[] = [];
+    const response = await retryMStockRateLimitedRequest(async () => {
+      calls += 1;
+      return { status: 503, retryAfter: '2' };
+    }, async delayMs => { waits.push(delayMs); });
+
+    assert.equal(calls, 1);
+    assert.deepEqual(waits, []);
+    assert.equal(response.status, 503);
+  });
+
+  it('routes daily OHLC persistence separately from minute candle data', () => {
+    assert.equal(getMStockBulkPersistenceTable('ONE_DAY'), 'RAW_MSTOCK_OHLC');
+    assert.equal(getMStockBulkPersistenceTable('ONE_MINUTE'), 'RAW_MSTOCK_CANDLES');
+  });
+
+  it('only considers fully verified writes with no errors a successful bulk persistence', () => {
+    assert.equal(getMStockBulkPersistenceStatus(46, 46, 0), 'SUCCESS');
+    assert.equal(getMStockBulkPersistenceStatus(46, 0, 0), 'FAILED');
+    assert.equal(getMStockBulkPersistenceStatus(46, 20, 1), 'PARTIAL');
+    assert.equal(getMStockBulkPersistenceStatus(0, 0, 0), 'FAILED');
+  });
+
+  it('rejects success responses with zero verified rows or the wrong destination table', () => {
+    assert.deepEqual(normalizeMStockBulkPersistenceResponse({
+      ok: true, targetTable: 'RAW_MSTOCK_OHLC', rowsWritten: 14
+    }, 'RAW_MSTOCK_OHLC'), {
+      ok: true, targetTable: 'RAW_MSTOCK_OHLC', rowsWritten: 14
+    });
+    assert.deepEqual(normalizeMStockBulkPersistenceResponse({
+      ok: true, targetTable: 'RAW_MSTOCK_OHLC', rowsWritten: 0
+    }, 'RAW_MSTOCK_OHLC'), {
+      ok: false,
+      targetTable: 'RAW_MSTOCK_OHLC',
+      rowsWritten: 0,
+      error: 'The server reported success but confirmed 0 rows in RAW_MSTOCK_OHLC.'
+    });
+    assert.deepEqual(normalizeMStockBulkPersistenceResponse({
+      ok: true, targetTable: 'RAW_MSTOCK_CANDLES', rowsWritten: 14
+    }, 'RAW_MSTOCK_OHLC'), {
+      ok: false,
+      targetTable: 'RAW_MSTOCK_CANDLES',
+      rowsWritten: 14,
+      error: 'The server reported success but confirmed 14 rows for RAW_MSTOCK_CANDLES; expected RAW_MSTOCK_OHLC.'
+    });
+  });
+
   it('defines distinct constituent lists for NIFTY50 (50), BANKNIFTY (12), and SENSEX (30)', () => {
     assert.equal(new Set(MSTOCK_INDEX_BASKETS.NIFTY50.symbols).size, 50);
     assert.equal(new Set(MSTOCK_INDEX_BASKETS.BANKNIFTY.symbols).size, 12);
@@ -75,11 +170,61 @@ describe('MStock bulk index 1-minute downloader', () => {
     }, latestDate)), /on or before/);
   });
 
+  it('allows daily OHLC history up to 366 days while retaining the minute-history limit', () => {
+    assert.equal(validateMStockBulkIndexDownloadInput({
+      indexKey: 'NIFTY50', operation: 'historical', interval: 'ONE_DAY',
+      fromDate: '2025-12-15', toDate: latestDate
+    }, latestDate), null);
+    assert.match(String(validateMStockBulkIndexDownloadInput({
+      indexKey: 'NIFTY50', operation: 'historical', interval: 'ONE_DAY',
+      fromDate: '2025-12-14', toDate: latestDate
+    }, latestDate)), /366 calendar days/);
+    assert.match(String(validateMStockBulkIndexDownloadInput({
+      indexKey: 'NIFTY50', operation: 'historical', interval: 'ONE_MINUTE',
+      fromDate: '2026-11-01', toDate: latestDate
+    }, latestDate)), /31 calendar days/);
+  });
+
+  it('projects daily provider candles to date and OHLC fields only', () => {
+    assert.deepEqual(normalizeMStockBulkCandleRow(
+      ['2026-12-01', 100, 110, 90, 105, 2500, 12], 'ONE_DAY'
+    ), ['2026-12-01', 100, 110, 90, 105]);
+    assert.deepEqual(normalizeMStockBulkCandleRow({
+      timestamp: '2026-12-01', open: 100, high: 110, low: 90, close: 105, volume: 2500
+    }, 'ONE_DAY'), ['2026-12-01', 100, 110, 90, 105]);
+    const minuteCandle = ['2026-12-01 09:15', 100, 110, 90, 105, 2500];
+    assert.equal(normalizeMStockBulkCandleRow(minuteCandle, 'ONE_MINUTE'), minuteCandle);
+  });
+
   it('enforces 120s freshness during market hours and permits today finalized close after 15:32 IST', () => {
     const liveMarketTs = Date.parse('2026-12-16T11:15:00+05:30');
     const postCloseTs = Date.parse('2026-12-16T23:00:00+05:30');
     assert.equal(getDownloaderIntradayMaxAgeMs(liveMarketTs), 120_000);
     assert.equal(getDownloaderIntradayMaxAgeMs(postCloseTs), 9 * 60 * 60 * 1000);
+  });
+});
+
+describe('MStock cash index instrument lookup', () => {
+  const scripMasterRecords = [
+    { token: '256265', symbol: 'NIFTY 50', name: 'NIFTY 50', expiry: '', strike: 0, lotSize: 1, instrumentType: 'EQ', exchange: 'NSE' },
+    { token: '260105', symbol: 'NIFTY BANK', name: 'NIFTY BANK', expiry: '', strike: 0, lotSize: 1, instrumentType: 'EQ', exchange: 'NSE' },
+    { token: '26000', symbol: 'NIFTY', name: 'NIFTY FUTURE', expiry: '30Dec2026', strike: 0, lotSize: 25, instrumentType: 'FUTIDX', exchange: 'NFO' }
+  ];
+
+  it('resolves supported index aliases to current NSE cash records, not derivatives', () => {
+    assert.equal(findMStockIndexInstrument(scripMasterRecords, 'NIFTY50')?.token, '256265');
+    assert.equal(findMStockIndexInstrument(scripMasterRecords, 'BANKNIFTY')?.token, '260105');
+    assert.equal(findMStockIndexInstrument(scripMasterRecords, 'NIFTY50')?.exchange, 'NSE');
+  });
+
+  it('does not resolve unknown or derivative-only index entries', () => {
+    assert.equal(findMStockIndexInstrument(scripMasterRecords.slice(2), 'NIFTY50'), null);
+    assert.equal(findMStockIndexInstrument(scripMasterRecords, 'SENSEX'), null);
+  });
+
+  it('provides labels for the quick-select index presets', () => {
+    assert.equal(MSTOCK_INDEX_INSTRUMENTS.NIFTY50.label, 'NIFTY 50');
+    assert.equal(MSTOCK_INDEX_INSTRUMENTS.BANKNIFTY.label, 'NIFTY BANK');
   });
 });
 

@@ -8,11 +8,11 @@ Use this roadmap with `PHASED_REBUILD_PROMPT.md`. Pick **one UREQ at a time**, g
 - **Goal**: Bootstrap Express + Vite React SPA (`server.ts`, `src/App.tsx`), rotating redacted API logger, server-side `.env` settings, and core response helpers.
 - **Key Features**:
   - Tab navigation shell (`Configuration`, `User Guide`, and placeholder slots for subsequent UREQs) + status bar.
-  - Masked server-side file logger (`logger.ts`) + `POST /api/logs/action`, `GET/POST /api/logger/config`.
+  - Masked server-side file logger (`logger.ts`) + `POST /api/logs/action`; logger path and rotation are configured in the server-side `.env`.
   - Safe JSON/API parsing helpers (`src/utils/apiResponse.ts`, `src/utils/appLogger.ts`).
 - **Reference Files**:
   - `package.json`, `tsconfig.json`, `vite.config.ts`, `index.html`, `src/index.css`, `src/main.tsx`
-  - `server.ts` (Express setup, CORS/middleware, logger endpoints)
+  - `server.ts` (Express setup, CORS/middleware, logger integration)
   - `logger.ts`, `.env.example`, `src/utils/apiResponse.ts`, `src/utils/appLogger.ts`
 - **Tests / Verification**:
   - `tests/apiResponse.test.ts`
@@ -23,12 +23,12 @@ Use this roadmap with `PHASED_REBUILD_PROMPT.md`. Pick **one UREQ at a time**, g
 ## UREQ-02: MStock Authentication (Type A & Type B) & Unified ScripMaster
 - **Goal**: Single-place broker authentication and cached daily NSE/NFO ScripMaster with `-EQ` and symbol alias resolution.
 - **Key Features**:
-  - `.env` 1-click connect, credentials + OTP/TOTP login, manual token entry, status & logout (`MStockConnectPanel.tsx`).
-  - Backend routes: `GET /api/mstock/status`, `POST /api/mstock/login`, `POST /api/mstock/verify-otp`, `POST /api/mstock/session-token`, `POST /api/mstock/logout`, `POST /api/mstock/scripmaster/refresh`, `GET /api/mstock/lot-sizes`.
+  - Header-triggered `.env`-only login, connection status & logout; interactive credentials, OTP entry, and direct-token login are not supported.
+  - Backend routes: `GET /api/mstock/status`, `POST /api/mstock/login`, `POST /api/mstock/logout`, `POST /api/mstock/scripmaster/refresh`, `GET /api/mstock/lot-sizes`.
   - Unified `findNseEquityScripRecord` (`SYMBOL_ALIASES`, `-EQ`), `parseMStockExpiryDate`, `selectNearestAtmPeContract`, `resolveNfoLotSize`.
 - **Reference Files**:
   - `MSTOCK_API_ENDPOINTS.md`
-  - `src/components/MStockConnectPanel.tsx`
+  - `src/App.tsx` (header-triggered environment login)
   - `src/utils/mstockExchange.ts`, `src/utils/mstockOptionContract.ts`
   - `server.ts` (session store, ScripMaster cache, auth endpoints)
   - `serverCache.ts`

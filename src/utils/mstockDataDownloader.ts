@@ -29,6 +29,50 @@ export type MStockDataDownloadOperation = 'intraday' | 'historical' | 'quote';
 export type MStockDataDownloadExchange = 'NSE' | 'NFO';
 export type MStockDataDownloadInterval = 'ONE_MINUTE' | 'FIVE_MINUTE' | 'ONE_DAY';
 export type MStockDataDownloadQuoteMode = 'LTP' | 'OHLC';
+export type MStockIndexInstrumentKey = 'NIFTY50' | 'BANKNIFTY';
+
+export const MSTOCK_INDEX_INSTRUMENTS: Record<MStockIndexInstrumentKey, { label: string; aliases: readonly string[] }> = {
+  NIFTY50: { label: 'NIFTY 50', aliases: ['NIFTY50'] },
+  BANKNIFTY: { label: 'NIFTY BANK', aliases: ['NIFTYBANK', 'BANKNIFTY'] }
+};
+
+export interface MStockIndexInstrumentCandidate {
+  token: string;
+  symbol: string;
+  name: string;
+  expiry?: string;
+  strike?: number;
+  instrumentType: string;
+  exchange: string;
+}
+
+export function findMStockIndexInstrument<T extends MStockIndexInstrumentCandidate>(
+  records: readonly T[],
+  indexKey: string
+): T | null {
+  if (!Object.hasOwn(MSTOCK_INDEX_INSTRUMENTS, indexKey)) return null;
+  const definition = MSTOCK_INDEX_INSTRUMENTS[indexKey as MStockIndexInstrumentKey];
+  const aliases = new Set(definition.aliases.map(alias => alias.replace(/[^A-Z0-9]/gi, '').toUpperCase()));
+  const indexTypes = new Set(['EQ', 'INDEX', 'INDICES', 'IDX', 'INDX', 'AMXIDX']);
+  const matches = records.filter(record => {
+    const instrumentType = String(record.instrumentType || '').trim().toUpperCase();
+    const strike = Number(record.strike || 0);
+    const normalizedSymbol = String(record.symbol || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+    const normalizedName = String(record.name || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+    return record.exchange.toUpperCase() === 'NSE' &&
+      /^\d{1,12}$/.test(record.token) &&
+      indexTypes.has(instrumentType) &&
+      !String(record.expiry || '').trim() &&
+      Number.isFinite(strike) && strike === 0 &&
+      (aliases.has(normalizedSymbol) || aliases.has(normalizedName));
+  });
+  matches.sort((a, b) => {
+    const aExactSymbol = aliases.has(a.symbol.replace(/[^A-Z0-9]/gi, '').toUpperCase()) ? 0 : 1;
+    const bExactSymbol = aliases.has(b.symbol.replace(/[^A-Z0-9]/gi, '').toUpperCase()) ? 0 : 1;
+    return aExactSymbol - bExactSymbol || a.token.localeCompare(b.token);
+  });
+  return matches[0] || null;
+}
 
 export interface MStockDataDownloadInput {
   operation: MStockDataDownloadOperation;
@@ -182,8 +226,102 @@ export const MSTOCK_INDEX_BASKETS: Record<MStockIndexBasketKey, MStockIndexBaske
 export interface MStockBulkIndexDownloadInput {
   indexKey: MStockIndexBasketKey;
   operation: 'intraday' | 'historical';
+  interval?: 'ONE_MINUTE' | 'ONE_DAY';
   fromDate?: string;
   toDate?: string;
+}
+
+export type MStockBulkPersistenceTable = 'RAW_MSTOCK_OHLC' | 'RAW_MSTOCK_CANDLES';
+
+export function getMStockBulkPersistenceTable(interval: 'ONE_MINUTE' | 'ONE_DAY'): MStockBulkPersistenceTable {
+  return interval === 'ONE_DAY' ? 'RAW_MSTOCK_OHLC' : 'RAW_MSTOCK_CANDLES';
+}
+
+export type MStockBulkPersistenceStatus = 'SUCCESS' | 'PARTIAL' | 'FAILED';
+
+export function getMStockBulkPersistenceStatus(
+  rowsAffected: number,
+  rowsVerified: number,
+  errorCount: number
+): MStockBulkPersistenceStatus {
+  if (rowsVerified <= 0) return 'FAILED';
+  if (rowsVerified !== rowsAffected || errorCount > 0) return 'PARTIAL';
+  return 'SUCCESS';
+}
+
+export function getMStockRateLimitDelayMs(
+  retryAfter: string | undefined,
+  retryIndex: number,
+  now = Date.now()
+): number {
+  const maxDelayMs = 30_000;
+  const retryAfterValue = String(retryAfter || '').trim();
+  if (retryAfterValue) {
+    const retryAfterSeconds = Number(retryAfterValue);
+    if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0) {
+      return Math.min(Math.ceil(retryAfterSeconds * 1000), maxDelayMs);
+    }
+    const retryAfterDate = Date.parse(retryAfterValue);
+    if (Number.isFinite(retryAfterDate)) {
+      return Math.min(Math.max(0, retryAfterDate - now), maxDelayMs);
+    }
+  }
+  return Math.min(1000 * (2 ** Math.max(0, retryIndex)), maxDelayMs);
+}
+
+export async function retryMStockRateLimitedRequest<T extends {
+  status: number;
+  retryAfter?: string;
+}>(
+  request: () => Promise<T>,
+  wait: (delayMs: number) => Promise<void> = delayMs => new Promise(resolve => setTimeout(resolve, delayMs)),
+  maxRetries = 3
+): Promise<T> {
+  const retryLimit = Math.max(0, Math.floor(maxRetries));
+  for (let retryIndex = 0; ; retryIndex += 1) {
+    const response = await request();
+    if (response.status !== 429 || retryIndex >= retryLimit) return response;
+    await wait(getMStockRateLimitDelayMs(response.retryAfter, retryIndex));
+  }
+}
+
+export function normalizeMStockBulkPersistenceResponse<T extends {
+  ok: boolean;
+  targetTable?: string;
+  rowsWritten?: number;
+  error?: string;
+}>(response: T, expectedTable: MStockBulkPersistenceTable): T {
+  if (!response.ok) return response;
+
+  const rowsWritten = Number(response.rowsWritten || 0);
+  const reportedTable = response.targetTable?.toUpperCase() || expectedTable;
+  if (reportedTable !== expectedTable) {
+    return {
+      ...response,
+      ok: false,
+      error: `The server reported success but confirmed ${rowsWritten.toLocaleString()} rows for ${reportedTable}; expected ${expectedTable}.`
+    };
+  }
+  if (!Number.isFinite(rowsWritten) || rowsWritten <= 0) {
+    return {
+      ...response,
+      ok: false,
+      error: `The server reported success but confirmed 0 rows in ${expectedTable}.`
+    };
+  }
+
+  return response;
+}
+
+export function normalizeMStockBulkCandleRow(
+  row: unknown,
+  interval: 'ONE_MINUTE' | 'ONE_DAY'
+): unknown {
+  if (interval !== 'ONE_DAY') return row;
+  if (Array.isArray(row)) return row.slice(0, 5);
+  if (!row || typeof row !== 'object') return row;
+  const candle = row as Record<string, unknown>;
+  return [candle.timestamp ?? candle.time ?? candle.date, candle.open, candle.high, candle.low, candle.close];
 }
 
 export function validateMStockBulkIndexDownloadInput(
@@ -197,9 +335,15 @@ export function validateMStockBulkIndexDownloadInput(
     return 'Choose NIFTY50, BANKNIFTY, or SENSEX.';
   }
   if (request.operation !== 'intraday' && request.operation !== 'historical') {
-    return 'Choose intraday (today) or historical (date range) for 1-minute candle download.';
+    return 'Choose intraday (today) or historical (date range) for the constituent download.';
   }
-  if (request.operation === 'intraday') return null;
+  const interval = request.interval || 'ONE_MINUTE';
+  if (interval !== 'ONE_MINUTE' && interval !== 'ONE_DAY') {
+    return 'Choose 1-minute or daily OHLC history.';
+  }
+  if (request.operation === 'intraday') {
+    return interval === 'ONE_MINUTE' ? null : 'Intraday constituent downloads support 1-minute data only.';
+  }
 
   const fromDate = String(request.fromDate || '');
   const toDate = String(request.toDate || '');
@@ -211,8 +355,9 @@ export function validateMStockBulkIndexDownloadInput(
     return `Historical dates must be on or before ${latestAllowedDate}.`;
   }
   const rangeDays = getInclusiveDateRangeDays(fromDate, toDate);
-  if (rangeDays > 31) {
-    return 'Limit bulk 1-minute historical downloads to 31 calendar days or fewer.';
+  const maxRangeDays = interval === 'ONE_DAY' ? 366 : 31;
+  if (rangeDays > maxRangeDays) {
+    return `Limit bulk ${interval === 'ONE_DAY' ? 'daily OHLC' : '1-minute'} historical downloads to ${maxRangeDays} calendar days or fewer.`;
   }
   return null;
 }

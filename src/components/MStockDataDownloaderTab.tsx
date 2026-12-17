@@ -1,15 +1,19 @@
 import { useState } from 'react';
-import { AlertCircle, CheckCircle2, Database, Download, Layers, Search, Send, Shield, Table } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Database, Download, Layers, Search, Send, Shield, Table, X } from 'lucide-react';
 import { getIstDateString, getMStockCandleIstDate } from '../breakout/liveQuote';
 import {
+  getMStockBulkPersistenceTable,
+  normalizeMStockBulkPersistenceResponse,
   MSTOCK_DOWNLOADER_INTERVALS,
-  MSTOCK_INDEX_BASKETS
+  MSTOCK_INDEX_BASKETS,
+  MSTOCK_INDEX_INSTRUMENTS
 } from '../utils/mstockDataDownloader';
 import { readJsonApiResponse } from '../utils/apiResponse';
 import type {
   MStockDataDownloadExchange,
   MStockDataDownloadOperation,
   MStockDataDownloadQuoteMode,
+  MStockIndexInstrumentKey,
   MStockIndexBasketKey
 } from '../utils/mstockDataDownloader';
 
@@ -69,7 +73,7 @@ interface MStockBulkIndexResult {
   indexKey?: MStockIndexBasketKey;
   indexLabel?: string;
   operation?: 'intraday' | 'historical';
-  interval?: 'ONE_MINUTE';
+  interval?: 'ONE_MINUTE' | 'ONE_DAY';
   fromDate?: string;
   toDate?: string;
   source?: string;
@@ -114,7 +118,7 @@ function downloadText(filename: string, content: string, mimeType: string): void
 
 export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: MStockDataDownloaderTabProps) {
   const today = getIstDateString();
-  const [downloadMode, setDownloadMode] = useState<'single' | 'bulk'>('single');
+  const [downloadMode, setDownloadMode] = useState<'single' | 'bulk' | 'index'>('single');
   const [operation, setOperation] = useState<MStockDataDownloadOperation>('intraday');
   const [exchange, setExchange] = useState<MStockDataDownloadExchange>('NSE');
   const [instrumentQuery, setInstrumentQuery] = useState('');
@@ -129,9 +133,12 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
   const [quoteMode, setQuoteMode] = useState<MStockDataDownloadQuoteMode>('OHLC');
   const [requestLoading, setRequestLoading] = useState(false);
   const [result, setResult] = useState<MStockDownloadResult | null>(null);
+  const [indexInstrumentKey, setIndexInstrumentKey] = useState<MStockIndexInstrumentKey>('NIFTY50');
+  const [indexLoading, setIndexLoading] = useState(false);
 
   const [bulkIndexKey, setBulkIndexKey] = useState<MStockIndexBasketKey>('NIFTY50');
-  const [bulkOperation, setBulkOperation] = useState<'intraday' | 'historical'>('intraday');
+  const [bulkOperation, setBulkOperation] = useState<'intraday' | 'historical'>('historical');
+  const [bulkInterval, setBulkInterval] = useState<'ONE_MINUTE' | 'ONE_DAY'>('ONE_DAY');
   const [bulkFromDate, setBulkFromDate] = useState(today);
   const [bulkToDate, setBulkToDate] = useState(today);
   const [bulkLoading, setBulkLoading] = useState(false);
@@ -142,9 +149,13 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
     ok: boolean;
     targetTable?: string;
     symbolsStored?: number;
+    rowsAffected?: number;
     candlesWritten?: number;
     rowsWritten?: number;
+    schemaName?: string | null;
     batchId?: string;
+    errors?: string[];
+    auditError?: string;
     error?: string;
   } | null>(null);
   const [autoPersistOci, setAutoPersistOci] = useState(false);
@@ -163,12 +174,14 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
         body: JSON.stringify({
           indexKey: targetBulk.indexKey || bulkIndexKey,
           operation: targetBulk.operation || bulkOperation,
+          interval: targetBulk.interval || bulkInterval,
           stocks: targetBulk.stocks,
           source: targetBulk.source || 'MSTOCK_BULK_DOWNLOADER'
         })
       });
       const data = await readJsonApiResponse<any>(resp, 'OCI Raw Tables Persistence');
-      setPersistResult(data);
+      const expectedTable = getMStockBulkPersistenceTable(targetBulk.interval || bulkInterval);
+      setPersistResult(normalizeMStockBulkPersistenceResponse(data, expectedTable));
     } catch (err: any) {
       setPersistResult({ ok: false, error: err?.message || 'OCI Raw Tables persistence failed.' });
     } finally {
@@ -190,7 +203,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
         body: JSON.stringify({
           operation: targetResult.operation || operation,
           instrument: targetResult.instrument,
-          interval,
+          interval: String(targetResult.request?.parameters?.interval || interval),
           response: targetResult.response,
           source: targetResult.source || 'MSTOCK_SINGLE_DOWNLOADER'
         })
@@ -232,8 +245,8 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
     }
   };
 
-  const sendRequest = async () => {
-    if (!sessionToken || !selectedInstrument) return;
+  const sendRequest = async (targetInstrument: MStockInstrument | null = selectedInstrument) => {
+    if (!sessionToken || !targetInstrument) return;
     setRequestLoading(true);
     setResult(null);
     setPersistResult(null);
@@ -246,14 +259,14 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
         },
         body: JSON.stringify({
           operation,
-          exchange: selectedInstrument.exchange,
-          instrumentToken: selectedInstrument.token,
+          exchange: targetInstrument.exchange,
+          instrumentToken: targetInstrument.token,
           interval,
           fromDate,
           toDate,
           quoteMode,
-          symbol: selectedInstrument.symbol,
-          name: selectedInstrument.name
+          symbol: targetInstrument.symbol,
+          name: targetInstrument.name
         })
       });
       const data = await readJsonApiResponse<MStockDownloadResult>(response, 'MStock data request');
@@ -265,6 +278,37 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
       setResult({ ok: false, error: error?.message || 'The MStock data request could not be completed.' });
     } finally {
       setRequestLoading(false);
+    }
+  };
+
+  const sendIndexRequest = async () => {
+    if (!sessionToken) return;
+    setIndexLoading(true);
+    setResult(null);
+    setPersistResult(null);
+    setSelectedInstrument(null);
+    try {
+      const params = new URLSearchParams({ indexKey: indexInstrumentKey });
+      const response = await fetch(`/api/mstock/data-downloader/instruments?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${sessionToken}` }
+      });
+      const data = await readJsonApiResponse<{
+        ok?: boolean;
+        error?: string;
+        instruments?: MStockInstrument[];
+        instrumentMasterDate?: string | null;
+      }>(response, 'Index instrument lookup');
+      if (!response.ok || !data?.ok || !data.instruments?.[0]) {
+        throw new Error(data?.error || `Index instrument lookup failed (HTTP ${response.status}).`);
+      }
+      const instrument = data.instruments[0];
+      setSelectedInstrument(instrument);
+      setInstrumentMasterDate(data.instrumentMasterDate || null);
+      await sendRequest(instrument);
+    } catch (error: any) {
+      setResult({ ok: false, error: error?.message || 'Could not resolve the index in the MStock instrument master.' });
+    } finally {
+      setIndexLoading(false);
     }
   };
 
@@ -284,11 +328,12 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
         body: JSON.stringify({
           indexKey: bulkIndexKey,
           operation: bulkOperation,
+          interval: bulkInterval,
           fromDate: bulkFromDate,
           toDate: bulkToDate
         })
       });
-      const data = await readJsonApiResponse<MStockBulkIndexResult>(response, 'Bulk index 1-minute candle download');
+      const data = await readJsonApiResponse<MStockBulkIndexResult>(response, 'Bulk constituent OHLC download');
       setBulkResult(data as MStockBulkIndexResult);
       const firstOk = Array.isArray(data?.stocks) ? data.stocks.find(s => s.status === 'ok') : null;
       if (firstOk) setInspectedBulkSymbol(firstOk.symbol);
@@ -299,7 +344,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
       setBulkResult({
         ok: false,
         indexKey: bulkIndexKey,
-        error: error?.message || 'The bulk index 1-minute candle download could not be completed.'
+        error: error?.message || 'The bulk constituent OHLC download could not be completed.'
       });
     } finally {
       setBulkLoading(false);
@@ -344,19 +389,23 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
   const exportBulkJson = () => {
     if (!bulkResult) return;
     const key = bulkResult.indexKey || bulkIndexKey;
-    downloadText(`${key}_1m_${bulkOperation}_${new Date().toISOString().replace(/[:.]/g, '-')}.json`, JSON.stringify(bulkResult, null, 2), 'application/json');
+    const intervalLabel = bulkResult.interval === 'ONE_DAY' ? '1d_ohlc' : '1m_ohlcv';
+    downloadText(`${key}_${intervalLabel}_${bulkResult.operation || bulkOperation}_${new Date().toISOString().replace(/[:.]/g, '-')}.json`, JSON.stringify(bulkResult, null, 2), 'application/json');
   };
 
   const exportBulkCsv = () => {
     if (!bulkResult?.stocks?.length) return;
+    const isDaily = bulkResult.interval === 'ONE_DAY';
     const rows: unknown[][] = [
-      ['Index', 'Symbol', 'ScripSymbol', 'Token', 'Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume']
+      isDaily
+        ? ['Index', 'Symbol', 'ScripSymbol', 'Token', 'Date', 'Open', 'High', 'Low', 'Close']
+        : ['Index', 'Symbol', 'ScripSymbol', 'Token', 'Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume']
     ];
     for (const stock of bulkResult.stocks) {
       if (stock.status !== 'ok' || !Array.isArray(stock.candles)) continue;
       for (const candle of stock.candles) {
         const vals = Array.isArray(candle) ? candle : [];
-        rows.push([
+        const row = [
           bulkResult.indexKey || bulkIndexKey,
           stock.symbol,
           stock.scripSymbol || '',
@@ -365,28 +414,33 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
           vals[1] ?? '',
           vals[2] ?? '',
           vals[3] ?? '',
-          vals[4] ?? '',
-          vals[5] ?? ''
-        ]);
+          vals[4] ?? ''
+        ];
+        if (!isDaily) row.push(vals[5] ?? '');
+        rows.push(row);
       }
     }
     if (rows.length <= 1) return;
     const csv = rows.map(row => row.map(csvCell).join(',')).join('\r\n');
     const key = bulkResult.indexKey || bulkIndexKey;
-    downloadText(`${key}_1m_${bulkOperation}_${bulkResult.fromDate || today}_to_${bulkResult.toDate || today}.csv`, csv, 'text/csv;charset=utf-8');
+    const intervalLabel = isDaily ? '1d_ohlc' : '1m_ohlcv';
+    downloadText(`${key}_${intervalLabel}_${bulkResult.fromDate || today}_to_${bulkResult.toDate || today}.csv`, csv, 'text/csv;charset=utf-8');
   };
 
   const exportSingleBulkStockCsv = (stock: BulkStockCandleResult) => {
     if (!Array.isArray(stock.candles) || stock.candles.length === 0) return;
+    const isDaily = bulkResult?.interval === 'ONE_DAY';
     const rows: unknown[][] = [
-      ['Symbol', 'Token', 'Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume'],
+      isDaily ? ['Symbol', 'Token', 'Date', 'Open', 'High', 'Low', 'Close'] : ['Symbol', 'Token', 'Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume'],
       ...stock.candles.map(candle => {
         const vals = Array.isArray(candle) ? candle : [];
-        return [stock.symbol, stock.token || '', vals[0] ?? '', vals[1] ?? '', vals[2] ?? '', vals[3] ?? '', vals[4] ?? '', vals[5] ?? ''];
+        const row = [stock.symbol, stock.token || '', vals[0] ?? '', vals[1] ?? '', vals[2] ?? '', vals[3] ?? '', vals[4] ?? ''];
+        if (!isDaily) row.push(vals[5] ?? '');
+        return row;
       })
     ];
     const csv = rows.map(row => row.map(csvCell).join(',')).join('\r\n');
-    downloadText(`${stock.symbol}_1m_${bulkResult?.fromDate || today}.csv`, csv, 'text/csv;charset=utf-8');
+    downloadText(`${stock.symbol}_${isDaily ? '1d_ohlc' : '1m_ohlcv'}_${bulkResult?.fromDate || today}.csv`, csv, 'text/csv;charset=utf-8');
   };
 
   const inspectedStock = bulkResult?.stocks?.find(s => s.symbol === inspectedBulkSymbol) || null;
@@ -422,10 +476,10 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
           <section aria-labelledby="downloader-request-title" className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-4 sm:p-5">
             <div>
               <h3 id="downloader-request-title" className="text-sm font-bold text-white">Request setup</h3>
-              <p className="mt-1 text-xs text-slate-400">Choose single-instrument query or bulk 1-minute download for all stocks in NIFTY50, BANKNIFTY, or SENSEX.</p>
+              <p className="mt-1 text-xs text-slate-400">Choose a single-instrument query or download constituent OHLC data for NIFTY50, BANKNIFTY, or SENSEX.</p>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-800 bg-slate-950 p-1">
+            <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-800 bg-slate-950 p-1">
               <button
                 type="button"
                 onClick={() => { setDownloadMode('single'); setPersistResult(null); }}
@@ -438,7 +492,22 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                 onClick={() => { setDownloadMode('bulk'); setPersistResult(null); }}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'bulk' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
               >
-                <Layers className="h-3.5 w-3.5" /> Index Basket (1m)
+                <Layers className="h-3.5 w-3.5" /> Index Constituents
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDownloadMode('index');
+                  setOperation('historical');
+                  setInterval('ONE_MINUTE');
+                  setExchange('NSE');
+                  setSelectedInstrument(null);
+                  setResult(null);
+                  setPersistResult(null);
+                }}
+                className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'index' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+              >
+                Index Instrument
               </button>
             </div>
 
@@ -454,6 +523,14 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                 className="h-4 w-4 rounded border-slate-700 bg-slate-950 accent-emerald-500"
               />
             </label>
+            <p className="-mt-2 px-1 text-[10px] text-slate-400">
+              If persisted, this download will be stored in{' '}
+              <span className="font-mono text-emerald-300">
+                {downloadMode === 'bulk'
+                  ? getMStockBulkPersistenceTable(bulkResult?.interval || bulkInterval)
+                  : operation !== 'quote' ? 'RAW_MSTOCK_CANDLES' : 'RAW_MSTOCK_QUOTES'}
+              </span>.
+            </p>
 
             {downloadMode === 'bulk' ? (
               <div className="space-y-4">
@@ -483,14 +560,20 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                 </div>
 
                 <label className="grid gap-1.5 text-xs font-medium text-slate-300">
-                  1-Minute candle source
+                  Constituent data request
                   <select
-                    value={bulkOperation}
-                    onChange={event => { setBulkOperation(event.target.value as 'intraday' | 'historical'); setBulkResult(null); }}
+                    value={`${bulkOperation}-${bulkInterval}`}
+                    onChange={event => {
+                      const [nextOperation, nextInterval] = event.target.value.split('-');
+                      setBulkOperation(nextOperation as 'intraday' | 'historical');
+                      setBulkInterval(nextInterval as 'ONE_MINUTE' | 'ONE_DAY');
+                      setBulkResult(null);
+                    }}
                     className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
                   >
-                    <option value="intraday">Intraday · Today full session (09:15 IST onward)</option>
-                    <option value="historical">Historical · Date range (1-min, up to 31 days)</option>
+                    <option value="intraday-ONE_MINUTE">Intraday · Today full session (1-minute OHLCV)</option>
+                    <option value="historical-ONE_MINUTE">Historical · Date range (1-minute OHLCV, up to 31 days)</option>
+                    <option value="historical-ONE_DAY">Historical · Date range (daily OHLC only, up to 366 days)</option>
                   </select>
                 </label>
 
@@ -504,7 +587,11 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                       To date (IST)
                       <input type="date" value={bulkToDate} max={today} onChange={event => setBulkToDate(event.target.value)} className="min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2 py-2.5 text-xs text-white" />
                     </label>
-                    <p className="col-span-2 text-[10px] leading-relaxed text-slate-500">Fetches 1-minute NSE equity candles (09:15–15:30 IST) for every {MSTOCK_INDEX_BASKETS[bulkIndexKey].label} constituent. Max 31 calendar days per batch.</p>
+                    <p className="col-span-2 text-[10px] leading-relaxed text-slate-500">
+                      {bulkInterval === 'ONE_DAY'
+                        ? `Fetches one daily OHLC row per trading date for every ${MSTOCK_INDEX_BASKETS[bulkIndexKey].label} constituent. Volume is omitted. Max 366 calendar days per batch.`
+                        : `Fetches 1-minute NSE equity OHLCV candles (09:15–15:30 IST) for every ${MSTOCK_INDEX_BASKETS[bulkIndexKey].label} constituent. Max 31 calendar days per batch.`}
+                    </p>
                   </div>
                 )}
 
@@ -517,9 +604,125 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                   <Download className="h-4 w-4" />
                   {bulkLoading
                     ? `Downloading ${MSTOCK_INDEX_BASKETS[bulkIndexKey].symbols.length} stocks…`
-                    : `Download all ${MSTOCK_INDEX_BASKETS[bulkIndexKey].symbols.length} ${MSTOCK_INDEX_BASKETS[bulkIndexKey].label} stocks (1m)`}
+                    : `Download ${MSTOCK_INDEX_BASKETS[bulkIndexKey].symbols.length} ${MSTOCK_INDEX_BASKETS[bulkIndexKey].label} stocks (${bulkInterval === 'ONE_DAY' ? 'daily OHLC' : '1m OHLCV'})`}
                 </button>
-                <p className="text-center text-[10px] text-slate-500">Downloads verified MStock 1-minute candles per constituent; missing symbols remain explicitly marked.</p>
+                <p className="text-center text-[10px] text-slate-500">Downloads verified MStock data per constituent; missing symbols remain explicitly marked.</p>
+              </div>
+            ) : downloadMode === 'index' ? (
+              <div className="space-y-4">
+                <p className="text-xs leading-relaxed text-slate-400">Download candles or a quote snapshot for the index instrument itself. This does not loop through the index constituents.</p>
+                <div className="space-y-2 rounded-xl border border-cyan-500/25 bg-cyan-500/5 p-3">
+                  <p className="text-xs font-semibold text-cyan-100">Need historical OHLC for each constituent stock?</p>
+                  <p className="text-[11px] leading-relaxed text-slate-300">Switch to Index Constituents to request daily OHLC separately for every stock in the matching constituent list.</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDownloadMode('bulk');
+                      setBulkIndexKey(indexInstrumentKey === 'BANKNIFTY' ? 'BANKNIFTY' : 'NIFTY50');
+                      setBulkOperation('historical');
+                      setBulkInterval('ONE_DAY');
+                      setBulkResult(null);
+                      setPersistResult(null);
+                    }}
+                    className="w-full rounded-lg border border-cyan-400/30 bg-cyan-500/10 px-3 py-2 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/20"
+                  >
+                    Configure daily constituent OHLC
+                  </button>
+                </div>
+                <label className="grid gap-1.5 text-xs font-medium text-slate-300">
+                  Index instrument
+                  <select
+                    value={indexInstrumentKey}
+                    onChange={event => {
+                      setIndexInstrumentKey(event.target.value as MStockIndexInstrumentKey);
+                      setResult(null);
+                      setSelectedInstrument(null);
+                    }}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
+                  >
+                    {(Object.entries(MSTOCK_INDEX_INSTRUMENTS) as Array<[MStockIndexInstrumentKey, typeof MSTOCK_INDEX_INSTRUMENTS[MStockIndexInstrumentKey]]>).map(([key, index]) => (
+                      <option key={key} value={key}>{index.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="grid gap-1.5 text-xs font-medium text-slate-300">
+                  Index data request
+                  <select
+                    value={operation}
+                    onChange={event => {
+                      setOperation(event.target.value as MStockDataDownloadOperation);
+                      setInterval('ONE_MINUTE');
+                      setResult(null);
+                    }}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
+                  >
+                    <option value="historical">Historical candles · date range</option>
+                    <option value="intraday">Intraday candles · current date</option>
+                    <option value="quote">Market quote · LTP / OHLC</option>
+                  </select>
+                </label>
+                {operation !== 'historical' && (
+                  <p className="-mt-2 text-[10px] leading-relaxed text-slate-400">
+                    {operation === 'quote'
+                      ? 'Quote requests return a current snapshot and do not use a date range. Select Historical candles · date range to choose dates.'
+                      : 'Intraday candles use the current trading date. Select Historical candles · date range to choose dates.'}
+                  </p>
+                )}
+                {operation !== 'quote' && (
+                  <label className="grid gap-1.5 text-xs font-medium text-slate-300">
+                    Candle interval
+                    <select
+                      value={interval}
+                      onChange={event => setInterval(event.target.value)}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
+                    >
+                      {(operation === 'intraday' ? MSTOCK_DOWNLOADER_INTERVALS.intraday : MSTOCK_DOWNLOADER_INTERVALS.historical).map(item => (
+                        <option key={item.value} value={item.value}>{item.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {operation === 'quote' && (
+                  <label className="grid gap-1.5 text-xs font-medium text-slate-300">
+                    Quote mode
+                    <select
+                      value={quoteMode}
+                      onChange={event => setQuoteMode(event.target.value as MStockDataDownloadQuoteMode)}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
+                    >
+                      <option value="LTP">LTP</option>
+                      <option value="OHLC">OHLC</option>
+                    </select>
+                  </label>
+                )}
+                {operation === 'historical' && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <p className="col-span-2 text-xs font-semibold text-cyan-200">Historical candle date range (IST)</p>
+                    <label className="grid gap-1.5 text-xs font-medium text-slate-300">
+                      From date (IST)
+                      <input type="date" value={fromDate} max={today} onChange={event => setFromDate(event.target.value)} className="min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2 py-2.5 text-xs text-white" />
+                    </label>
+                    <label className="grid gap-1.5 text-xs font-medium text-slate-300">
+                      To date (IST)
+                      <input type="date" value={toDate} max={today} onChange={event => setToDate(event.target.value)} className="min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2 py-2.5 text-xs text-white" />
+                    </label>
+                    <p className="col-span-2 text-[10px] leading-relaxed text-slate-500">Historical requests cover 09:15–15:30 IST. Limits: 31 days for minute candles or 366 days for daily candles.</p>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={sendIndexRequest}
+                  disabled={indexLoading || requestLoading || (operation === 'historical' && (!fromDate || !toDate))}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-cyan-600 px-3 py-2.5 text-sm font-bold text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Download className="h-4 w-4" />
+                  {indexLoading || requestLoading
+                    ? `${operation === 'quote' ? 'Fetching' : 'Downloading'} ${MSTOCK_INDEX_INSTRUMENTS[indexInstrumentKey].label}…`
+                    : operation === 'quote'
+                      ? `Get ${MSTOCK_INDEX_INSTRUMENTS[indexInstrumentKey].label} ${quoteMode} quote`
+                      : `Download ${MSTOCK_INDEX_INSTRUMENTS[indexInstrumentKey].label} OHLC`}
+                </button>
+                <p className="text-center text-[10px] text-slate-500">Uses the current NSE cash-index entry in MStock’s ScripMaster; derivative contracts are not substituted. Quotes are snapshots; candles are time series.</p>
               </div>
             ) : (
               <>
@@ -657,7 +860,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
 
             <button
               type="button"
-              onClick={sendRequest}
+              onClick={() => sendRequest()}
               disabled={!selectedInstrument || requestLoading || (operation === 'historical' && (!fromDate || !toDate))}
               className="flex w-full items-center justify-center gap-2 rounded-lg bg-cyan-600 px-3 py-2.5 text-sm font-bold text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -673,8 +876,12 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
               <>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <h3 id="downloader-response-title" className="text-sm font-bold text-white">Bulk Index 1-Minute Candles</h3>
-                    <p className="mt-1 text-xs text-slate-400">All constituent NSE 1-minute OHLCV candles exported together as one CSV or JSON bundle.</p>
+                    <h3 id="downloader-response-title" className="text-sm font-bold text-white">Bulk Index Constituent OHLC</h3>
+                    <p className="mt-1 text-xs text-slate-400">
+                      {bulkResult?.interval === 'ONE_DAY'
+                        ? 'Daily OHLC rows for each constituent are exported together; volume is omitted.'
+                        : 'Constituent NSE 1-minute OHLCV candles are exported together as one CSV or JSON bundle.'}
+                    </p>
                   </div>
                   {bulkResult?.ok && (bulkResult.totalCandles || 0) > 0 && (
                     <div className="flex flex-wrap gap-2">
@@ -692,7 +899,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                     {persistResult.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" /> : <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />}
                     <span>
                       {persistResult.ok
-                        ? `Persisted ${persistResult.symbolsStored} symbols (${(persistResult.candlesWritten ?? persistResult.rowsWritten ?? 0).toLocaleString()} rows) into OCI ${persistResult.targetTable || 'RAW_MSTOCK_CANDLES'}${persistResult.batchId ? ` · batch ${persistResult.batchId}` : ''}`
+                        ? `Confirmed ${(persistResult.rowsWritten ?? 0).toLocaleString()} rows for ${persistResult.symbolsStored ?? 0} symbols in OCI ${persistResult.schemaName ? `schema ${persistResult.schemaName}, ` : ''}${persistResult.targetTable || getMStockBulkPersistenceTable(bulkResult?.interval || bulkInterval)}${persistResult.batchId ? ` · batch ${persistResult.batchId}` : ''}${persistResult.auditError ? ` · audit warning: ${persistResult.auditError}` : ''}`
                         : persistResult.error}
                     </span>
                   </div>
@@ -700,7 +907,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
 
                 {bulkLoading && (
                   <div role="status" className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-cyan-100">
-                    Fetching MStock 1-minute candles for {MSTOCK_INDEX_BASKETS[bulkIndexKey].symbols.length} {MSTOCK_INDEX_BASKETS[bulkIndexKey].label} underlying stocks…
+                    Fetching MStock {bulkInterval === 'ONE_DAY' ? 'daily OHLC' : '1-minute candles'} for {MSTOCK_INDEX_BASKETS[bulkIndexKey].symbols.length} {MSTOCK_INDEX_BASKETS[bulkIndexKey].label} underlying stocks…
                   </div>
                 )}
 
@@ -712,7 +919,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                         <strong>{bulkResult.ok ? `${bulkResult.indexLabel} download complete` : `${bulkResult.indexLabel || bulkIndexKey} bulk download failed`}</strong>
                         <p className="mt-1 break-words">
                           {bulkResult.error ||
-                            `${bulkResult.symbolsSucceeded ?? 0} of ${bulkResult.symbolsRequested ?? 0} stocks succeeded · ${(bulkResult.totalCandles ?? 0).toLocaleString()} total 1-minute candles · ${bulkResult.fromDate} to ${bulkResult.toDate}`}
+                            `${bulkResult.symbolsSucceeded ?? 0} of ${bulkResult.symbolsRequested ?? 0} stocks succeeded · ${(bulkResult.totalCandles ?? 0).toLocaleString()} ${bulkResult.interval === 'ONE_DAY' ? 'daily OHLC rows' : '1-minute candles'} · ${bulkResult.fromDate} to ${bulkResult.toDate}`}
                         </p>
                       </div>
                     </div>
@@ -725,7 +932,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                               <th className="border-b border-slate-800 px-3 py-2">Symbol</th>
                               <th className="border-b border-slate-800 px-3 py-2">Token</th>
                               <th className="border-b border-slate-800 px-3 py-2">Status</th>
-                              <th className="border-b border-slate-800 px-3 py-2 text-right">Candles</th>
+                              <th className="border-b border-slate-800 px-3 py-2 text-right">{bulkResult.interval === 'ONE_DAY' ? 'OHLC rows' : 'Candles'}</th>
                               <th className="border-b border-slate-800 px-3 py-2">Range</th>
                               <th className="border-b border-slate-800 px-3 py-2 text-right">Actions</th>
                             </tr>
@@ -764,17 +971,17 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                     {inspectedStock && inspectedStock.candles.length > 0 && (
                       <div>
                         <p className="mb-2 text-xs text-slate-300">
-                          Previewing <strong>{inspectedStock.symbol}</strong> ({inspectedStock.candleCount.toLocaleString()} 1-minute candles)
+                          Previewing <strong>{inspectedStock.symbol}</strong> ({inspectedStock.candleCount.toLocaleString()} {bulkResult.interval === 'ONE_DAY' ? 'daily OHLC rows' : '1-minute candles'})
                         </p>
                         <div className="max-h-72 overflow-auto rounded-xl border border-slate-800">
                           <table className="min-w-[680px] w-full border-collapse text-left text-xs">
                             <thead className="sticky top-0 bg-slate-950 text-slate-400">
-                              <tr>{['Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume'].map(h => <th key={h} className="border-b border-slate-800 px-3 py-2">{h}</th>)}</tr>
+                              <tr>{(bulkResult.interval === 'ONE_DAY' ? ['Date', 'Open', 'High', 'Low', 'Close'] : ['Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume']).map(h => <th key={h} className="border-b border-slate-800 px-3 py-2">{h}</th>)}</tr>
                             </thead>
                             <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums text-slate-200">
                               {inspectedStock.candles.slice(0, 500).map((row, idx) => (
                                 <tr key={`${inspectedStock.symbol}-${idx}`}>
-                                  {[0, 1, 2, 3, 4, 5].map(col => <td key={col} className="whitespace-nowrap px-3 py-1.5">{Array.isArray(row) ? String(row[col] ?? '—') : '—'}</td>)}
+                                  {(bulkResult.interval === 'ONE_DAY' ? [0, 1, 2, 3, 4] : [0, 1, 2, 3, 4, 5]).map(col => <td key={col} className="whitespace-nowrap px-3 py-1.5">{Array.isArray(row) ? String(row[col] ?? '—') : '—'}</td>)}
                                 </tr>
                               ))}
                             </tbody>
@@ -789,7 +996,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                   <div className="flex min-h-64 flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center">
                     <Layers className="h-8 w-8 text-slate-600" />
                     <p className="mt-3 text-sm font-semibold text-slate-300">Select NIFTY50, BANKNIFTY, or SENSEX</p>
-                    <p className="mt-1 max-w-sm text-xs text-slate-500">Download 1-minute OHLCV candles for every underlying constituent stock at once and export them in one CSV or JSON file.</p>
+                    <p className="mt-1 max-w-sm text-xs text-slate-500">Download daily OHLC rows or 1-minute OHLCV candles for every underlying constituent stock at once.</p>
                   </div>
                 )}
               </>
@@ -821,7 +1028,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                 {persistResult.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" /> : <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />}
                 <span>
                   {persistResult.ok
-                    ? `Persisted ${(persistResult.rowsWritten ?? 0).toLocaleString()} row(s) into OCI ${persistResult.targetTable || 'RAW_MSTOCK_CANDLES'}.`
+                    ? `Confirmed ${(persistResult.rowsWritten ?? 0).toLocaleString()} row(s) in OCI ${persistResult.schemaName ? `schema ${persistResult.schemaName}, ` : ''}${persistResult.targetTable || 'RAW_MSTOCK_CANDLES'}${persistResult.batchId ? ` · batch ${persistResult.batchId}` : ''}.${persistResult.auditError ? ` Audit warning: ${persistResult.auditError}` : ''}`
                     : persistResult.error}
                 </span>
               </div>
@@ -914,6 +1121,40 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
               </>
             )}
           </section>
+        </div>
+      )}
+
+      {persistResult && !persistResult.ok && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4" role="alertdialog" aria-modal="true" aria-labelledby="oci-persistence-alert-title">
+          <div className="w-full max-w-lg space-y-4 rounded-2xl border border-rose-500/30 bg-slate-950 p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
+                <div>
+                  <h3 id="oci-persistence-alert-title" className="text-base font-bold text-white">OCI persistence not confirmed</h3>
+                  <p className="mt-1 break-words text-sm text-rose-100">{persistResult.error || 'The server could not confirm the requested rows in OCI.'}</p>
+                </div>
+              </div>
+              <button type="button" onClick={() => setPersistResult(null)} aria-label="Close persistence error" className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"><X className="h-4 w-4" /></button>
+            </div>
+            <dl className="grid grid-cols-2 gap-2 rounded-xl border border-slate-800 bg-slate-900 p-3 text-xs">
+              {persistResult.targetTable && <><dt className="text-slate-400">Target table</dt><dd className="break-all font-mono text-white">{persistResult.targetTable}</dd></>}
+              {persistResult.schemaName && <><dt className="text-slate-400">OCI schema</dt><dd className="break-all font-mono text-white">{persistResult.schemaName}</dd></>}
+              {persistResult.rowsAffected !== undefined && <><dt className="text-slate-400">Rows reported affected</dt><dd className="font-mono text-white">{persistResult.rowsAffected.toLocaleString()}</dd></>}
+              {persistResult.rowsWritten !== undefined && <><dt className="text-slate-400">Rows verified by batch</dt><dd className="font-mono text-white">{persistResult.rowsWritten.toLocaleString()}</dd></>}
+              {persistResult.batchId && <><dt className="text-slate-400">Batch ID</dt><dd className="break-all font-mono text-white">{persistResult.batchId}</dd></>}
+            </dl>
+            {persistResult.errors && persistResult.errors.length > 0 && (
+              <ul className="max-h-32 list-disc space-y-1 overflow-auto pl-5 text-xs text-rose-200">
+                {persistResult.errors.slice(0, 8).map((error, index) => <li key={`${index}-${error}`} className="break-words">{error}</li>)}
+              </ul>
+            )}
+            {persistResult.auditError && <p className="break-words text-xs text-amber-200">Audit record warning: {persistResult.auditError}</p>}
+            <p className="text-xs text-slate-400">Check this schema and table in OCI, and search by the batch ID above before retrying.</p>
+            <div className="flex justify-end">
+              <button type="button" onClick={() => setPersistResult(null)} className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-500">Close</button>
+            </div>
+          </div>
         </div>
       )}
     </div>
