@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import crypto from 'node:crypto';
 import {
   Instrument, InstrumentInput,
   Candle, CandleInput, Timeframe,
@@ -6,22 +7,35 @@ import {
   BhavcopyRow, BhavcopyInput,
   OptionChainSnapshot, OptionChainSnapshotInput,
   OpenContract, OpenContractInput,
-  CorporateAction, CorporateActionInput, CorporateActionType,
+  CorporateAction, CorporateActionInput,
   MarketCalendar, MarketCalendarInput,
-  IngestionLog, IngestionLogInput, IngestionOperation, IngestionStatus,
+  IngestionLog, IngestionLogInput,
   CandleQuery, TickQuery, BhavcopyQuery, OptionChainQuery, OpenContractQuery,
   DailyOHLCV, OptionIVSurface
 } from './marketDataTypes';
+import {
+  OCI_RAW_DDL_STATEMENTS,
+  OCI_RAW_TABLES,
+  OciRawTableName
+} from './ociRawSchema';
 
 /**
  * Reusable Oracle Cloud Autonomous Database / Lakehouse client for Node.js/TypeScript.
  *
  * Uses the official `oracledb` driver in Thin mode (no Instant Client required).
  * Reads credentials from `.env` / `process.env` (`ORACLE_DB_*`).
- *
- * Install driver when ready:
- *   npm install oracledb
  */
+
+export function isOracleConfigured(): boolean {
+  const user = (process.env.ORACLE_DB_USER ?? '').trim();
+  const password = process.env.ORACLE_DB_PASSWORD ?? '';
+  const connectString = (
+    process.env.ORACLE_DB_DSN ??
+    process.env.ORACLE_CONNECT_STRING ??
+    ''
+  ).trim();
+  return Boolean(user && password && connectString);
+}
 
 export interface OracleLakehouseConfig {
   user: string;
@@ -890,12 +904,551 @@ export class OracleLakehouseDb {
     });
   }
 
+  // --- RAW / BRONZE LANDING TABLES (PHASE 1) ---
+
+  async ensureRawTables(): Promise<{
+    created: string[];
+    alreadyExists: string[];
+    errors: Array<{ object: string; error: string }>;
+  }> {
+    const created: string[] = [];
+    const alreadyExists: string[] = [];
+    const errors: Array<{ object: string; error: string }> = [];
+
+    await this.withConnection(async conn => {
+      for (const stmt of OCI_RAW_DDL_STATEMENTS) {
+        try {
+          await conn.execute(stmt.sql, [], { autoCommit: true });
+          created.push(stmt.name);
+        } catch (err: any) {
+          const code = Number(err?.errorNum ?? 0);
+          const msg = String(err?.message || err || '');
+          // ORA-00955: name already used by an existing object; ORA-01408: such column list already indexed
+          if (code === 955 || code === 1408 || /ORA-00955|ORA-01408/i.test(msg)) {
+            alreadyExists.push(stmt.name);
+          } else {
+            errors.push({ object: stmt.name, error: msg });
+          }
+        }
+      }
+    });
+
+    return { created, alreadyExists, errors };
+  }
+
+  async getRawTableStatus(): Promise<{
+    configured: boolean;
+    connected: boolean;
+    rawTablesReady: boolean;
+    tables: Record<string, { exists: boolean; rows: number }>;
+    dateRange: { minDate: string | null; maxDate: string | null };
+    recentRuns: any[];
+    error?: string;
+  }> {
+    const tables: Record<string, { exists: boolean; rows: number }> = {};
+    for (const tbl of OCI_RAW_TABLES) {
+      tables[tbl] = { exists: false, rows: 0 };
+    }
+
+    return this.withConnection(async conn => {
+      const existingRes = await conn.execute(
+        `SELECT table_name FROM user_tables WHERE table_name IN ('RAW_MSTOCK_CANDLES','RAW_MSTOCK_SCRIP_MASTER','RAW_MSTOCK_QUOTES','RAW_INGESTION_RUNS')`
+      );
+      const existingSet = new Set<string>(
+        (existingRes?.rows || []).map((r: any) => String(r.TABLE_NAME || r.table_name || '').toUpperCase())
+      );
+
+      for (const tbl of OCI_RAW_TABLES) {
+        if (existingSet.has(tbl)) {
+          tables[tbl].exists = true;
+          const cntRes = await conn.execute(`SELECT COUNT(*) AS CNT FROM ${tbl}`);
+          const cntRow = cntRes?.rows?.[0] || {};
+          tables[tbl].rows = Number(cntRow.CNT ?? cntRow.cnt ?? 0);
+        }
+      }
+
+      let minDate: string | null = null;
+      let maxDate: string | null = null;
+      if (tables.RAW_MSTOCK_CANDLES.exists) {
+        const rangeRes = await conn.execute(
+          `SELECT MIN(trade_date) AS MIN_D, MAX(trade_date) AS MAX_D FROM RAW_MSTOCK_CANDLES`
+        );
+        const rr = rangeRes?.rows?.[0] || {};
+        minDate = rr.MIN_D ?? rr.min_d ?? null;
+        maxDate = rr.MAX_D ?? rr.max_d ?? null;
+      }
+
+      let recentRuns: any[] = [];
+      if (tables.RAW_INGESTION_RUNS.exists) {
+        const runsRes = await conn.execute(
+          `SELECT run_id, trade_date, data_source, run_type, target_table, status, instruments_count, rows_written, started_at_utc, finished_at_utc
+           FROM RAW_INGESTION_RUNS
+           ORDER BY started_at_utc DESC
+           FETCH FIRST 25 ROWS ONLY`
+        );
+        recentRuns = (runsRes?.rows || []).map((r: any) => ({
+          run_id: r.RUN_ID ?? r.run_id,
+          trade_date: r.TRADE_DATE ?? r.trade_date,
+          data_source: r.DATA_SOURCE ?? r.data_source,
+          run_type: r.RUN_TYPE ?? r.run_type,
+          target_table: r.TARGET_TABLE ?? r.target_table,
+          status: r.STATUS ?? r.status,
+          instruments_count: Number(r.INSTRUMENTS_COUNT ?? r.instruments_count ?? 0),
+          rows_written: Number(r.ROWS_WRITTEN ?? r.rows_written ?? 0),
+          started_at_utc: r.STARTED_AT_UTC ?? r.started_at_utc,
+          finished_at_utc: r.FINISHED_AT_UTC ?? r.finished_at_utc
+        }));
+      }
+
+      const rawTablesReady = OCI_RAW_TABLES.every(tbl => tables[tbl].exists);
+      return {
+        configured: true,
+        connected: true,
+        rawTablesReady,
+        tables,
+        dateRange: { minDate, maxDate },
+        recentRuns
+      };
+    });
+  }
+
+  async upsertRawCandles(params: {
+    exchange: string;
+    token: string;
+    tradingSymbol: string;
+    underlyingSymbol?: string;
+    timeframe: string;
+    dataSource: string;
+    candles: any[];
+    lotSize?: number;
+    batchId?: string;
+  }): Promise<{ candlesWritten: number }> {
+    if (!Array.isArray(params.candles) || params.candles.length === 0) {
+      return { candlesWritten: 0 };
+    }
+    const nowUtc = new Date().toISOString();
+    const exchange = String(params.exchange || 'NSE').toUpperCase().slice(0, 12);
+    const token = String(params.token || '0').slice(0, 32);
+    const tradingSymbol = String(params.tradingSymbol || `${token}`).toUpperCase().slice(0, 64);
+    const underlyingSymbol = String(params.underlyingSymbol || tradingSymbol.replace(/-EQ$/i, '')).toUpperCase().slice(0, 32);
+    const timeframe = String(params.timeframe || '1M').toUpperCase().slice(0, 16);
+    const dataSource = String(params.dataSource || 'MSTOCK').slice(0, 32);
+    const batchId = params.batchId ? String(params.batchId).slice(0, 64) : null;
+    const lotSize = Number(params.lotSize || 1);
+
+    const binds: any[] = [];
+    for (const c of params.candles) {
+      const vals = Array.isArray(c)
+        ? c
+        : [c?.timestamp ?? c?.time, c?.open, c?.high, c?.low, c?.close, c?.volume, c?.oi ?? c?.openInterest];
+      const ts = String(vals[0] || '').trim();
+      const open = Number(vals[1]);
+      const high = Number(vals[2]);
+      const low = Number(vals[3]);
+      const close = Number(vals[4]);
+      const volume = Number(vals[5] || 0);
+      const openInterest = Number(vals[6] || 0);
+      if (!ts || !Number.isFinite(open) || !Number.isFinite(high) || !Number.isFinite(low) || !Number.isFinite(close) || open <= 0 || close <= 0) {
+        continue;
+      }
+      const tradeDate = /^\d{4}-\d{2}-\d{2}/.test(ts) ? ts.slice(0, 10) : nowUtc.slice(0, 10);
+      binds.push({
+        exchangeCode: exchange,
+        symbolToken: token,
+        tradingSymbol,
+        underlyingSymbol,
+        timeframe,
+        candleTsIst: ts.slice(0, 32),
+        tradeDate,
+        openPrice: open,
+        highPrice: high,
+        lowPrice: low,
+        closePrice: close,
+        volume: Number.isFinite(volume) ? volume : 0,
+        openInterest: Number.isFinite(openInterest) ? openInterest : 0,
+        lotSize: Number.isFinite(lotSize) && lotSize > 0 ? lotSize : 1,
+        dataSource,
+        batchId,
+        ingestedAtUtc: nowUtc
+      });
+    }
+
+    if (binds.length === 0) return { candlesWritten: 0 };
+
+    const sql = `
+      MERGE INTO RAW_MSTOCK_CANDLES tgt
+      USING (
+        SELECT
+          :exchangeCode     AS exchange_code,
+          :symbolToken      AS symbol_token,
+          :timeframe        AS timeframe,
+          :candleTsIst      AS candle_ts_ist
+        FROM DUAL
+      ) src
+      ON (
+        tgt.exchange_code = src.exchange_code
+        AND tgt.symbol_token = src.symbol_token
+        AND tgt.timeframe = src.timeframe
+        AND tgt.candle_ts_ist = src.candle_ts_ist
+      )
+      WHEN MATCHED THEN UPDATE SET
+        tgt.trading_symbol    = :tradingSymbol,
+        tgt.underlying_symbol = :underlyingSymbol,
+        tgt.trade_date        = :tradeDate,
+        tgt.open_price        = :openPrice,
+        tgt.high_price        = :highPrice,
+        tgt.low_price         = :lowPrice,
+        tgt.close_price       = :closePrice,
+        tgt.volume            = :volume,
+        tgt.open_interest     = :openInterest,
+        tgt.lot_size          = :lotSize,
+        tgt.data_source       = :dataSource,
+        tgt.batch_id          = :batchId,
+        tgt.ingested_at_utc   = :ingestedAtUtc
+      WHEN NOT MATCHED THEN INSERT (
+        exchange_code, symbol_token, trading_symbol, underlying_symbol, timeframe,
+        candle_ts_ist, trade_date, open_price, high_price, low_price, close_price,
+        volume, open_interest, lot_size, data_source, batch_id, ingested_at_utc
+      ) VALUES (
+        :exchangeCode, :symbolToken, :tradingSymbol, :underlyingSymbol, :timeframe,
+        :candleTsIst, :tradeDate, :openPrice, :highPrice, :lowPrice, :closePrice,
+        :volume, :openInterest, :lotSize, :dataSource, :batchId, :ingestedAtUtc
+      )`;
+
+    let totalWritten = 0;
+    const chunkSize = 1000;
+    await this.withConnection(async conn => {
+      for (let i = 0; i < binds.length; i += chunkSize) {
+        const chunk = binds.slice(i, i + chunkSize);
+        await conn.executeMany(sql, chunk, { autoCommit: true });
+        totalWritten += chunk.length;
+      }
+    });
+
+    return { candlesWritten: totalWritten };
+  }
+
+  async upsertRawScripMaster(
+    records: Array<{
+      token: string;
+      symbol: string;
+      name?: string;
+      expiry?: string;
+      strike?: number;
+      lotSize?: number;
+      instrumentType?: string;
+      exchange?: string;
+    }>,
+    snapshotDate: string,
+    brokerSource = 'MSTOCK'
+  ): Promise<{ recordsUpserted: number }> {
+    if (!records.length) return { recordsUpserted: 0 };
+    const nowUtc = new Date().toISOString();
+    const cleanSource = String(brokerSource || 'MSTOCK').slice(0, 24);
+    const cleanDate = String(snapshotDate).slice(0, 10);
+
+    const binds = records
+      .filter(r => r && r.token && r.symbol)
+      .map(r => {
+        const exch = String(r.exchange || 'NSE').toUpperCase().slice(0, 12);
+        const sym = String(r.symbol).toUpperCase().slice(0, 64);
+        const underlying = sym.replace(/-EQ$/i, '').replace(/\d{2}[A-Z]{3}.*$/, '').slice(0, 32) || sym.slice(0, 32);
+        return {
+          snapshotDate: cleanDate,
+          brokerSource: cleanSource,
+          exchangeCode: exch,
+          symbolToken: String(r.token).slice(0, 32),
+          tradingSymbol: sym,
+          instrumentName: (r.name || sym).slice(0, 200),
+          segmentType: exch === 'NFO' || exch === 'BFO' ? 'FO' : 'EQ',
+          instrumentType: String(r.instrumentType || (exch === 'NFO' ? 'OPT' : 'EQ')).slice(0, 16),
+          underlyingSymbol: underlying,
+          expiryDate: r.expiry ? String(r.expiry).slice(0, 16) : null,
+          strikePrice: r.strike && Number(r.strike) > 0 ? Number(r.strike) : null,
+          lotSize: Number(r.lotSize || 1) > 0 ? Number(r.lotSize) : 1,
+          ingestedAtUtc: nowUtc
+        };
+      });
+
+    if (!binds.length) return { recordsUpserted: 0 };
+
+    const sql = `
+      MERGE INTO RAW_MSTOCK_SCRIP_MASTER tgt
+      USING (
+        SELECT
+          :snapshotDate AS snapshot_date,
+          :brokerSource AS broker_source,
+          :exchangeCode AS exchange_code,
+          :symbolToken  AS symbol_token
+        FROM DUAL
+      ) src
+      ON (
+        tgt.snapshot_date = src.snapshot_date
+        AND tgt.broker_source = src.broker_source
+        AND tgt.exchange_code = src.exchange_code
+        AND tgt.symbol_token = src.symbol_token
+      )
+      WHEN MATCHED THEN UPDATE SET
+        tgt.trading_symbol    = :tradingSymbol,
+        tgt.instrument_name   = :instrumentName,
+        tgt.segment_type      = :segmentType,
+        tgt.instrument_type   = :instrumentType,
+        tgt.underlying_symbol = :underlyingSymbol,
+        tgt.expiry_date       = :expiryDate,
+        tgt.strike_price      = :strikePrice,
+        tgt.lot_size          = :lotSize,
+        tgt.ingested_at_utc   = :ingestedAtUtc
+      WHEN NOT MATCHED THEN INSERT (
+        snapshot_date, broker_source, exchange_code, symbol_token, trading_symbol,
+        instrument_name, segment_type, instrument_type, underlying_symbol,
+        expiry_date, strike_price, lot_size, ingested_at_utc
+      ) VALUES (
+        :snapshotDate, :brokerSource, :exchangeCode, :symbolToken, :tradingSymbol,
+        :instrumentName, :segmentType, :instrumentType, :underlyingSymbol,
+        :expiryDate, :strikePrice, :lotSize, :ingestedAtUtc
+      )`;
+
+    let totalUpserted = 0;
+    const chunkSize = 1000;
+    await this.withConnection(async conn => {
+      for (let i = 0; i < binds.length; i += chunkSize) {
+        const chunk = binds.slice(i, i + chunkSize);
+        await conn.executeMany(sql, chunk, { autoCommit: true });
+        totalUpserted += chunk.length;
+      }
+    });
+
+    return { recordsUpserted: totalUpserted };
+  }
+
+  async insertRawQuote(params: {
+    exchange: string;
+    token: string;
+    tradingSymbol: string;
+    quoteMode: string;
+    ltp?: number | null;
+    open?: number | null;
+    high?: number | null;
+    low?: number | null;
+    close?: number | null;
+    volume?: number | null;
+    quoteTsIst?: string | null;
+    rawPayload: unknown;
+    dataSource: string;
+  }): Promise<{ quoteId: string }> {
+    const quoteId = crypto.randomUUID();
+    const nowUtc = new Date().toISOString();
+    const sql = `
+      INSERT INTO RAW_MSTOCK_QUOTES (
+        quote_id, exchange_code, symbol_token, trading_symbol, quote_mode,
+        ltp, open_price, high_price, low_price, close_price, volume,
+        quote_ts_ist, raw_payload_json, data_source, ingested_at_utc
+      ) VALUES (
+        :quoteId, :exchangeCode, :symbolToken, :tradingSymbol, :quoteMode,
+        :ltp, :openPrice, :highPrice, :lowPrice, :closePrice, :volume,
+        :quoteTsIst, :rawPayloadJson, :dataSource, :ingestedAtUtc
+      )`;
+
+    await this.execute(sql, {
+      quoteId,
+      exchangeCode: String(params.exchange || 'NSE').toUpperCase().slice(0, 12),
+      symbolToken: String(params.token || '0').slice(0, 32),
+      tradingSymbol: String(params.tradingSymbol || '').toUpperCase().slice(0, 64),
+      quoteMode: String(params.quoteMode || 'OHLC').toUpperCase().slice(0, 16),
+      ltp: params.ltp ?? null,
+      openPrice: params.open ?? null,
+      highPrice: params.high ?? null,
+      lowPrice: params.low ?? null,
+      closePrice: params.close ?? null,
+      volume: params.volume ?? 0,
+      quoteTsIst: params.quoteTsIst ? String(params.quoteTsIst).slice(0, 32) : nowUtc,
+      rawPayloadJson: JSON.stringify(params.rawPayload ?? {}),
+      dataSource: String(params.dataSource || 'MSTOCK_DOWNLOADER').slice(0, 32),
+      ingestedAtUtc: nowUtc
+    });
+
+    return { quoteId };
+  }
+
+  async recordRawIngestionRun(run: {
+    tradeDate: string;
+    dataSource: string;
+    runType: string;
+    targetTable: string;
+    status: string;
+    instrumentsCount: number;
+    rowsWritten: number;
+    startedAtUtc?: string;
+    details?: Record<string, unknown>;
+  }): Promise<string> {
+    const runId = crypto.randomUUID();
+    const nowUtc = new Date().toISOString();
+    const sql = `
+      INSERT INTO RAW_INGESTION_RUNS (
+        run_id, trade_date, data_source, run_type, target_table, status,
+        instruments_count, rows_written, started_at_utc, finished_at_utc, details_json
+      ) VALUES (
+        :runId, :tradeDate, :dataSource, :runType, :targetTable, :status,
+        :instrumentsCount, :rowsWritten, :startedAtUtc, :finishedAtUtc, :detailsJson
+      )`;
+
+    await this.execute(sql, {
+      runId,
+      tradeDate: String(run.tradeDate || nowUtc.slice(0, 10)).slice(0, 10),
+      dataSource: String(run.dataSource || 'MSTOCK').slice(0, 32),
+      runType: String(run.runType || 'INGEST').slice(0, 32),
+      targetTable: String(run.targetTable || 'RAW_MSTOCK_CANDLES').slice(0, 32),
+      status: String(run.status || 'SUCCESS').slice(0, 16),
+      instrumentsCount: Number(run.instrumentsCount || 0),
+      rowsWritten: Number(run.rowsWritten || 0),
+      startedAtUtc: String(run.startedAtUtc || nowUtc).slice(0, 32),
+      finishedAtUtc: nowUtc,
+      detailsJson: run.details ? JSON.stringify(run.details) : null
+    });
+
+    return runId;
+  }
+
+  async queryRawCandles(filters: {
+    symbol?: string;
+    timeframe?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }): Promise<any[]> {
+    let sql = `
+      SELECT exchange_code, symbol_token, trading_symbol, underlying_symbol, timeframe,
+             candle_ts_ist, trade_date, open_price, high_price, low_price, close_price,
+             volume, open_interest, lot_size, data_source, batch_id, ingested_at_utc
+      FROM RAW_MSTOCK_CANDLES
+      WHERE 1=1`;
+    const binds: Record<string, any> = {};
+    if (filters.symbol?.trim()) {
+      sql += ` AND (UPPER(trading_symbol) LIKE :symPattern OR UPPER(underlying_symbol) LIKE :symPattern)`;
+      binds.symPattern = `%${filters.symbol.trim().toUpperCase()}%`;
+    }
+    if (filters.timeframe?.trim()) {
+      sql += ` AND UPPER(timeframe) = :tf`;
+      binds.tf = filters.timeframe.trim().toUpperCase();
+    }
+    if (filters.startDate?.trim()) {
+      sql += ` AND trade_date >= :startDate`;
+      binds.startDate = filters.startDate.trim();
+    }
+    if (filters.endDate?.trim()) {
+      sql += ` AND trade_date <= :endDate`;
+      binds.endDate = filters.endDate.trim();
+    }
+    const maxRows = Math.min(Math.max(1, Number(filters.limit || 200)), 2000);
+    sql += ` ORDER BY candle_ts_ist DESC FETCH FIRST ${maxRows} ROWS ONLY`;
+
+    const rows = await this.query<Record<string, any>>(sql, binds);
+    return rows.map(r => ({
+      exchange_code: r.EXCHANGE_CODE ?? r.exchange_code,
+      symbol_token: r.SYMBOL_TOKEN ?? r.symbol_token,
+      trading_symbol: r.TRADING_SYMBOL ?? r.trading_symbol,
+      underlying_symbol: r.UNDERLYING_SYMBOL ?? r.underlying_symbol,
+      timeframe: r.TIMEFRAME ?? r.timeframe,
+      candle_ts_ist: r.CANDLE_TS_IST ?? r.candle_ts_ist,
+      trade_date: r.TRADE_DATE ?? r.trade_date,
+      open_price: Number(r.OPEN_PRICE ?? r.open_price ?? 0),
+      high_price: Number(r.HIGH_PRICE ?? r.high_price ?? 0),
+      low_price: Number(r.LOW_PRICE ?? r.low_price ?? 0),
+      close_price: Number(r.CLOSE_PRICE ?? r.close_price ?? 0),
+      volume: Number(r.VOLUME ?? r.volume ?? 0),
+      open_interest: Number(r.OPEN_INTEREST ?? r.open_interest ?? 0),
+      lot_size: Number(r.LOT_SIZE ?? r.lot_size ?? 1),
+      data_source: r.DATA_SOURCE ?? r.data_source,
+      batch_id: r.BATCH_ID ?? r.batch_id,
+      ingested_at_utc: r.INGESTED_AT_UTC ?? r.ingested_at_utc
+    }));
+  }
+
+  async queryRawInstruments(filters: {
+    search?: string;
+    exchange?: string;
+    limit?: number;
+  }): Promise<any[]> {
+    let sql = `
+      SELECT snapshot_date, broker_source, exchange_code, symbol_token, trading_symbol,
+             instrument_name, segment_type, instrument_type, underlying_symbol,
+             expiry_date, strike_price, lot_size, ingested_at_utc
+      FROM RAW_MSTOCK_SCRIP_MASTER
+      WHERE 1=1`;
+    const binds: Record<string, any> = {};
+    if (filters.search?.trim()) {
+      sql += ` AND (UPPER(trading_symbol) LIKE :q OR UPPER(underlying_symbol) LIKE :q OR symbol_token = :exactToken)`;
+      binds.q = `%${filters.search.trim().toUpperCase()}%`;
+      binds.exactToken = filters.search.trim();
+    }
+    if (filters.exchange?.trim()) {
+      sql += ` AND UPPER(exchange_code) = :exch`;
+      binds.exch = filters.exchange.trim().toUpperCase();
+    }
+    const maxRows = Math.min(Math.max(1, Number(filters.limit || 150)), 1000);
+    sql += ` ORDER BY snapshot_date DESC, trading_symbol ASC FETCH FIRST ${maxRows} ROWS ONLY`;
+
+    const rows = await this.query<Record<string, any>>(sql, binds);
+    return rows.map(r => ({
+      snapshot_date: r.SNAPSHOT_DATE ?? r.snapshot_date,
+      broker_source: r.BROKER_SOURCE ?? r.broker_source,
+      exchange_code: r.EXCHANGE_CODE ?? r.exchange_code,
+      symbol_token: r.SYMBOL_TOKEN ?? r.symbol_token,
+      trading_symbol: r.TRADING_SYMBOL ?? r.trading_symbol,
+      instrument_name: r.INSTRUMENT_NAME ?? r.instrument_name,
+      segment_type: r.SEGMENT_TYPE ?? r.segment_type,
+      instrument_type: r.INSTRUMENT_TYPE ?? r.instrument_type,
+      underlying_symbol: r.UNDERLYING_SYMBOL ?? r.underlying_symbol,
+      expiry_date: r.EXPIRY_DATE ?? r.expiry_date,
+      strike_price: r.STRIKE_PRICE ?? r.strike_price,
+      lot_size: Number(r.LOT_SIZE ?? r.lot_size ?? 1),
+      ingested_at_utc: r.INGESTED_AT_UTC ?? r.ingested_at_utc
+    }));
+  }
+
+  async exportRawTable(
+    table: OciRawTableName,
+    format: 'sql' | 'csv',
+    limit = 5000
+  ): Promise<{ filename: string; contentType: string; content: string }> {
+    const safeLimit = Math.min(Math.max(1, Number(limit || 5000)), 50000);
+    const rows = await this.query<Record<string, any>>(
+      `SELECT * FROM ${table} FETCH FIRST ${safeLimit} ROWS ONLY`
+    );
+
+    if (format === 'csv') {
+      const headers = rows.length > 0 ? Object.keys(rows[0]) : [];
+      const escapeCsv = (val: unknown) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+      const lines = headers.length
+        ? [headers.join(','), ...rows.map(r => headers.map(h => escapeCsv(r[h])).join(','))]
+        : ['-- No rows in table'];
+      return {
+        filename: `${table.toLowerCase()}.csv`,
+        contentType: 'text/csv; charset=utf-8',
+        content: lines.join('\n')
+      };
+    }
+
+    const sqlEscape = (val: unknown) => {
+      if (val === null || val === undefined) return 'NULL';
+      if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
+      return `'${String(val).replace(/'/g, "''")}'`;
+    };
+    const inserts = rows.map(r => {
+      const cols = Object.keys(r);
+      const vals = cols.map(c => sqlEscape(r[c]));
+      return `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${vals.join(', ')});`;
+    });
+    return {
+      filename: `${table.toLowerCase()}.sql`,
+      contentType: 'application/sql; charset=utf-8',
+      content: `-- Exported ${rows.length} row(s) from OCI ${table}\n` + inserts.join('\n') + '\n'
+    };
+  }
+
   // --- SCHEMA INITIALIZATION ---
   async initializeMarketDataSchema(): Promise<void> {
-    // This would read and execute the marketDataSchema.sql file
-    // For now, just log that schema should be initialized
-    console.log('[MarketData] Schema initialization should be run via SQL*Plus or migration tool');
-    console.log('[MarketData] Run: sqlplus user/pass@db @src/db/marketDataSchema.sql');
+    await this.ensureRawTables();
   }
 
   async close(): Promise<void> {

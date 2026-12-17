@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertCircle, CheckCircle2, Download, Layers, Search, Send, Shield, Table } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Database, Download, Layers, Search, Send, Shield, Table } from 'lucide-react';
 import { getIstDateString, getMStockCandleIstDate } from '../breakout/liveQuote';
 import {
   MSTOCK_DOWNLOADER_INTERVALS,
@@ -137,6 +137,72 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
   const [bulkLoading, setBulkLoading] = useState(false);
   const [bulkResult, setBulkResult] = useState<MStockBulkIndexResult | null>(null);
   const [inspectedBulkSymbol, setInspectedBulkSymbol] = useState<string | null>(null);
+  const [persistLoading, setPersistLoading] = useState(false);
+  const [persistResult, setPersistResult] = useState<{
+    ok: boolean;
+    targetTable?: string;
+    symbolsStored?: number;
+    candlesWritten?: number;
+    rowsWritten?: number;
+    batchId?: string;
+    error?: string;
+  } | null>(null);
+  const [autoPersistOci, setAutoPersistOci] = useState(false);
+
+  const persistBulkToOci = async (targetBulk: MStockBulkIndexResult | null = bulkResult) => {
+    if (!sessionToken || !targetBulk?.stocks) return;
+    setPersistLoading(true);
+    setPersistResult(null);
+    try {
+      const resp = await fetch('/api/mstock/data-downloader/persist', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`
+        },
+        body: JSON.stringify({
+          indexKey: targetBulk.indexKey || bulkIndexKey,
+          operation: targetBulk.operation || bulkOperation,
+          stocks: targetBulk.stocks,
+          source: targetBulk.source || 'MSTOCK_BULK_DOWNLOADER'
+        })
+      });
+      const data = await readJsonApiResponse<any>(resp, 'OCI Raw Tables Persistence');
+      setPersistResult(data);
+    } catch (err: any) {
+      setPersistResult({ ok: false, error: err?.message || 'OCI Raw Tables persistence failed.' });
+    } finally {
+      setPersistLoading(false);
+    }
+  };
+
+  const persistSingleToOci = async (targetResult: MStockDownloadResult | null = result) => {
+    if (!sessionToken || !targetResult?.ok || !targetResult.instrument) return;
+    setPersistLoading(true);
+    setPersistResult(null);
+    try {
+      const resp = await fetch('/api/mstock/data-downloader/persist-single', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`
+        },
+        body: JSON.stringify({
+          operation: targetResult.operation || operation,
+          instrument: targetResult.instrument,
+          interval,
+          response: targetResult.response,
+          source: targetResult.source || 'MSTOCK_SINGLE_DOWNLOADER'
+        })
+      });
+      const data = await readJsonApiResponse<any>(resp, 'OCI Raw Tables Persistence');
+      setPersistResult(data);
+    } catch (err: any) {
+      setPersistResult({ ok: false, error: err?.message || 'Single-instrument OCI persistence failed.' });
+    } finally {
+      setPersistLoading(false);
+    }
+  };
 
   const searchInstruments = async () => {
     if (!sessionToken || instrumentQuery.trim().length < 2) return;
@@ -170,6 +236,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
     if (!sessionToken || !selectedInstrument) return;
     setRequestLoading(true);
     setResult(null);
+    setPersistResult(null);
     try {
       const response = await fetch('/api/mstock/data-downloader/request', {
         method: 'POST',
@@ -191,6 +258,9 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
       });
       const data = await readJsonApiResponse<MStockDownloadResult>(response, 'MStock data request');
       setResult(data as MStockDownloadResult);
+      if (autoPersistOci && data?.ok) {
+        await persistSingleToOci(data as MStockDownloadResult);
+      }
     } catch (error: any) {
       setResult({ ok: false, error: error?.message || 'The MStock data request could not be completed.' });
     } finally {
@@ -202,6 +272,7 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
     if (!sessionToken) return;
     setBulkLoading(true);
     setBulkResult(null);
+    setPersistResult(null);
     setInspectedBulkSymbol(null);
     try {
       const response = await fetch('/api/mstock/data-downloader/bulk-index', {
@@ -221,6 +292,9 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
       setBulkResult(data as MStockBulkIndexResult);
       const firstOk = Array.isArray(data?.stocks) ? data.stocks.find(s => s.status === 'ok') : null;
       if (firstOk) setInspectedBulkSymbol(firstOk.symbol);
+      if (autoPersistOci && data?.ok && (data.totalCandles || 0) > 0) {
+        await persistBulkToOci(data as MStockBulkIndexResult);
+      }
     } catch (error: any) {
       setBulkResult({
         ok: false,
@@ -354,19 +428,32 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
             <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-800 bg-slate-950 p-1">
               <button
                 type="button"
-                onClick={() => setDownloadMode('single')}
+                onClick={() => { setDownloadMode('single'); setPersistResult(null); }}
                 className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'single' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
               >
                 Single Instrument
               </button>
               <button
                 type="button"
-                onClick={() => setDownloadMode('bulk')}
+                onClick={() => { setDownloadMode('bulk'); setPersistResult(null); }}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'bulk' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
               >
                 <Layers className="h-3.5 w-3.5" /> Index Basket (1m)
               </button>
             </div>
+
+            <label className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200 cursor-pointer">
+              <span className="flex items-center gap-2">
+                <Database className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                <span>Auto-persist downloads to OCI Raw Tables</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={autoPersistOci}
+                onChange={e => setAutoPersistOci(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-950 accent-emerald-500"
+              />
+            </label>
 
             {downloadMode === 'bulk' ? (
               <div className="space-y-4">
@@ -590,12 +677,26 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                     <p className="mt-1 text-xs text-slate-400">All constituent NSE 1-minute OHLCV candles exported together as one CSV or JSON bundle.</p>
                   </div>
                   {bulkResult?.ok && (bulkResult.totalCandles || 0) > 0 && (
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
+                      <button type="button" onClick={() => persistBulkToOci()} disabled={persistLoading} className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50">
+                        <Database className="h-3.5 w-3.5" /> {persistLoading ? 'Persisting to OCI…' : 'Persist to OCI Raw Tables'}
+                      </button>
                       <button type="button" onClick={exportBulkCsv} className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-600/20 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-600/30"><Table className="h-3.5 w-3.5" /> Export All CSV</button>
                       <button type="button" onClick={exportBulkJson} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"><Download className="h-3.5 w-3.5" /> JSON</button>
                     </div>
                   )}
                 </div>
+
+                {persistResult && (
+                  <div role={persistResult.ok ? 'status' : 'alert'} className={`flex items-center gap-2 rounded-lg border p-3 text-xs ${persistResult.ok ? 'border-emerald-500/20 bg-emerald-500/5 text-emerald-100' : 'border-rose-500/25 bg-rose-500/10 text-rose-100'}`}>
+                    {persistResult.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" /> : <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />}
+                    <span>
+                      {persistResult.ok
+                        ? `Persisted ${persistResult.symbolsStored} symbols (${(persistResult.candlesWritten ?? persistResult.rowsWritten ?? 0).toLocaleString()} rows) into OCI ${persistResult.targetTable || 'RAW_MSTOCK_CANDLES'}${persistResult.batchId ? ` · batch ${persistResult.batchId}` : ''}`
+                        : persistResult.error}
+                    </span>
+                  </div>
+                )}
 
                 {bulkLoading && (
                   <div role="status" className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-cyan-100">
@@ -700,12 +801,31 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
                 <p className="mt-1 text-xs text-slate-400">Request parameters and the original response are shown for troubleshooting.</p>
               </div>
               {result?.ok && (
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => persistSingleToOci()}
+                    disabled={persistLoading || (result.operation !== 'quote' && providerRows.rows.length === 0)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50"
+                  >
+                    <Database className="h-3.5 w-3.5" /> {persistLoading ? 'Persisting to OCI…' : 'Persist to OCI Raw Tables'}
+                  </button>
                   {providerRows.rows.length > 0 && <button type="button" onClick={exportCsv} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"><Table className="h-3.5 w-3.5" /> CSV</button>}
                   <button type="button" onClick={exportJson} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"><Download className="h-3.5 w-3.5" /> JSON</button>
                 </div>
               )}
             </div>
+
+            {persistResult && (
+              <div role={persistResult.ok ? 'status' : 'alert'} className={`flex items-center gap-2 rounded-lg border p-3 text-xs ${persistResult.ok ? 'border-emerald-500/20 bg-emerald-500/5 text-emerald-100' : 'border-rose-500/25 bg-rose-500/10 text-rose-100'}`}>
+                {persistResult.ok ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" /> : <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />}
+                <span>
+                  {persistResult.ok
+                    ? `Persisted ${(persistResult.rowsWritten ?? 0).toLocaleString()} row(s) into OCI ${persistResult.targetTable || 'RAW_MSTOCK_CANDLES'}.`
+                    : persistResult.error}
+                </span>
+              </div>
+            )}
 
             {requestLoading && <div role="status" className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-cyan-100">Waiting for the MStock Type B response…</div>}
             {result && (
