@@ -13,7 +13,8 @@ import {
   AlertCircle,
   CheckCircle2,
   HardDrive,
-  PlugZap
+  PlugZap,
+  ShieldCheck
 } from 'lucide-react';
 
 interface MarketDatabaseTabProps {
@@ -22,17 +23,26 @@ interface MarketDatabaseTabProps {
   onGoToConfig: () => void;
 }
 
-type DbDialect = 'sqlite' | 'postgres' | 'oracle';
+type DbDialect = 'oracle-raw' | 'oracle-curated';
 type OracleConnectionMode = 'tls' | 'mtls';
-type SubView = 'explorer' | 'migration' | 'import';
+type SubView = 'explorer' | 'import' | 'migration';
 
-const EXPORT_TABLES = [
-  'MARKET_CANDLES',
-  'INSTRUMENTS',
-  'SCRIP_MASTER_SNAPSHOT',
-  'CORPORATE_ACTIONS',
-  'INGESTION_RUNS'
+const EXPORT_RAW_TABLES = [
+  'RAW_MSTOCK_CANDLES',
+  'RAW_MSTOCK_SCRIP_MASTER',
+  'RAW_MSTOCK_QUOTES',
+  'RAW_INGESTION_RUNS'
 ] as const;
+
+interface RawDbStats {
+  configured: boolean;
+  connected: boolean;
+  rawTablesReady: boolean;
+  tables: Record<string, { exists: boolean; rows: number }>;
+  dateRange: { minDate: string | null; maxDate: string | null };
+  recentRuns: any[];
+  error?: string;
+}
 
 export default function MarketDatabaseTab({
   sessionToken,
@@ -40,7 +50,7 @@ export default function MarketDatabaseTab({
   onGoToConfig
 }: MarketDatabaseTabProps) {
   const [subView, setSubView] = useState<SubView>('explorer');
-  const [stats, setStats] = useState<any>(null);
+  const [stats, setStats] = useState<RawDbStats | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
   const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -55,7 +65,7 @@ export default function MarketDatabaseTab({
   const [loadingQuery, setLoadingQuery] = useState(false);
   const [queryError, setQueryError] = useState<string | null>(null);
 
-  // Capture Daily state
+  // Capture Daily & OCI Actions state
   const todayIso = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().split('T')[0];
   const weekAgoIso = new Date(Date.now() + 5.5 * 3600 * 1000 - 14 * 86400 * 1000).toISOString().split('T')[0];
   const [captureStart, setCaptureStart] = useState(weekAgoIso);
@@ -63,10 +73,11 @@ export default function MarketDatabaseTab({
   const [capturing, setCapturing] = useState(false);
   const [syncingCache, setSyncingCache] = useState(false);
   const [testingOracle, setTestingOracle] = useState(false);
+  const [initializingRaw, setInitializingRaw] = useState(false);
   const [oracleConnectionMode, setOracleConnectionMode] = useState<OracleConnectionMode>('tls');
 
-  // Migration DDL state
-  const [dialect, setDialect] = useState<DbDialect>('postgres');
+  // Schema DDL state
+  const [dialect, setDialect] = useState<DbDialect>('oracle-raw');
   const [ddlText, setDdlText] = useState('');
   const [copiedDdl, setCopiedDdl] = useState(false);
 
@@ -79,11 +90,10 @@ export default function MarketDatabaseTab({
 
   const loadStats = async () => {
     setLoadingStats(true);
-    setStats(null);
     try {
       const r = await fetch('/api/db/stats');
       const d = await r.json();
-      if (!r.ok || !d.ok) throw new Error(d.error || 'Could not load local database statistics.');
+      if (!r.ok || !d.ok) throw new Error(d.error || 'Could not load OCI Raw Table statistics.');
       setStats(d);
     } catch {
       setStats(null);
@@ -106,11 +116,11 @@ export default function MarketDatabaseTab({
       qs.set('limit', '200');
       const r = await fetch(`/api/db/candles?${qs.toString()}`);
       const d = await r.json();
-      if (!r.ok || !d.ok) throw new Error(d.error || 'Could not query stored candles.');
+      if (!r.ok || !d.ok) throw new Error(d.error || 'Could not query OCI RAW_MSTOCK_CANDLES.');
       setCandles(d.candles || []);
     } catch (e: any) {
       setCandles([]);
-      setQueryError(e?.message || 'Could not query stored candles.');
+      setQueryError(e?.message || 'Could not query OCI RAW_MSTOCK_CANDLES.');
     } finally {
       setLoadingQuery(false);
     }
@@ -127,11 +137,11 @@ export default function MarketDatabaseTab({
       qs.set('limit', '150');
       const r = await fetch(`/api/db/instruments?${qs.toString()}`);
       const d = await r.json();
-      if (!r.ok || !d.ok) throw new Error(d.error || 'Could not query stored instruments.');
+      if (!r.ok || !d.ok) throw new Error(d.error || 'Could not query OCI RAW_MSTOCK_SCRIP_MASTER.');
       setInstruments(d.instruments || []);
     } catch (e: any) {
       setInstruments([]);
-      setQueryError(e?.message || 'Could not query stored instruments.');
+      setQueryError(e?.message || 'Could not query OCI RAW_MSTOCK_SCRIP_MASTER.');
     } finally {
       setLoadingQuery(false);
     }
@@ -142,7 +152,7 @@ export default function MarketDatabaseTab({
     try {
       const r = await fetch(`/api/db/ddl?dialect=${d}`);
       const res = await r.json();
-      if (!r.ok || !res.ok) throw new Error(res.error || 'Could not load schema DDL.');
+      if (!r.ok || !res.ok) throw new Error(res.error || 'Could not load Oracle schema DDL.');
       setDdlText(res.ddl || '');
     } catch {
       setDdlText('');
@@ -158,6 +168,25 @@ export default function MarketDatabaseTab({
     loadDdl(dialect);
   }, [dialect]);
 
+  const handleInitRawTables = async () => {
+    setInitializingRaw(true);
+    setActionMsg(null);
+    try {
+      const r = await fetch('/api/db/oracle/init-raw-tables', { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || d.message || 'Raw tables initialization failed');
+      setActionMsg({
+        type: 'ok',
+        text: d.message || 'OCI Raw Tables initialized.'
+      });
+      await Promise.all([loadStats(), loadCandles()]);
+    } catch (e: any) {
+      setActionMsg({ type: 'err', text: e?.message || 'Could not create OCI raw tables.' });
+    } finally {
+      setInitializingRaw(false);
+    }
+  };
+
   const handleSyncCache = async () => {
     setSyncingCache(true);
     setActionMsg(null);
@@ -167,11 +196,11 @@ export default function MarketDatabaseTab({
       if (!r.ok || !d.ok) throw new Error(d.error || 'Sync failed');
       setActionMsg({
         type: 'ok',
-        text: `Synced ${d.scripFilesProcessed} ScripMaster snapshot(s) (${d.instrumentsUpserted} instruments) and ${d.candleFilesProcessed} candle file(s) (${d.candlesWritten} bars) into SQLite.`
+        text: `Synced ${d.scripFilesProcessed} ScripMaster snapshot(s) (${d.instrumentsUpserted} instruments) and ${d.candleFilesProcessed} candle file(s) (${d.candlesWritten} bars) into OCI Raw Tables.`
       });
       await Promise.all([loadStats(), loadCandles(), loadInstruments()]);
     } catch (e: any) {
-      setActionMsg({ type: 'err', text: e?.message || 'Cache sync failed' });
+      setActionMsg({ type: 'err', text: e?.message || 'Cache sync to OCI failed' });
     } finally {
       setSyncingCache(false);
     }
@@ -190,8 +219,9 @@ export default function MarketDatabaseTab({
       if (!r.ok || !d.ok) throw new Error(d.error || 'Oracle connection test failed');
       setActionMsg({
         type: 'ok',
-        text: d.message || `Connected to Oracle Cloud Lakehouse (${d.latencyMs} ms).`
+        text: d.message || `Connected to Oracle Cloud (${d.latencyMs} ms).`
       });
+      await loadStats();
     } catch (e: any) {
       setActionMsg({
         type: 'err',
@@ -226,11 +256,11 @@ export default function MarketDatabaseTab({
       if (!r.ok || !d.ok) throw new Error(d.error || 'Capture failed');
       setActionMsg({
         type: 'ok',
-        text: `Archived ${d.candlesStored} daily (1D) candles across ${d.symbolsStored} Nifty 50 stocks (${d.startDate} → ${d.endDate}).`
+        text: `Persisted ${d.candlesStored} daily (1D) candles across ${d.symbolsStored} Nifty 50 stocks into OCI RAW_MSTOCK_CANDLES (${d.startDate} → ${d.endDate}).`
       });
       await Promise.all([loadStats(), loadCandles(), loadInstruments()]);
     } catch (e: any) {
-      setActionMsg({ type: 'err', text: e?.message || 'Daily capture failed' });
+      setActionMsg({ type: 'err', text: e?.message || 'Daily capture to OCI failed' });
     } finally {
       setCapturing(false);
     }
@@ -253,11 +283,11 @@ export default function MarketDatabaseTab({
       if (!r.ok || !d.ok) throw new Error(d.error || 'Import failed');
       setActionMsg({
         type: 'ok',
-        text: `Imported ${d.candlesWritten} candle row(s) across ${d.instrumentsCount} instrument(s) into SQLite.`
+        text: `Imported ${d.candlesWritten} candle row(s) across ${d.instrumentsCount} instrument(s) into OCI RAW_MSTOCK_CANDLES.`
       });
       await Promise.all([loadStats(), loadCandles(), loadInstruments()]);
     } catch (e: any) {
-      setActionMsg({ type: 'err', text: e?.message || 'CSV import failed' });
+      setActionMsg({ type: 'err', text: e?.message || 'CSV import to OCI failed' });
     } finally {
       setImportingCsv(false);
     }
@@ -273,10 +303,28 @@ export default function MarketDatabaseTab({
     reader.readAsText(file);
   };
 
-  const formatBytes = (bytes: number) => {
-    if (!bytes) return '0 KB';
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  const renderTableCard = (title: string, tableKey: string, subtitle: string) => {
+    const info = stats?.tables?.[tableKey];
+    return (
+      <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[11px] font-semibold text-slate-400 truncate">{title}</div>
+          <span
+            className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+              info?.exists
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+            }`}
+          >
+            {loadingStats ? '…' : info?.exists ? 'READY' : 'MISSING'}
+          </span>
+        </div>
+        <div className="text-xl font-bold text-white mt-1">
+          {loadingStats ? 'Loading…' : info ? info.rows.toLocaleString() : '—'}
+        </div>
+        <div className="text-[10px] text-slate-500 mt-1 truncate">{subtitle}</div>
+      </div>
+    );
   };
 
   return (
@@ -286,10 +334,10 @@ export default function MarketDatabaseTab({
         <div className="space-y-1">
           <div className="flex items-center gap-2.5">
             <Database className="w-6 h-6 text-emerald-400" />
-            <h2 className="text-xl font-bold text-white">Market Candle Database</h2>
+            <h2 className="text-xl font-bold text-white">OCI Raw Tables &amp; Market Lakehouse</h2>
           </div>
           <p className="text-xs text-slate-400 max-w-2xl">
-            Browse local SQLite market data, capture Nifty 50 daily candles, import historical CSVs, or export schema and data for PostgreSQL or Oracle.
+            Zero-SQLite architecture. Create raw Bronze landing tables in Oracle Cloud Autonomous Database (<code className="text-cyan-300">RAW_MSTOCK_*</code>) first, then persist downloaded MStock candles, ScripMaster snapshots, and quotes directly into OCI.
           </p>
         </div>
 
@@ -315,7 +363,15 @@ export default function MarketDatabaseTab({
             className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold border border-amber-500/30 transition disabled:opacity-50"
           >
             <PlugZap className={`w-3.5 h-3.5 ${testingOracle ? 'animate-pulse' : ''}`} />
-            {testingOracle ? 'Testing Oracle...' : `Test Oracle (${oracleConnectionMode === 'mtls' ? 'mTLS' : 'TLS'})`}
+            {testingOracle ? 'Testing OCI...' : `Test OCI (${oracleConnectionMode === 'mtls' ? 'mTLS' : 'TLS'})`}
+          </button>
+          <button
+            onClick={handleInitRawTables}
+            disabled={initializingRaw}
+            className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition disabled:opacity-50"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            {initializingRaw ? 'Creating Raw Tables…' : 'Create Raw Tables in OCI'}
           </button>
           <button
             onClick={handleSyncCache}
@@ -323,7 +379,7 @@ export default function MarketDatabaseTab({
             className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition disabled:opacity-50"
           >
             <HardDrive className="w-3.5 h-3.5 text-cyan-400" />
-            {syncingCache ? 'Syncing Cache...' : 'Sync Disk Cache → SQLite'}
+            {syncingCache ? 'Syncing Cache...' : 'Sync Disk Cache → OCI'}
           </button>
           <button
             onClick={loadStats}
@@ -331,18 +387,22 @@ export default function MarketDatabaseTab({
             className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium border border-slate-700 transition"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingStats ? 'animate-spin' : ''}`} />
-            {loadingStats ? 'Refreshing…' : 'Refresh stats'}
+            {loadingStats ? 'Refreshing…' : 'Refresh'}
           </button>
         </div>
       </div>
 
-      <p className="-mt-4 text-[11px] text-slate-500">
-        This tests connectivity only; database browsing and imports still use local SQLite. mTLS uses <code className="text-cyan-300">ORACLE_WALLET_DIR</code> and <code className="text-cyan-300">ORACLE_WALLET_PASSWORD</code> from the server environment. The wallet password is never sent to the browser.
-      </p>
+      {stats && !stats.configured && (
+        <div role="alert" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+          <strong>OCI Not Configured:</strong> {stats.error || 'Set ORACLE_DB_USER, ORACLE_DB_PASSWORD, and ORACLE_DB_DSN in server .env to connect to Oracle Autonomous Database.'}
+        </div>
+      )}
 
-      <div role="note" className="rounded-xl border border-slate-700 bg-slate-900/60 px-4 py-3 text-xs text-slate-300">
-        <strong className="text-cyan-300">Stored-data source:</strong> Explorer rows are historical records from local SQLite, not live quotes. Candle timestamps and source tags are shown per row; imported source tags are user supplied and are not independently authenticated by this app.
-      </div>
+      {stats && stats.configured && stats.error && (
+        <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+          <strong>OCI Connection Notice:</strong> {stats.error}
+        </div>
+      )}
 
       {actionMsg && (
         <div
@@ -363,44 +423,28 @@ export default function MarketDatabaseTab({
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-        <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
-          <div className="text-[11px] text-slate-400">Stored Candles</div>
-          <div className="text-xl font-bold text-white mt-1">
-            {loadingStats ? 'Loading…' : stats ? stats.counts.candles.toLocaleString() : 'Unavailable'}
-          </div>
-          <div className="text-[10px] text-slate-500 mt-1">
-            {stats ? stats.dateRange?.minDate ? `${stats.dateRange.minDate} → ${stats.dateRange.maxDate}` : 'No candles yet' : 'Local DB stats unavailable'}
-          </div>
-        </div>
-        <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
-          <div className="text-[11px] text-slate-400">Instruments Master</div>
-          <div className="text-xl font-bold text-emerald-400 mt-1">
-            {loadingStats ? 'Loading…' : stats ? stats.counts.instruments.toLocaleString() : 'Unavailable'}
-          </div>
-          <div className="text-[10px] text-slate-500 mt-1">Retained across expiries</div>
-        </div>
-        <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
-          <div className="text-[11px] text-slate-400">Daily Snapshots</div>
-          <div className="text-xl font-bold text-cyan-400 mt-1">
-            {loadingStats ? 'Loading…' : stats ? stats.counts.snapshots.toLocaleString() : 'Unavailable'}
-          </div>
-          <div className="text-[10px] text-slate-500 mt-1">Token &amp; lot-size history</div>
-        </div>
-        <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
-          <div className="text-[11px] text-slate-400">Ingestion Runs</div>
-          <div className="text-xl font-bold text-white mt-1">
-            {loadingStats ? 'Loading…' : stats ? stats.counts.ingestionRuns.toLocaleString() : 'Unavailable'}
-          </div>
-          <div className="text-[10px] text-slate-500 mt-1">Audit trail records</div>
-        </div>
+        {renderTableCard(
+          'RAW_MSTOCK_CANDLES',
+          'RAW_MSTOCK_CANDLES',
+          stats?.dateRange?.minDate ? `${stats.dateRange.minDate} → ${stats.dateRange.maxDate}` : '1M / 1D OHLCV bars'
+        )}
+        {renderTableCard('RAW_MSTOCK_SCRIP_MASTER', 'RAW_MSTOCK_SCRIP_MASTER', 'NSE / NFO tokens & lot sizes')}
+        {renderTableCard('RAW_MSTOCK_QUOTES', 'RAW_MSTOCK_QUOTES', 'LTP & OHLC quote payloads')}
+        {renderTableCard('RAW_INGESTION_RUNS', 'RAW_INGESTION_RUNS', 'Batch audit history')}
         <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4 col-span-2 lg:col-span-1">
-          <div className="text-[11px] text-slate-400">SQLite File Size</div>
-          <div className="text-xl font-bold text-amber-400 mt-1">
-            {loadingStats ? 'Loading…' : stats ? formatBytes(stats.fileSizeBytes) : 'Unavailable'}
+          <div className="text-[11px] text-slate-400">OCI Schema Status</div>
+          <div className={`text-lg font-bold mt-1 ${stats?.rawTablesReady ? 'text-emerald-400' : 'text-amber-400'}`}>
+            {loadingStats
+              ? 'Checking…'
+              : !stats?.configured
+              ? 'Not Configured'
+              : !stats?.connected
+              ? 'Disconnected'
+              : stats.rawTablesReady
+              ? 'Raw Tables Ready'
+              : 'Create Raw Tables'}
           </div>
-          <div className="text-[10px] text-slate-500 mt-1 truncate" title={stats?.dbPath || 'data/market_history.db'}>
-            data/market_history.db
-          </div>
+          <div className="text-[10px] text-slate-500 mt-1">Oracle Autonomous DB</div>
         </div>
       </div>
 
@@ -416,7 +460,7 @@ export default function MarketDatabaseTab({
           }`}
         >
           <Search className="w-3.5 h-3.5" />
-          Explorer
+          Raw Table Explorer
         </button>
         <button
           onClick={() => setSubView('import')}
@@ -428,7 +472,7 @@ export default function MarketDatabaseTab({
           }`}
         >
           <Calendar className="w-3.5 h-3.5" />
-          Capture &amp; Import
+          Capture &amp; CSV → OCI
         </button>
         <button
           onClick={() => setSubView('migration')}
@@ -440,7 +484,7 @@ export default function MarketDatabaseTab({
           }`}
         >
           <FileCode2 className="w-3.5 h-3.5" />
-          Migration &amp; Export
+          OCI DDL &amp; Export
         </button>
       </div>
 
@@ -499,7 +543,7 @@ export default function MarketDatabaseTab({
               disabled={loadingQuery || loadingStats}
               className="px-4 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition disabled:opacity-50"
             >
-              {loadingQuery || loadingStats ? 'Querying…' : 'Run query'}
+              {loadingQuery || loadingStats ? 'Querying…' : 'Query OCI'}
             </button>
 
             <div className="ml-auto flex gap-1.5">
@@ -518,7 +562,7 @@ export default function MarketDatabaseTab({
                       : 'bg-slate-950 text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {mode === 'runs' ? 'Ingestion Runs' : mode}
+                  {mode === 'runs' ? 'Ingestion Runs' : mode === 'candles' ? 'RAW_MSTOCK_CANDLES' : 'RAW_SCRIP_MASTER'}
                 </button>
               ))}
             </div>
@@ -536,6 +580,7 @@ export default function MarketDatabaseTab({
                 <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
                   <tr>
                     <th className="px-3 py-2.5">Symbol</th>
+                    <th className="px-3 py-2.5">Token</th>
                     <th className="px-3 py-2.5">TF</th>
                     <th className="px-3 py-2.5">Timestamp (IST)</th>
                     <th className="px-3 py-2.5 text-right">Open</th>
@@ -543,7 +588,6 @@ export default function MarketDatabaseTab({
                     <th className="px-3 py-2.5 text-right">Low</th>
                     <th className="px-3 py-2.5 text-right">Close</th>
                     <th className="px-3 py-2.5 text-right">Volume</th>
-                    <th className="px-3 py-2.5 text-right">OI</th>
                     <th className="px-3 py-2.5">Source</th>
                   </tr>
                 </thead>
@@ -551,13 +595,16 @@ export default function MarketDatabaseTab({
                   {candles.length === 0 ? (
                     <tr>
                       <td colSpan={10} className="px-4 py-8 text-center text-slate-500">
-                        {loadingQuery ? 'Loading candle rows…' : queryError ? 'Candle rows could not be loaded.' : 'No stored candles match these filters. Sync the disk cache, capture daily bars, or import a CSV to add data.'}
+                        {loadingQuery
+                          ? 'Querying OCI RAW_MSTOCK_CANDLES…'
+                          : 'No rows in OCI RAW_MSTOCK_CANDLES for these filters. Create raw tables first and persist data via Data Downloader or CSV import.'}
                       </td>
                     </tr>
                   ) : (
                     candles.map((c, i) => (
-                      <tr key={`${c.instrument_id}-${c.candle_ts_ist}-${i}`} className="hover:bg-slate-800/40">
+                      <tr key={`${c.symbol_token}-${c.candle_ts_ist}-${i}`} className="hover:bg-slate-800/40">
                         <td className="px-3 py-2 font-mono text-emerald-300">{c.trading_symbol}</td>
+                        <td className="px-3 py-2 font-mono text-slate-400">{c.symbol_token}</td>
                         <td className="px-3 py-2 font-mono text-cyan-300">{c.timeframe}</td>
                         <td className="px-3 py-2 font-mono text-slate-300">{c.candle_ts_ist}</td>
                         <td className="px-3 py-2 text-right font-mono">{Number(c.open_price).toFixed(2)}</td>
@@ -565,7 +612,6 @@ export default function MarketDatabaseTab({
                         <td className="px-3 py-2 text-right font-mono">{Number(c.low_price).toFixed(2)}</td>
                         <td className="px-3 py-2 text-right font-mono font-semibold text-white">{Number(c.close_price).toFixed(2)}</td>
                         <td className="px-3 py-2 text-right font-mono text-slate-400">{Number(c.volume).toLocaleString()}</td>
-                        <td className="px-3 py-2 text-right font-mono text-slate-400">{Number(c.open_interest).toLocaleString()}</td>
                         <td className="px-3 py-2 text-slate-400">{c.data_source}</td>
                       </tr>
                     ))
@@ -580,36 +626,34 @@ export default function MarketDatabaseTab({
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
                   <tr>
-                    <th className="px-3 py-2.5">Instrument ID</th>
-                    <th className="px-3 py-2.5">Segment</th>
+                    <th className="px-3 py-2.5">Snapshot Date</th>
+                    <th className="px-3 py-2.5">Exchange</th>
+                    <th className="px-3 py-2.5">Token</th>
+                    <th className="px-3 py-2.5">Trading Symbol</th>
                     <th className="px-3 py-2.5">Underlying</th>
                     <th className="px-3 py-2.5">Expiry</th>
                     <th className="px-3 py-2.5 text-right">Strike</th>
                     <th className="px-3 py-2.5 text-right">Lot Size</th>
-                    <th className="px-3 py-2.5 text-right">Stored Bars</th>
-                    <th className="px-3 py-2.5">Coverage</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 text-slate-200">
                   {instruments.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
-                        {loadingQuery ? 'Loading instruments…' : queryError ? 'Instruments could not be loaded.' : 'No instruments match this search yet. Sync the disk cache or capture daily bars to add instrument records.'}
+                        {loadingQuery ? 'Querying OCI RAW_MSTOCK_SCRIP_MASTER…' : 'No ScripMaster rows found in OCI yet.'}
                       </td>
                     </tr>
                   ) : (
-                    instruments.map(inst => (
-                      <tr key={inst.instrument_id} className="hover:bg-slate-800/40">
-                        <td className="px-3 py-2 font-mono text-emerald-300">{inst.instrument_id}</td>
-                        <td className="px-3 py-2 text-slate-300">{inst.segment_type}</td>
+                    instruments.map((inst, i) => (
+                      <tr key={`${inst.exchange_code}-${inst.symbol_token}-${i}`} className="hover:bg-slate-800/40">
+                        <td className="px-3 py-2 font-mono text-slate-400">{inst.snapshot_date}</td>
+                        <td className="px-3 py-2 text-slate-300">{inst.exchange_code}</td>
+                        <td className="px-3 py-2 font-mono text-cyan-300">{inst.symbol_token}</td>
+                        <td className="px-3 py-2 font-mono text-emerald-300">{inst.trading_symbol}</td>
                         <td className="px-3 py-2 font-semibold">{inst.underlying_symbol}</td>
                         <td className="px-3 py-2 font-mono text-slate-400">{inst.expiry_date || '—'}</td>
                         <td className="px-3 py-2 text-right font-mono">{inst.strike_price ?? '—'}</td>
                         <td className="px-3 py-2 text-right font-mono text-amber-300">{inst.lot_size}</td>
-                        <td className="px-3 py-2 text-right font-mono">{inst.stored_candles}</td>
-                        <td className="px-3 py-2 font-mono text-slate-400">
-                          {inst.first_date ? `${inst.first_date} → ${inst.last_date}` : 'ScripMaster only'}
-                        </td>
                       </tr>
                     ))
                   )}
@@ -623,28 +667,28 @@ export default function MarketDatabaseTab({
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-950/70 text-slate-400 border-b border-slate-800">
                   <tr>
-                    <th className="px-3 py-2.5">Run ID</th>
                     <th className="px-3 py-2.5">Trade Date</th>
-                    <th className="px-3 py-2.5">Type</th>
+                    <th className="px-3 py-2.5">Run Type</th>
+                    <th className="px-3 py-2.5">Target Table</th>
                     <th className="px-3 py-2.5">Source</th>
                     <th className="px-3 py-2.5">Status</th>
                     <th className="px-3 py-2.5 text-right">Instruments</th>
-                    <th className="px-3 py-2.5 text-right">Candles Written</th>
+                    <th className="px-3 py-2.5 text-right">Rows Written</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 text-slate-200">
                   {(stats?.recentRuns || []).length === 0 ? (
                     <tr>
                       <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
-                        No ingestion runs recorded yet.
+                        No OCI ingestion runs recorded yet.
                       </td>
                     </tr>
                   ) : (
                     (stats?.recentRuns || []).map((run: any) => (
                       <tr key={run.run_id} className="hover:bg-slate-800/40">
-                        <td className="px-3 py-2 font-mono text-slate-400">{run.run_id}</td>
                         <td className="px-3 py-2 font-mono">{run.trade_date}</td>
                         <td className="px-3 py-2 text-cyan-300">{run.run_type}</td>
+                        <td className="px-3 py-2 font-mono text-slate-300">{run.target_table}</td>
                         <td className="px-3 py-2">{run.data_source}</td>
                         <td className="px-3 py-2">
                           <span className={run.status === 'SUCCESS' ? 'text-emerald-400' : 'text-amber-400'}>
@@ -652,7 +696,7 @@ export default function MarketDatabaseTab({
                           </span>
                         </td>
                         <td className="px-3 py-2 text-right font-mono">{run.instruments_count}</td>
-                        <td className="px-3 py-2 text-right font-mono">{run.candles_written}</td>
+                        <td className="px-3 py-2 text-right font-mono">{run.rows_written}</td>
                       </tr>
                     ))
                   )}
@@ -670,10 +714,10 @@ export default function MarketDatabaseTab({
           <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
             <h3 className="text-sm font-bold text-white flex items-center gap-2">
               <Calendar className="w-4 h-4 text-emerald-400" />
-              Capture Nifty 50 Daily Candles (1D) from MStock
+              Capture Nifty 50 Daily Candles (1D) → OCI
             </h3>
             <p className="text-xs text-slate-400">
-              Fetches daily <code className="text-cyan-300">1D</code> bars for all 50 Nifty constituents from the connected MStock session and stores them with ScripMaster metadata.
+              Fetches daily <code className="text-cyan-300">1D</code> bars for all 50 Nifty constituents from MStock and persists them into OCI <code className="text-cyan-300">RAW_MSTOCK_CANDLES</code>.
             </p>
             <div className="grid grid-cols-2 gap-3">
               <div>
@@ -701,7 +745,7 @@ export default function MarketDatabaseTab({
                 disabled={capturing}
                 className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition disabled:opacity-50"
               >
-                {capturing ? 'Fetching & Storing Daily Candles...' : 'Fetch & Store Nifty 50 Daily Candles'}
+                {capturing ? 'Persisting Daily Candles to OCI...' : 'Fetch & Persist Nifty 50 Daily Candles to OCI'}
               </button>
             ) : (
               <button
@@ -718,7 +762,7 @@ export default function MarketDatabaseTab({
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
                 <Upload className="w-4 h-4 text-cyan-400" />
-                Import Candle CSV
+                Import Candle CSV → OCI RAW_MSTOCK_CANDLES
               </h3>
               <label className="cursor-pointer px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 border border-slate-700">
                 Load .csv File
@@ -733,9 +777,8 @@ export default function MarketDatabaseTab({
                 onChange={e => setCsvSource(e.target.value)}
                 className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white w-36"
               />
-              <span className="text-[11px] text-slate-500">e.g. NSE_BHAV, ANGELONE, DHAN</span>
+              <span className="text-[11px] text-slate-500">e.g. NSE_BHAV, MSTOCK_CSV</span>
             </div>
-            <p className="text-[11px] text-amber-300">The source tag is recorded as entered; the app does not verify the CSV publisher or certify its market data.</p>
             <textarea
               value={csvText}
               onChange={e => setCsvText(e.target.value)}
@@ -747,13 +790,13 @@ export default function MarketDatabaseTab({
               disabled={importingCsv || csvText.trim().split(/\r?\n/).filter(Boolean).length < 2}
               className="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold transition disabled:opacity-50"
             >
-              {importingCsv ? 'Importing Rows...' : 'Import CSV Rows into SQLite'}
+              {importingCsv ? 'Importing Rows to OCI...' : 'Import CSV Rows into OCI Raw Tables'}
             </button>
           </div>
         </div>
       )}
 
-      {/* View 3: Migration & DDL */}
+      {/* View 3: DDL & Export */}
       {subView === 'migration' && (
         <div className="space-y-5">
           <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-4">
@@ -761,24 +804,27 @@ export default function MarketDatabaseTab({
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
                   <Layers className="w-4 h-4 text-cyan-400" />
-                  Target Database Schema DDL (1:1 Migration)
+                  Oracle Cloud Autonomous DB Schema DDL
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Portable ANSI/ISO schema for PostgreSQL or Oracle; it avoids SQLite-only features such as <code className="text-cyan-300">AUTOINCREMENT</code> and <code className="text-cyan-300">ROWID</code>.
+                  Start with <strong className="text-emerald-300">Oracle Raw Tables</strong> first for fast, unblocked broker ingestion before promoting into Curated Lakehouse tables.
                 </p>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {(['postgres', 'oracle', 'sqlite'] as DbDialect[]).map(d => (
+                {([
+                  { id: 'oracle-raw', label: 'Oracle Raw Tables (Phase 1)' },
+                  { id: 'oracle-curated', label: 'Oracle Curated Lakehouse' }
+                ] as const).map(item => (
                   <button
-                    key={d}
-                    onClick={() => setDialect(d)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold uppercase ${
-                      dialect === d
+                    key={item.id}
+                    onClick={() => setDialect(item.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
+                      dialect === item.id
                         ? 'bg-cyan-500 text-slate-950'
                         : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-white'
                     }`}
                   >
-                    {d === 'postgres' ? 'PostgreSQL' : d === 'oracle' ? 'Oracle' : 'SQLite'}
+                    {item.label}
                   </button>
                 ))}
               </div>
@@ -801,7 +847,7 @@ export default function MarketDatabaseTab({
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-cyan-300 border border-slate-700"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download schema_{dialect}.sql
+                Download oci_{dialect}.sql
               </a>
             </div>
 
@@ -810,14 +856,14 @@ export default function MarketDatabaseTab({
             </pre>
           </div>
 
-          {/* Portable Data Export */}
+          {/* OCI Data Export */}
           <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 space-y-3">
-            <h3 className="text-sm font-bold text-white">Export Table Data for PostgreSQL / Oracle Import</h3>
+            <h3 className="text-sm font-bold text-white">Export OCI Raw Tables</h3>
             <p className="text-xs text-slate-400">
-              Export any table in standard ANSI <code className="text-cyan-300">INSERT INTO ...</code> SQL (compatible with <code className="text-cyan-300">psql</code> and Oracle SQL Developer / SQL*Plus) or CSV for <code className="text-cyan-300">\copy</code> / <code className="text-cyan-300">SQL*Loader</code>.
+              Download rows directly from Oracle Cloud Raw Tables as <code className="text-cyan-300">.SQL</code> or <code className="text-cyan-300">.CSV</code>.
             </p>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-              {EXPORT_TABLES.map(tbl => (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {EXPORT_RAW_TABLES.map(tbl => (
                 <div
                   key={tbl}
                   className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex items-center justify-between gap-2"

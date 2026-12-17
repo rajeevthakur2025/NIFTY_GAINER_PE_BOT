@@ -85,21 +85,16 @@ import {
   getMStockPreviousCloseLookupRange
 } from './src/utils/mstockPreviousClose.ts';
 import {
-  ALLOWED_TABLES,
-  AllowedTable,
-  DbDialect,
-  exportPortableTable,
-  getDbStats,
-  getSchemaDDL,
-  importCacheFolderToDb,
-  importCsvDailyCandles,
-  ingestCandlesBatch,
-  ingestScripMasterRecords,
-  queryStoredCandles,
-  queryStoredInstruments,
-  recordIngestionRun
-} from './marketDb';
-import { OracleLakehouseDb, type OracleConnectionMode } from './src/db/oracleLakehouseDb.ts';
+  getOracleLakehouseDb,
+  isOracleConfigured,
+  OracleLakehouseDb,
+  type OracleConnectionMode
+} from './src/db/oracleLakehouseDb.ts';
+import {
+  getOciRawSchemaSql,
+  OCI_RAW_TABLES,
+  type OciRawTableName
+} from './src/db/ociRawSchema.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1253,18 +1248,24 @@ async function getOrFetchScripMaster(session: MStockSession, forceRefresh = fals
   }
 
   const persisted = writeDailyScripMaster(records, session.apiType);
-  try {
-    const dbRes = ingestScripMasterRecords(records, todayStr, 'MSTOCK');
-    recordIngestionRun({
-      tradeDate: todayStr,
-      dataSource: 'MSTOCK',
-      runType: 'SCRIPMASTER_SYNC',
-      status: 'SUCCESS',
-      instrumentsCount: dbRes.instrumentsUpserted,
-      candlesWritten: 0
-    });
-  } catch {
-    // non-blocking DB archival
+  if (isOracleConfigured()) {
+    void (async () => {
+      try {
+        const oracleDb = getOracleLakehouseDb();
+        const res = await oracleDb.upsertRawScripMaster(records, todayStr, 'MSTOCK');
+        await oracleDb.recordRawIngestionRun({
+          tradeDate: todayStr,
+          dataSource: 'MSTOCK',
+          runType: 'SCRIPMASTER_SYNC',
+          targetTable: 'RAW_MSTOCK_SCRIP_MASTER',
+          status: 'SUCCESS',
+          instrumentsCount: res.recordsUpserted,
+          rowsWritten: res.recordsUpserted
+        });
+      } catch {
+        // non-blocking OCI archival when raw tables are not initialized yet
+      }
+    })();
   }
   cachedScripMaster = {
     fetchedAt: persisted?.fetchedAt || Date.now(),
@@ -4092,6 +4093,199 @@ async function createServer() {
     }
   });
 
+  app.post('/api/mstock/data-downloader/persist', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.status(503).json({
+        ok: false,
+        error: 'OCI Autonomous Database is not configured. Set ORACLE_DB_USER, ORACLE_DB_PASSWORD, and ORACLE_DB_DSN in .env.'
+      });
+      return;
+    }
+
+    try {
+      const { stocks, indexKey, source, operation } = req.body;
+      if (!Array.isArray(stocks) || stocks.length === 0) {
+        res.status(400).json({ ok: false, error: 'No stock candle data provided for persistence.' });
+        return;
+      }
+
+      const oracleDb = getOracleLakehouseDb();
+      await oracleDb.ensureRawTables();
+
+      const startedAtUtc = new Date().toISOString();
+      const batchId = `BULK_${String(indexKey || 'INDEX')}_${Date.now()}`;
+      let candlesWritten = 0;
+      let symbolsStored = 0;
+      const errors: string[] = [];
+
+      for (const stock of stocks) {
+        if (stock.status !== 'ok' || !Array.isArray(stock.candles) || stock.candles.length === 0) continue;
+        try {
+          const dbRes = await oracleDb.upsertRawCandles({
+            exchange: stock.exchange || 'NSE',
+            token: String(stock.token || '0'),
+            tradingSymbol: stock.scripSymbol || `${stock.symbol}-EQ`,
+            underlyingSymbol: stock.symbol,
+            timeframe: '1M',
+            dataSource: source || 'MSTOCK_DOWNLOADER',
+            candles: stock.candles,
+            lotSize: stock.lotSize || 1,
+            batchId
+          });
+          candlesWritten += dbRes.candlesWritten;
+          symbolsStored++;
+        } catch (err: any) {
+          errors.push(`${stock.symbol}: ${err?.message || 'OCI raw candle ingestion failed'}`);
+        }
+      }
+
+      await oracleDb.recordRawIngestionRun({
+        tradeDate: getIstDateStr(),
+        dataSource: source || 'MSTOCK_DOWNLOADER',
+        runType: operation === 'historical' ? 'BULK_HIST_PERSIST' : 'BULK_INTRA_PERSIST',
+        targetTable: 'RAW_MSTOCK_CANDLES',
+        status: errors.length > 0 && candlesWritten === 0 ? 'FAILED' : errors.length > 0 ? 'PARTIAL' : 'SUCCESS',
+        instrumentsCount: symbolsStored,
+        rowsWritten: candlesWritten,
+        startedAtUtc,
+        details: { batchId, indexKey, symbolsStored, errorSample: errors.slice(0, 10) }
+      });
+
+      res.json({
+        ok: true,
+        targetTable: 'RAW_MSTOCK_CANDLES',
+        batchId,
+        symbolsStored,
+        candlesWritten,
+        errors
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'OCI raw persistence failed.' });
+    }
+  });
+
+  app.post('/api/mstock/data-downloader/persist-single', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.status(503).json({
+        ok: false,
+        error: 'OCI Autonomous Database is not configured. Set ORACLE_DB_USER, ORACLE_DB_PASSWORD, and ORACLE_DB_DSN in .env.'
+      });
+      return;
+    }
+
+    try {
+      const { operation, instrument, interval, response, source } = req.body || {};
+      if (!instrument?.token || !instrument?.symbol) {
+        res.status(400).json({ ok: false, error: 'Missing instrument metadata (token, symbol).' });
+        return;
+      }
+
+      const oracleDb = getOracleLakehouseDb();
+      await oracleDb.ensureRawTables();
+
+      const startedAtUtc = new Date().toISOString();
+      const dataSource = String(source || 'MSTOCK_DOWNLOADER').slice(0, 32);
+
+      if (operation === 'quote') {
+        const fetched = Array.isArray(response?.data?.fetched) ? response.data.fetched : [];
+        const q = fetched[0] || {};
+        const ohlc = q.ohlc || {};
+        const { quoteId } = await oracleDb.insertRawQuote({
+          exchange: instrument.exchange || 'NSE',
+          token: String(instrument.token),
+          tradingSymbol: String(instrument.symbol),
+          quoteMode: q.ohlc ? 'OHLC' : 'LTP',
+          ltp: q.last_price ?? q.ltp ?? null,
+          open: ohlc.open ?? null,
+          high: ohlc.high ?? null,
+          low: ohlc.low ?? null,
+          close: ohlc.close ?? null,
+          volume: q.volume ?? 0,
+          quoteTsIst: q.last_trade_time || null,
+          rawPayload: response,
+          dataSource
+        });
+
+        await oracleDb.recordRawIngestionRun({
+          tradeDate: getIstDateStr(),
+          dataSource,
+          runType: 'SINGLE_QUOTE_PERSIST',
+          targetTable: 'RAW_MSTOCK_QUOTES',
+          status: 'SUCCESS',
+          instrumentsCount: 1,
+          rowsWritten: 1,
+          startedAtUtc,
+          details: { quoteId, symbol: instrument.symbol, exchange: instrument.exchange }
+        });
+
+        res.json({
+          ok: true,
+          targetTable: 'RAW_MSTOCK_QUOTES',
+          rowsWritten: 1,
+          quoteId
+        });
+        return;
+      }
+
+      const data = response?.data;
+      const rawCandles = Array.isArray(data?.candles)
+        ? data.candles
+        : Array.isArray(data) && data.every(Array.isArray)
+        ? data
+        : [];
+      if (rawCandles.length === 0) {
+        res.status(400).json({ ok: false, error: 'No candle rows found in MStock response to persist.' });
+        return;
+      }
+
+      const tfMap: Record<string, string> = {
+        ONE_MINUTE: '1M',
+        THREE_MINUTE: '3M',
+        FIVE_MINUTE: '5M',
+        TEN_MINUTE: '10M',
+        FIFTEEN_MINUTE: '15M',
+        THIRTY_MINUTE: '30M',
+        ONE_HOUR: '1H',
+        ONE_DAY: '1D'
+      };
+      const tf = tfMap[String(interval || '').toUpperCase()] || String(interval || '1M').slice(0, 16);
+      const batchId = `SINGLE_${instrument.symbol}_${Date.now()}`;
+
+      const dbRes = await oracleDb.upsertRawCandles({
+        exchange: instrument.exchange || 'NSE',
+        token: String(instrument.token),
+        tradingSymbol: String(instrument.symbol),
+        underlyingSymbol: String(instrument.name || instrument.symbol).replace(/-EQ$/i, ''),
+        timeframe: tf,
+        dataSource,
+        candles: rawCandles,
+        lotSize: Number(instrument.lotSize || 1),
+        batchId
+      });
+
+      await oracleDb.recordRawIngestionRun({
+        tradeDate: getIstDateStr(),
+        dataSource,
+        runType: 'SINGLE_CANDLE_PERSIST',
+        targetTable: 'RAW_MSTOCK_CANDLES',
+        status: 'SUCCESS',
+        instrumentsCount: 1,
+        rowsWritten: dbRes.candlesWritten,
+        startedAtUtc,
+        details: { batchId, symbol: instrument.symbol, timeframe: tf }
+      });
+
+      res.json({
+        ok: true,
+        targetTable: 'RAW_MSTOCK_CANDLES',
+        batchId,
+        rowsWritten: dbRes.candlesWritten
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Single instrument OCI persistence failed.' });
+    }
+  });
+
   // Active NFO ScripMaster Lot Sizes for all constituent stocks (auto-serves today's or latest daily disk snapshot)
   app.get('/api/mstock/lot-sizes', async (req: Request, res: Response) => {
     const session = extractSession(req);
@@ -4323,16 +4517,17 @@ async function createServer() {
         if (dateStr < todayStr) {
           writeCachedCandles(exchange, token, cacheKeyDate, rawList);
         }
-        try {
-          ingestCandlesBatch({
-            exchange,
-            token,
-            timeframe: interval === 'ONE_DAY' ? '1D' : '1M',
-            dataSource: 'MSTOCK',
-            candles: rawList
-          });
-        } catch {
-          // non-blocking DB archival
+        if (isOracleConfigured()) {
+          void getOracleLakehouseDb()
+            .upsertRawCandles({
+              exchange,
+              token,
+              tradingSymbol: token,
+              timeframe: interval === 'ONE_DAY' ? '1D' : '1M',
+              dataSource: 'MSTOCK',
+              candles: rawList
+            })
+            .catch(() => {});
         }
       }
 
@@ -5049,18 +5244,18 @@ async function createServer() {
         if (dateStr < todayStr) {
           writeCachedCandles('NSE', token, cacheKeyDate, rawList);
         }
-        try {
-          ingestCandlesBatch({
-            exchange: 'NSE',
-            token,
-            tradingSymbol: `${symbol}-EQ`,
-            underlyingSymbol: symbol,
-            timeframe: interval === 'ONE_DAY' ? '1D' : '1M',
-            dataSource: 'MSTOCK',
-            candles: rawList
-          });
-        } catch {
-          // ignore non-blocking DB archival error
+        if (isOracleConfigured()) {
+          void getOracleLakehouseDb()
+            .upsertRawCandles({
+              exchange: 'NSE',
+              token,
+              tradingSymbol: `${symbol}-EQ`,
+              underlyingSymbol: symbol,
+              timeframe: interval === 'ONE_DAY' ? '1D' : '1M',
+              dataSource: 'MSTOCK',
+              candles: rawList
+            })
+            .catch(() => {});
         }
       }
 
@@ -5467,14 +5662,65 @@ async function createServer() {
   });
 
   // =========================================================================
-  // Portable SQLite Market Candle & Daily ScripMaster Vault (/api/db/*)
-  // Designed for clean 1:1 migration to PostgreSQL & Oracle
+  // Oracle Cloud Autonomous Database (OCI) Raw Tables Lakehouse (/api/db/*)
+  // Zero SQLite — lands raw broker data directly in OCI RAW_* tables first
   // =========================================================================
-  app.get('/api/db/stats', (_req: Request, res: Response) => {
+  app.get('/api/db/stats', async (_req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.json({
+        ok: true,
+        configured: false,
+        connected: false,
+        rawTablesReady: false,
+        tables: Object.fromEntries(OCI_RAW_TABLES.map(t => [t, { exists: false, rows: 0 }])),
+        dateRange: { minDate: null, maxDate: null },
+        recentRuns: [],
+        error: 'OCI credentials not configured in .env (ORACLE_DB_USER, ORACLE_DB_PASSWORD, ORACLE_DB_DSN).'
+      });
+      return;
+    }
+
     try {
-      res.json({ ok: true, ...getDbStats() });
+      const oracleDb = getOracleLakehouseDb();
+      const status = await oracleDb.getRawTableStatus();
+      res.json({ ok: true, ...status });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'Failed to read database stats' });
+      res.json({
+        ok: true,
+        configured: true,
+        connected: false,
+        rawTablesReady: false,
+        tables: Object.fromEntries(OCI_RAW_TABLES.map(t => [t, { exists: false, rows: 0 }])),
+        dateRange: { minDate: null, maxDate: null },
+        recentRuns: [],
+        error: err?.message || 'Could not query OCI raw table stats.'
+      });
+    }
+  });
+
+  app.post('/api/db/oracle/init-raw-tables', async (_req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.status(400).json({
+        ok: false,
+        error: 'Missing OCI credentials in .env (ORACLE_DB_USER, ORACLE_DB_PASSWORD, ORACLE_DB_DSN).'
+      });
+      return;
+    }
+
+    try {
+      const oracleDb = getOracleLakehouseDb();
+      const result = await oracleDb.ensureRawTables();
+      appLogger.log('MARKET_DB', 'OCI_INIT_RAW_TABLES', result);
+      res.json({
+        ok: result.errors.length === 0,
+        ...result,
+        message:
+          result.errors.length > 0
+            ? `Raw tables initialization completed with ${result.errors.length} error(s).`
+            : `OCI Raw Tables ready: ${result.created.length} created, ${result.alreadyExists.length} already existed.`
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to create OCI raw tables.' });
     }
   });
 
@@ -5495,12 +5741,14 @@ async function createServer() {
         res.status(502).json({ ok: false, latencyMs, error: 'Oracle health check returned unexpected result' });
         return;
       }
-      appLogger.log('MARKET_DB', 'ORACLE_HEALTH_CHECK_OK', { latencyMs, connectionMode });
+      const status = await oracleDb.getRawTableStatus();
+      appLogger.log('MARKET_DB', 'ORACLE_HEALTH_CHECK_OK', { latencyMs, connectionMode, rawTablesReady: status.rawTablesReady });
       res.json({
         ok: true,
         latencyMs,
         connectionMode,
-        message: `Connected to Oracle Cloud Lakehouse using ${connectionMode === 'mtls' ? 'mTLS wallet' : 'TLS'} (SELECT 1 FROM DUAL) in ${latencyMs} ms.`
+        rawTablesReady: status.rawTablesReady,
+        message: `Connected to Oracle Cloud (${connectionMode === 'mtls' ? 'mTLS wallet' : 'TLS'}) in ${latencyMs} ms. Raw tables: ${status.rawTablesReady ? 'READY' : 'NOT CREATED YET'}.`
       });
     } catch (err: any) {
       const latencyMs = Date.now() - startedAt;
@@ -5525,42 +5773,49 @@ async function createServer() {
   });
 
   app.get('/api/db/ddl', (req: Request, res: Response) => {
-    const rawDialect = String(req.query.dialect || 'sqlite').toLowerCase();
-    const dialect: DbDialect =
-      rawDialect === 'postgres' || rawDialect === 'postgresql'
-        ? 'postgres'
-        : rawDialect === 'oracle'
-        ? 'oracle'
-        : 'sqlite';
-    const ddl = getSchemaDDL(dialect);
+    const rawDialect = String(req.query.dialect || 'oracle-raw').toLowerCase();
+    const dialect = rawDialect === 'oracle-curated' ? 'oracle-curated' : 'oracle-raw';
+    let ddl = '';
+    if (dialect === 'oracle-curated') {
+      const curatedPath = path.resolve(__dirname, 'src', 'db', 'marketDataSchema.sql');
+      ddl = fs.existsSync(curatedPath) ? fs.readFileSync(curatedPath, 'utf-8') : getOciRawSchemaSql();
+    } else {
+      ddl = getOciRawSchemaSql();
+    }
     if (String(req.query.download || '') === '1') {
       res.setHeader('Content-Type', 'application/sql; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="schema_${dialect}.sql"`);
+      res.setHeader('Content-Disposition', `attachment; filename="oci_${dialect}.sql"`);
       res.send(ddl);
       return;
     }
     res.json({ ok: true, dialect, ddl });
   });
 
-  app.get('/api/db/instruments', (req: Request, res: Response) => {
+  app.get('/api/db/instruments', async (req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.json({ ok: true, instruments: [] });
+      return;
+    }
     try {
-      const instruments = queryStoredInstruments({
+      const instruments = await getOracleLakehouseDb().queryRawInstruments({
         search: String(req.query.search || ''),
         exchange: String(req.query.exchange || ''),
-        segment: String(req.query.segment || ''),
-        limit: Number(req.query.limit || 100)
+        limit: Number(req.query.limit || 150)
       });
       res.json({ ok: true, instruments });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'Failed to query instruments' });
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to query OCI RAW_MSTOCK_SCRIP_MASTER' });
     }
   });
 
-  app.get('/api/db/candles', (req: Request, res: Response) => {
+  app.get('/api/db/candles', async (req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.json({ ok: true, candles: [] });
+      return;
+    }
     try {
-      const candles = queryStoredCandles({
+      const candles = await getOracleLakehouseDb().queryRawCandles({
         symbol: String(req.query.symbol || ''),
-        underlying: String(req.query.underlying || ''),
         timeframe: String(req.query.timeframe || ''),
         startDate: String(req.query.startDate || ''),
         endDate: String(req.query.endDate || ''),
@@ -5568,23 +5823,103 @@ async function createServer() {
       });
       res.json({ ok: true, candles });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'Failed to query candles' });
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to query OCI RAW_MSTOCK_CANDLES' });
     }
   });
 
-  app.post('/api/db/sync-cache', (_req: Request, res: Response) => {
+  app.post('/api/db/sync-cache', async (_req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.status(400).json({ ok: false, error: 'Configure OCI credentials in .env first.' });
+      return;
+    }
     try {
-      const result = importCacheFolderToDb();
-      appLogger.log('MARKET_DB', 'SYNC_CACHE_TO_SQLITE', result);
-      res.json({ ok: true, ...result });
+      const oracleDb = getOracleLakehouseDb();
+      await oracleDb.ensureRawTables();
+
+      let scripFilesProcessed = 0;
+      let instrumentsUpserted = 0;
+      let candleFilesProcessed = 0;
+      let candlesWritten = 0;
+
+      const scripDir = path.resolve(process.cwd(), 'cache', 'scripmaster');
+      if (fs.existsSync(scripDir)) {
+        const files = fs.readdirSync(scripDir).filter(f => /^scripmaster_\d{4}-\d{2}-\d{2}\.json$/.test(f));
+        for (const f of files) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(path.join(scripDir, f), 'utf-8'));
+            const dateStr = parsed?.dateStr || f.replace('scripmaster_', '').replace('.json', '');
+            const recs = Array.isArray(parsed?.records) ? parsed.records : [];
+            if (recs.length > 0) {
+              const r = await oracleDb.upsertRawScripMaster(recs, dateStr, 'MSTOCK');
+              instrumentsUpserted += r.recordsUpserted;
+              scripFilesProcessed++;
+            }
+          } catch {
+            // skip unreadable snapshot
+          }
+        }
+      }
+
+      const candlesRoot = path.resolve(process.cwd(), 'cache', 'candles');
+      if (fs.existsSync(candlesRoot)) {
+        for (const exch of fs.readdirSync(candlesRoot)) {
+          const exchDir = path.join(candlesRoot, exch);
+          if (!fs.statSync(exchDir).isDirectory()) continue;
+          for (const token of fs.readdirSync(exchDir)) {
+            const tokDir = path.join(exchDir, token);
+            if (!fs.statSync(tokDir).isDirectory()) continue;
+            for (const file of fs.readdirSync(tokDir).filter(f => f.endsWith('.json'))) {
+              try {
+                const rawList = JSON.parse(fs.readFileSync(path.join(tokDir, file), 'utf-8'));
+                if (!Array.isArray(rawList) || rawList.length === 0) continue;
+                const tf = file.includes('_1D') ? '1D' : '1M';
+                const r = await oracleDb.upsertRawCandles({
+                  exchange: exch,
+                  token,
+                  tradingSymbol: token,
+                  timeframe: tf,
+                  dataSource: 'DISK_CACHE',
+                  candles: rawList
+                });
+                candlesWritten += r.candlesWritten;
+                candleFilesProcessed++;
+              } catch {
+                // skip unreadable candle cache
+              }
+            }
+          }
+        }
+      }
+
+      await oracleDb.recordRawIngestionRun({
+        tradeDate: getIstDateStr(),
+        dataSource: 'DISK_CACHE',
+        runType: 'CACHE_TO_OCI_RAW',
+        targetTable: 'RAW_MSTOCK_CANDLES',
+        status: 'SUCCESS',
+        instrumentsCount: instrumentsUpserted,
+        rowsWritten: candlesWritten,
+        details: { scripFilesProcessed, candleFilesProcessed }
+      });
+
+      appLogger.log('MARKET_DB', 'SYNC_CACHE_TO_OCI_RAW', { scripFilesProcessed, instrumentsUpserted, candleFilesProcessed, candlesWritten });
+      res.json({ ok: true, scripFilesProcessed, instrumentsUpserted, candleFilesProcessed, candlesWritten });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'Failed to sync disk cache into SQLite' });
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to sync disk cache into OCI Raw Tables' });
     }
   });
 
-  app.post('/api/db/import-csv', (req: Request, res: Response) => {
+  app.post('/api/db/import-csv', async (req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.status(400).json({ ok: false, error: 'Configure OCI credentials in .env first.' });
+      return;
+    }
+
     try {
-      const dataSource = String(req.body?.dataSource || 'MANUAL_CSV').trim().slice(0, 16);
+      const oracleDb = getOracleLakehouseDb();
+      await oracleDb.ensureRawTables();
+
+      const dataSource = String(req.body?.dataSource || 'MANUAL_CSV').trim().slice(0, 32);
       let rows: any[] = [];
 
       if (Array.isArray(req.body?.rows)) {
@@ -5602,7 +5937,7 @@ async function createServer() {
         const idx = (names: string[]) => headers.findIndex((h: string) => names.includes(h));
         const iSym = idx(['symbol', 'trading_symbol', 'tradingsymbol']);
         const iExch = idx(['exchange', 'exchange_code']);
-        const iDate = idx(['date', 'trade_date', 'tradedate']);
+        const iDate = idx(['date', 'trade_date', 'tradedate', 'timestamp']);
         const iTime = idx(['time', 'candle_time']);
         const iTf = idx(['timeframe', 'interval']);
         const iOpen = idx(['open', 'open_price']);
@@ -5625,7 +5960,7 @@ async function createServer() {
           const cols = line.split(',').map((c: string) => c.trim().replace(/^"|"$/g, ''));
           rows.push({
             symbol: cols[iSym],
-            exchange: iExch >= 0 ? cols[iExch] : undefined,
+            exchange: iExch >= 0 ? cols[iExch] : 'NSE',
             tradeDate: cols[iDate],
             candleTime: iTime >= 0 ? cols[iTime] : undefined,
             timeframe: iTf >= 0 ? cols[iTf] : '1D',
@@ -5643,15 +5978,61 @@ async function createServer() {
         return;
       }
 
-      const result = importCsvDailyCandles(rows, dataSource);
-      appLogger.log('MARKET_DB', 'IMPORT_CSV_CANDLES', { dataSource, ...result });
-      res.json({ ok: true, ...result });
+      const byGroup = new Map<string, { exchange: string; symbol: string; timeframe: string; lotSize: number; candles: any[] }>();
+      for (const r of rows) {
+        if (!r.symbol || !Number.isFinite(r.open) || !Number.isFinite(r.close)) continue;
+        const sym = String(r.symbol).trim().toUpperCase();
+        const exch = String(r.exchange || 'NSE').trim().toUpperCase();
+        const tf = String(r.timeframe || '1D').trim().toUpperCase();
+        const ts = r.candleTime ? `${r.tradeDate}T${r.candleTime}` : String(r.tradeDate);
+        const key = `${exch}|${sym}|${tf}`;
+        if (!byGroup.has(key)) {
+          byGroup.set(key, { exchange: exch, symbol: sym, timeframe: tf, lotSize: Number(r.lotSize || 1), candles: [] });
+        }
+        byGroup.get(key)!.candles.push([ts, r.open, r.high, r.low, r.close, r.volume || 0, r.openInterest || 0]);
+      }
+
+      let candlesWritten = 0;
+      const batchId = `CSV_${Date.now()}`;
+      for (const grp of byGroup.values()) {
+        const resUpsert = await oracleDb.upsertRawCandles({
+          exchange: grp.exchange,
+          token: grp.symbol,
+          tradingSymbol: grp.symbol,
+          underlyingSymbol: grp.symbol.replace(/-EQ$/i, ''),
+          timeframe: grp.timeframe,
+          dataSource,
+          candles: grp.candles,
+          lotSize: grp.lotSize,
+          batchId
+        });
+        candlesWritten += resUpsert.candlesWritten;
+      }
+
+      await oracleDb.recordRawIngestionRun({
+        tradeDate: getIstDateStr(),
+        dataSource,
+        runType: 'CSV_IMPORT',
+        targetTable: 'RAW_MSTOCK_CANDLES',
+        status: 'SUCCESS',
+        instrumentsCount: byGroup.size,
+        rowsWritten: candlesWritten,
+        details: { batchId }
+      });
+
+      appLogger.log('MARKET_DB', 'IMPORT_CSV_CANDLES_OCI', { dataSource, instrumentsCount: byGroup.size, candlesWritten });
+      res.json({ ok: true, instrumentsCount: byGroup.size, candlesWritten });
     } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'CSV import failed' });
+      res.status(500).json({ ok: false, error: err?.message || 'CSV import to OCI failed' });
     }
   });
 
   app.post('/api/db/capture-daily', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.status(400).json({ ok: false, error: 'Configure OCI credentials in .env first.' });
+      return;
+    }
+
     const session: MStockSession = (req as any).mstockSession;
     const startDate = String(req.body?.startDate || getIstDateStr(-7)).trim();
     const endDate = String(req.body?.endDate || getIstDateStr()).trim();
@@ -5666,10 +6047,14 @@ async function createServer() {
 
     const startedAtUtc = new Date().toISOString();
     try {
+      const oracleDb = getOracleLakehouseDb();
+      await oracleDb.ensureRawTables();
+
       const scrip = await getOrFetchScripMaster(session, Boolean(req.body?.refreshScripMaster));
       let symbolsStored = 0;
       let candlesStored = 0;
       const errors: string[] = [];
+      const batchId = `DAILY_${endDate}_${Date.now()}`;
 
       for (const sym of rawSymbols) {
         const found = findNseEquityScripRecord(scrip, sym);
@@ -5697,7 +6082,7 @@ async function createServer() {
           }
 
           if (rawList.length > 0) {
-            const dbRes = ingestCandlesBatch({
+            const dbRes = await oracleDb.upsertRawCandles({
               exchange: 'NSE',
               token: found.token,
               tradingSymbol: `${sym}-EQ`,
@@ -5705,7 +6090,8 @@ async function createServer() {
               timeframe: '1D',
               dataSource: 'MSTOCK',
               candles: rawList,
-              lotSize: found.lotSize || 1
+              lotSize: found.lotSize || 1,
+              batchId
             });
             candlesStored += dbRes.candlesWritten;
             symbolsStored++;
@@ -5715,15 +6101,16 @@ async function createServer() {
         }
       }
 
-      recordIngestionRun({
+      await oracleDb.recordRawIngestionRun({
         tradeDate: endDate,
         dataSource: 'MSTOCK',
         runType: 'DAILY_CANDLES',
+        targetTable: 'RAW_MSTOCK_CANDLES',
         status: errors.length > 0 && candlesStored === 0 ? 'FAILED' : errors.length > 0 ? 'PARTIAL' : 'SUCCESS',
         instrumentsCount: symbolsStored,
-        candlesWritten: candlesStored,
+        rowsWritten: candlesStored,
         startedAtUtc,
-        details: { startDate, endDate, requestedSymbols: rawSymbols.length, errorSample: errors.slice(0, 10) }
+        details: { batchId, startDate, endDate, requestedSymbols: rawSymbols.length, errorSample: errors.slice(0, 10) }
       });
 
       res.json({
@@ -5735,22 +6122,30 @@ async function createServer() {
         errors
       });
     } catch (err: any) {
-      res.status(502).json({ ok: false, error: `Daily candle capture failed: ${err?.message || 'Error'}` });
+      res.status(502).json({ ok: false, error: `Daily candle capture to OCI failed: ${err?.message || 'Error'}` });
     }
   });
 
-  app.get('/api/db/export', (req: Request, res: Response) => {
-    const rawTable = String(req.query.table || 'MARKET_CANDLES').toUpperCase();
-    if (!ALLOWED_TABLES.includes(rawTable as AllowedTable)) {
-      res.status(400).json({ ok: false, error: `Invalid table. Allowed: ${ALLOWED_TABLES.join(', ')}` });
+  app.get('/api/db/export', async (req: Request, res: Response) => {
+    if (!isOracleConfigured()) {
+      res.status(400).json({ ok: false, error: 'Configure OCI credentials in .env first.' });
       return;
     }
-    const format = String(req.query.format || 'sql').toLowerCase() === 'csv' ? 'csv' : 'sql';
-    const limit = Number(req.query.limit || 5000);
-    const exported = exportPortableTable(rawTable as AllowedTable, format, limit);
-    res.setHeader('Content-Type', exported.contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
-    res.send(exported.content);
+    const rawTable = String(req.query.table || 'RAW_MSTOCK_CANDLES').toUpperCase();
+    if (!OCI_RAW_TABLES.includes(rawTable as OciRawTableName)) {
+      res.status(400).json({ ok: false, error: `Invalid table. Allowed: ${OCI_RAW_TABLES.join(', ')}` });
+      return;
+    }
+    try {
+      const format = String(req.query.format || 'sql').toLowerCase() === 'csv' ? 'csv' : 'sql';
+      const limit = Number(req.query.limit || 5000);
+      const exported = await getOracleLakehouseDb().exportRawTable(rawTable as OciRawTableName, format, limit);
+      res.setHeader('Content-Type', exported.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+      res.send(exported.content);
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'OCI table export failed' });
+    }
   });
 
   // Mount Vite middleware in dev OR serve built dist in production
