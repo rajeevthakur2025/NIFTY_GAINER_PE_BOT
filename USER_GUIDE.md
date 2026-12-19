@@ -63,6 +63,7 @@ Replay displays date-specific minute candles only when a selected trade contains
    - Uses date-specific source candles only. The legacy January 2024 modeled curve is withheld when underlying or option candles cannot be verified; missing exit bars are omitted.
 9. **Live Market Monitor (`Live Monitor` tab)**:
    - Uses a backend Express proxy to fetch current-date Type B minute candles; the screen labels its source, each rank row includes the date and latest candle time, and previous close includes its source date. Old rows are cleared if a refresh fails validation or the newest candle becomes older than 120 seconds.
+   - **Live Trade Explainer** lists all 50 configured Nifty symbols with their rank, previous close/date, session-open source, latest and 09:15 OHLCV values, opening gap/drop calculations, freshness, and a per-symbol reason. Expand a symbol to review every validated spot minute bar returned for it. The currently inspected stock is identified separately; PE contract/candle checks run for that stock only, not for all 50 simultaneously. Click any available explainer row to inspect another symbol. Equity-gate qualification alone does not mean an order was placed; paper/live entry windows, automation, contract, quote, and server safety checks still apply.
    - **Historical Nifty 50 Opening-Gain Verification**: choose a market date and load the 50 symbols in the app’s configured Nifty list. The table shows each available previous close/date, exact 09:15 candle open and opening-gap percentage, session daily close, full-day change, ranks for both percentages, verification status, and a CSV export. Missing candles remain unavailable; today’s full-day percentage is withheld until 15:30 IST. This uses MStock Type B historical candles and does not independently reconstruct historical Nifty membership or certify provider timestamps against the exchange.
    - Uses **MStock Type B API** only. Click the header’s **Connect MStock** button to log in using server `.env` values; set `MSTOCK_TOTP_SECRET` for automatic TOTP. Credentials, OTPs, and access tokens cannot be entered in the UI.
    - Polls only current-date spot/PE candles that pass source-date and freshness checks. A persistent source note explains that MStock timestamps are provider supplied. Configure one IST Start/End window; automatic entries use the shared opening-drop threshold from **Configuration** (default `0.20%`). Manual paper entry and mark/exit updates require a fresh PE candle.
@@ -73,19 +74,30 @@ Replay displays date-specific minute candles only when a selected trade contains
    - Every server endpoint call, outbound MStock response, backtest, combination matrix run, paper/live trade event, and CSV export is logged in structured JSON lines (with API keys, passwords, TOTP secrets, and tokens automatically `[REDACTED]`).
    - Configure `APP_LOG_PATH` (e.g. `D:\MStockLogs\mstock-app.log` on Windows to save space on `C:` drive) and `APP_LOG_MAX_MB` (auto-rotation cap, default `10` MB) in the server-side `.env`; restart the server to apply changes.
 
+## Trade Verification (`Trade Verification` tab)
+
+Use this read-only page to inspect the bot's **NSE NIFTY 50** opening-rank and equity opening-drop gates for a selected market date. This is a different universe from BSE market-wide top-gainer lists: a symbol shown as a BSE gainer is not automatically a candidate in the bot's NSE NIFTY 50 scan.
+
+1. Connect the Type B MStock session from the app header, choose the market date, and use the rank buttons and opening-drop threshold to set the rules to audit. They start from the current configuration; historical strategy settings are not automatically reconstructed.
+2. Select **Run read-only audit**. The server retrieves previous-close data and date-matched one-minute candles for the configured 50 NSE symbols, then shows the opening-gap rank, the 09:15 open-to-low drop, whether the selected rank/drop gates passed, and the reason a symbol did not qualify. Expand a symbol to review its returned one-minute OHLCV bars or export them as CSV.
+3. Past dates use MStock Type B historical `ONE_MINUTE` candles (`/openapi/typeb/instruments/historical`) and `ONE_DAY` candles for prior closes. For today's session the server uses Type B intraday `ONE_MINUTE` (`/openapi/typeb/instruments/intraday`), historical one-minute backfill when needed, and the same batched MStock OHLC quote-open fallback as the live scanner if 09:15 is absent. The quote open can rank a symbol but cannot replace its 09:15 candle for the opening-drop test. Requests follow MStock pacing, so checking 50 stocks can take a few minutes.
+4. **Equity gates passed** means only that the selected NIFTY rank and opening-drop condition are present in the returned equity candles. It does not confirm that an option/PE contract was available, the entry window remained open, the automation settings allowed a trade, live quote/depth checks passed, or an order was submitted. No order is placed and no data is written to OCI by this page. Missing or invalid bars remain unavailable rather than being estimated.
+5. Completed audits are automatically saved as JSON snapshots under `data/trade-verification-snapshots` in the app folder. Choose one under **Saved audit snapshots** and click **Load saved snapshot** to review the saved rows and candles without another MStock request. The newest 20 are retained locally and are not written to OCI. They can be opened without MStock or internet access while the local app server is running; stopping the server or losing access to its machine prevents loading them.
+
 ## MStock Data Downloader (`Data Downloader` tab)
 
 - Connect an authenticated **Type B** MStock session from the app header. Requests are read-only and go through the app server; the UI cannot submit arbitrary URLs, unverified instrument tokens, or broker orders.
 
 ### Choose a download mode
 
-Select one of the three buttons under **Request setup** based on whether you want a single security, the stocks in an index, or the index value itself:
+Select one of the four buttons under **Request setup** based on whether you want MStock data, the index value, or to import local exchange archives:
 
 | Mode | Use it for | Result and date controls |
 |---|---|---|
 | **Single Instrument** | One selected NSE equity or NFO contract. | Download current-date intraday candles, historical candles for a date range, or a current LTP/OHLC quote snapshot. |
 | **Index Constituents** | The constituent stocks of **NIFTY 50**, **BANKNIFTY**, or **SENSEX 30**. | Downloads each stock separately. Choose daily OHLC-only history (date range, up to 366 days), 1-minute historical OHLCV (up to 31 days), or today's 1-minute OHLCV. |
 | **Index Instrument** | The **NIFTY 50** or **NIFTY BANK** index instrument itself. | Download historical or current-date candles, or get a current LTP/OHLC quote snapshot. A date range appears only for historical candles. |
+| **Bhavcopy Import** | Local zipped NSE/BSE bhavcopy archives already on the app server. | Lists ZIP files under `data/NSE_BSE_BHAVCOPY`, validates selected files without writing, or persists selected rows to `RAW_NSE_BSE_BHAVCOPY`. This does not call MStock. |
 
 **Index Constituents** is the mode to use for historical OHLC for individual stocks in an index—for example, daily OHLC per NIFTY 50 constituent. **Index Instrument** does not loop through stocks; it requests the index itself. Persisted single/index quotes go to `RAW_MSTOCK_QUOTES`, daily constituent OHLC goes to `RAW_MSTOCK_OHLC`, and candle series go to `RAW_MSTOCK_CANDLES`.
 
@@ -336,6 +348,80 @@ The same mapping applies to automatic and manual persistence:
 Each completed persistence operation also writes an audit record to `RAW_INGESTION_RUNS` with the target table, source, operation type, status, counts, timing, and batch/details; this table tracks ingestion and is not the market-data payload. The previous-close lookup is display/export enrichment, not a separate record persisted by this Downloader action.
 
 `RAW_MSTOCK_OHLC` is created along with the other tables by **Create Raw Tables in OCI**. If you create tables manually, use the updated `scripts/oci_raw_tables.sql` or download the current Raw Tables DDL from **Market Database** before persisting daily constituent OHLC.
+
+## Option Chain (`Option Chain` tab)
+
+Open **Option Chain** from the app navigation, search the current NSE MStock instrument master for a stock or index (for example `RELIANCE`, `NIFTY`, or `BANKNIFTY`), select the exact NSE cash instrument, choose one of the returned upcoming expiries, and click **Fetch option chain**. This requires an authenticated MStock Type B session.
+
+The page shows calls and puts around the underlying's current LTP, with strike, option LTP, open interest, and volume where MStock supplies those quote fields. The app validates the selected underlying and expiry against MStock's current masters and shows up to 21 available strikes nearest spot; the result can contain fewer rows if the provider or current ScripMaster has fewer matching contracts. This is a live snapshot, not historical option-chain data. It does not place orders, persist data to OCI, or provide implied volatility/Greeks.
+
+The read-only server calls MStock Type B `GET /openapi/typeb/getoptionchainmaster/2` for expiry metadata and `GET /openapi/typeb/GetOptionChain/2/{expiryEpoch}/{underlyingToken}` for the contract strikes, then requests quotes for the displayed NFO contracts. The app's local routes are authenticated; an expired/missing MStock expiry, unavailable spot quote, provider rate limit, or missing contract quotes is shown as an error or quote warning. Example response (illustrative):
+
+```json
+{
+  "ok": true,
+  "source": "MSTOCK_TYPEB_OPTION_CHAIN",
+  "underlying": { "token": "26000", "symbol": "NIFTY 50", "name": "NIFTY 50", "exchange": "NSE" },
+  "expiry": { "epoch": 1798711200, "date": "2026-12-31" },
+  "spotPrice": 26000.5,
+  "strikeWindow": 21,
+  "rows": [
+    {
+      "strike": 26000,
+      "call": { "token": "12345", "symbol": "NIFTY26DEC26000CE", "lotSize": 75, "ltp": 120.5, "openInterest": 125000, "volume": 24000 },
+      "put": { "token": "12346", "symbol": "NIFTY26DEC26000PE", "lotSize": 75, "ltp": 112.25, "openInterest": 98000, "volume": 21000 }
+    }
+  ]
+}
+```
+
+The example shortens the `rows` array for readability; the actual response includes each displayed strike.
+
+## NSE/BSE Bhavcopy ZIP Import
+
+The local archive importer stores exchange end-of-day records in `RAW_NSE_BSE_BHAVCOPY`, separate from `RAW_MSTOCK_CANDLES` and `RAW_MSTOCK_OHLC`. It reads daily CSV members from ZIPs in `data/NSE_BSE_BHAVCOPY` without extracting them and maps `NSE` to `NSE_EQ`, `NSEFO` to `NSE_FO`, and `BSE` to `BSE_EQ`.
+
+In **Data Downloader → Bhavcopy Import**, click **Refresh files** to scan ZIPs in the server's `data/NSE_BSE_BHAVCOPY` folder. Each archive is shown with its recognized dated CSV members, labeled with trade date and dataset (`NSE`, `NSEFO`, or `BSE`); select individual members, use **Select all members**, or **Clear**. A job accepts up to 1,000 selected members.
+
+Click **Validate selected** for a read-only run, or click **Persist selected to OCI** and confirm to apply. The result panel polls the server-side job and shows each selected member as queued, validating/reading from ZIP, preflight-passed, loading to OCI (apply mode only), completed, blocked, or failed. It reports parsed/verified row counts, skipped placeholders, and concise errors. Validation-only jobs never show an OCI-loading stage or write rows. Apply jobs validate **all** selected members before starting any OCI writes; if any selected member fails preflight, no member in that run is written. After preflight succeeds, an OCI error can still leave earlier batches or members committed, so check the per-member outcomes before replaying.
+
+CSV data is streamed directly from each ZIP member; the app does not extract members to disk. The protected routes require an authenticated session and do not make an MStock market-data request. Configure OCI credentials in server `.env`, install Python with `oracledb`, and create compatible `RAW_NSE_BSE_BHAVCOPY` and `RAW_INGESTION_RUNS` tables first.
+
+Jobs and progress are kept in server memory, not persisted across restarts. The browser keeps the active job ID for the current browser session and can resume polling after a temporary disconnect while that server process is still running. Completed job records are retained for up to one hour, with a 100-job registry limit; a server restart clears all job state, and an expired or evicted job ID can no longer be polled.
+
+1. In **Market Database**, create the current raw tables. Before an import, the script verifies required columns and Oracle types for `RAW_NSE_BSE_BHAVCOPY` and `RAW_INGESTION_RUNS`; existing-table presence alone is not treated as schema compatibility.
+2. Run the default dry-run to validate and count all CSV members. To select a time range, supply ISO dates:
+
+   ```powershell
+   python scripts/import_nse_bse_bhavcopy.py
+   python scripts/import_nse_bse_bhavcopy.py --from-date 2026-04-01 --to-date 2026-04-30
+   ```
+
+3. Only after reviewing the dry-run and completing a controlled OCI test, add `--apply` to persist. For example, this imports only April 1 members for all three datasets:
+
+   ```powershell
+   python scripts/import_nse_bse_bhavcopy.py --from-date 2026-04-01 --to-date 2026-04-01 --apply
+   ```
+
+The importer reads Oracle settings from `.env`; Python's `oracledb` package must be installed. Before `--apply` writes, it validates every selected member and refuses the whole run if any member is malformed. It commits batches (default 1,000 rows), uses a deterministic source-record key so replays update rather than duplicate, and records an audit result per CSV member in `RAW_INGESTION_RUNS`. The new table preserves NSE cash/BSE turnover values with unit `INR`, NSEFO `VAL_INLAKH` with unit `INR_LAKH`, and retains both NSEFO expiry columns, BSE-specific attributes, and source archive/member names. Blank BSE placeholder records with zero OHLC are skipped and counted in member audit details. A failed schema check stops before writes. The retired `nifty_gainer_pe.bhavcopy` schema is no longer created or used; this change does not drop an existing deployed legacy table.
+
+The current April archive has a known source-data issue: `20260425_BSE.csv` and `20260426_BSE.csv` each contain a malformed CSS-like record at row 52 (`NO_TRADES` contains `0))*`). The dry run reports the rows, and `--apply` refuses the selected batch before any OCI writes until the archive is corrected. The ZIP files are never modified by the importer.
+
+To inspect imported data and the live Oracle columns:
+
+```sql
+SELECT trade_date, exchange_code, source_dataset, symbol, security_code,
+       open_price, high_price, low_price, close_price, volume,
+       traded_value, turnover_unit
+FROM RAW_NSE_BSE_BHAVCOPY
+WHERE trade_date BETWEEN DATE '2026-01-01' AND DATE '2026-01-31'
+ORDER BY trade_date, exchange_code, source_dataset, symbol, security_code;
+
+SELECT column_name, data_type, nullable
+FROM user_tab_columns
+WHERE table_name = 'RAW_NSE_BSE_BHAVCOPY'
+ORDER BY column_id;
+```
 
 ---
 

@@ -119,60 +119,6 @@ export interface TickInput {
 }
 
 // ============================================
-// BHAVCOPY
-// ============================================
-
-export interface BhavcopyRow {
-  bhavcopyId: number;
-  tradeDate: Date;
-  symbol: string;
-  series: string;
-  openPrice: number | null;
-  highPrice: number | null;
-  lowPrice: number | null;
-  closePrice: number | null;
-  lastPrice: number | null;
-  prevClose: number | null;
-  volume: number | null;
-  value: number | null;
-  trades: number | null;
-  isin: string | null;
-  instrumentType: string | null;
-  expiryDate: Date | null;
-  strikePrice: number | null;
-  optionType: 'CE' | 'PE' | null;
-  oi: number | null;
-  oiChange: number | null;
-  underlying: string | null;
-  sourceFile: string | null;
-  createdAt: Date;
-}
-
-export interface BhavcopyInput {
-  tradeDate: Date;
-  symbol: string;
-  series: string;
-  openPrice?: number;
-  highPrice?: number;
-  lowPrice?: number;
-  closePrice?: number;
-  lastPrice?: number;
-  prevClose?: number;
-  volume?: number;
-  value?: number;
-  trades?: number;
-  isin?: string;
-  instrumentType?: string;
-  expiryDate?: Date;
-  strikePrice?: number;
-  optionType?: 'CE' | 'PE';
-  oi?: number;
-  oiChange?: number;
-  underlying?: string;
-  sourceFile?: string;
-}
-
-// ============================================
 // OPTION CHAIN SNAPSHOTS
 // ============================================
 
@@ -375,18 +321,6 @@ export interface TickQuery {
   offset?: number;
 }
 
-export interface BhavcopyQuery {
-  tradeDate?: Date;
-  fromDate?: Date;
-  toDate?: Date;
-  symbol?: string;
-  series?: string;
-  instrumentType?: string;
-  underlying?: string;
-  limit?: number;
-  offset?: number;
-}
-
 export interface OptionChainQuery {
   underlyingSymbol?: string;
   expiryDate?: Date;
@@ -451,5 +385,4 @@ export interface MarketDataOracleConfig {
   enablePartitioning: boolean;
   candleRetentionDays: number;
   tickRetentionDays: number;
-  bhavcopyRetentionDays: number;
 }

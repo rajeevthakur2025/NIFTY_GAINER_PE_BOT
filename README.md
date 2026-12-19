@@ -97,6 +97,27 @@ APP_LOG_MAX_MB=10
 For Oracle Database, fill `ORACLE_DB_USER`, `ORACLE_DB_PASSWORD`, and `ORACLE_DB_DSN` in the same server-side `.env`. To use wallet-based mTLS, set `ORACLE_WALLET_DIR` to the extracted wallet folder and `ORACLE_WALLET_PASSWORD` to the wallet download password, then choose **mTLS wallet** in **Market Candle Database → Test Oracle**. The wallet password is not the database password and is never sent to the browser; wallet files and ZIPs must not be committed. See [DB_IMPLEMENTATION_GUIDE.md](DB_IMPLEMENTATION_GUIDE.md).
 After starting the app, click **Connect MStock** in the header to authenticate using server `.env` values only. Type B automatic login requires `MSTOCK_TOTP_SECRET`; interactive credentials, OTPs, and pasted access tokens are not accepted. Live orders remain disabled unless `MSTOCK_LIVE_TRADING_ENABLED=true` is set on the server and **Auto LIVE MStock Orders** is explicitly armed in Live Monitor. When enabled, new buys require a fresh current-date Type B WebSocket Snap Quote for the exact PE token and a midpoint spread no greater than `0.50%`; unavailable, malformed, wrong-token, stale, future-dated, or wide depth fails closed. MStock's exchange timestamp is provider supplied and cannot be independently certified by this app; the market-order fill may differ from the observed book. Existing positions continue to be reconciled using fresh date-checked PE candles while the server and authenticated MStock session remain active. Closing the browser warns about unresolved positions; disconnecting requires confirmation. Every server API call and MStock response is logged with secrets redacted and automatic size rotation.
 
+### Import the local NSE/BSE bhavcopy ZIP archives
+
+The legacy generic `nifty_gainer_pe.bhavcopy` path has been retired. NSE cash, NSE derivatives, and BSE cash ZIP members now have a separate destination, `RAW_NSE_BSE_BHAVCOPY`; MStock candle/OHLC tables are unchanged. The importer streams directly from ZIP files under `data/NSE_BSE_BHAVCOPY` and does not extract them.
+
+1. In **Market Database**, create the current OCI raw tables, including `RAW_NSE_BSE_BHAVCOPY` and `RAW_INGESTION_RUNS`. The importer checks required column names and Oracle data types before writing; an older or partially compatible table is rejected.
+2. Install the Python Oracle driver if it is not already available: `python -m pip install oracledb`.
+3. Run a read-only dry run first; dry run is the default and validates every selected member without contacting or writing to OCI:
+
+   ```powershell
+   python scripts/import_nse_bse_bhavcopy.py
+   python scripts/import_nse_bse_bhavcopy.py --from-date 2026-04-01 --to-date 2026-04-30
+   ```
+
+4. Review member row counts/errors, then explicitly enable writes only after the dry run and a controlled single-date-per-format check:
+
+   ```powershell
+   python scripts/import_nse_bse_bhavcopy.py --from-date 2026-04-01 --to-date 2026-04-01 --apply
+   ```
+
+The Oracle credentials are read from the repository `.env` using `ORACLE_DB_USER`, `ORACLE_DB_PASSWORD`, and `ORACLE_DB_DSN` (and wallet settings when configured). `--archive <zip-basename>` can limit the run to a particular archive; `--from-date` and `--to-date` filter daily members. Before any `--apply` writes, the importer validates every selected member and refuses the run if any member is malformed. Each member is committed in bounded batches, merged by a required deterministic 64-character source key for replay safety, and logged to `RAW_INGESTION_RUNS` with the source ZIP/member and verified row count. The table keeps NSE cash/BSE turnover as `INR` and NSEFO `VAL_INLAKH` as `INR_LAKH`; these source units are not normalized or conflated. Empty BSE placeholder rows (no security code, no other values, zero OHLC) are reported as skipped, not persisted as securities. The importer does not delete or migrate any previously deployed legacy table, and no OCI import is performed by a dry run.
+
 ### 3. Start Development Server
 ```bash
 npm run dev

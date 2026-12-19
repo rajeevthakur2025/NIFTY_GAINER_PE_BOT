@@ -33,7 +33,6 @@ GRANT nifty_gainer_app_role TO nifty_gainer_pe;
 GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.instruments TO nifty_gainer_app_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.candles TO nifty_gainer_app_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.ticks TO nifty_gainer_app_role;
-GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.bhavcopy TO nifty_gainer_app_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.option_chain_snapshots TO nifty_gainer_app_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.open_contracts TO nifty_gainer_app_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.corporate_actions TO nifty_gainer_app_role;
@@ -51,9 +50,10 @@ GRANT SELECT ON nifty_gainer_pe.mv_option_iv_surface TO nifty_gainer_app_role;
 | File | Purpose |
 |------|---------|
 | `src/db/schemaSetup.sql` | DBA script - creates user, grants, role, quotas |
-| `src/db/marketDataSchema.sql` | App schema - 9 tables, 22 indexes, 3 MVs, 2 triggers |
-| `src/db/marketDataTypes.ts` | TypeScript interfaces for all entities |
-| `src/db/oracleLakehouseDb.ts` | Extended DAO with 30+ persistence methods |
+| `src/db/marketDataSchema.sql` | Legacy app schema for instruments, candles, ticks, and related entities |
+| `src/db/marketDataTypes.ts` | TypeScript interfaces for the legacy market-data entities |
+| `src/db/oracleLakehouseDb.ts` | Legacy DAO and current OCI raw-table persistence |
+| `scripts/import_nse_bse_bhavcopy.py` | Streaming import of NSE/BSE bhavcopy ZIP members into OCI raw tables |
 
 ### What's Implemented
 1. **Dedicated schema** `nifty_gainer_pe` - isolates app data
@@ -107,17 +107,11 @@ await db.insertTicks(ticks);
 // - Retention: configurable (default 7-30 days)
 ```
 
-### 3.4 Bhavcopy (NSE EOD)
-```typescript
-// Source: NSE bhavcopy CSV/ZIP download
-// Frequency: Daily after market close (~6 PM IST)
-const rows: BhavcopyInput[] = parseBhavcopyCSV(file);
-await db.upsertBhavcopy(rows);
-// MERGE INTO nifty_gainer_pe.bhavcopy
-// - Upserts by (trade_date, symbol, series, instrument_type, expiry, strike, option_type)
-// - Handles both EQ and FO series
-// - Stores: OI, OI change, turnover, ISIN
-```
+### 3.4 NSE/BSE Bhavcopy (Exchange EOD ZIPs)
+
+Use the local `scripts/import_nse_bse_bhavcopy.py` importer for daily NSE cash (`NSE_EQ`), NSE derivatives (`NSE_FO`), and BSE cash (`BSE_EQ`) CSV members. It streams directly from ZIP archives and merges deterministic SHA-256 source keys into `RAW_NSE_BSE_BHAVCOPY`; it does not use or create the retired `nifty_gainer_pe.bhavcopy` table.
+
+The dedicated raw schema keeps exchange-specific fields, both NSEFO expiry columns, BSE security metadata and `TDCLOINDI`, and source archive/member provenance. `traded_value` is paired with `turnover_unit`: NSE cash and BSE values use `INR`, while `VAL_INLAKH` remains `INR_LAKH`. The importer commits bounded batches and records one member-level outcome in `RAW_INGESTION_RUNS`.
 
 ### 3.5 Option Chain Snapshots
 ```typescript
@@ -183,7 +177,7 @@ await db.logIngestion({
 ┌─────────────────────────────────────────────────────────────────┐
 │                    DATA SOURCES                                 │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐          │
-│  │ MStock WS    │  │ MStock REST  │  │ NSE Bhavcopy │          │
+│  │ MStock WS    │  │ MStock REST  │  │ NSE/BSE ZIPs │          │
 │  │ (ticks,      │  │ (candles,    │  │ (EOD CSV)    │          │
 │  │  option chain)│  │  instruments)│  │              │          │
 │  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘          │
@@ -191,7 +185,7 @@ await db.logIngestion({
           │                 │                 │
           ▼                 ▼                 ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│                 INGESTION LAYER (TypeScript)                    │
+│            INGESTION LAYER (TypeScript + local Python)           │
 │  ┌──────────────────────────────────────────────────────────┐   │
 │  │  OracleLakehouseDb (oracleLakehouseDb.ts)                │   │
 │  │  • Connection pooling (oracledb thin mode)               │   │
@@ -199,6 +193,10 @@ await db.logIngestion({
 │  │  • Batch executeMany for throughput                      │   │
 │  │  • Auto-commit per batch                                 │   │
 │  │  • OutFormat: OBJECT for TypeScript mapping              │   │
+│  └──────────────────────────────────────────────────────────┘   │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │  Python importer streams ZIP rows to RAW_NSE_BSE_BHAVCOPY│   │
+│  │  with replay-safe keys and per-member audit results       │   │
 │  └──────────────────────────────────────────────────────────┘   │
 └─────────────────────────────┬───────────────────────────────────┘
                               │
@@ -210,8 +208,8 @@ await db.logIngestion({
 │  │ (master)     │ │ (partitioned)│ │ (append-only)│            │
 │  └──────────────┘ └──────────────┘ └──────────────┘            │
 │  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐            │
-│  │ Bhavcopy     │ │ Option Chain │ │ Open Contracts│           │
-│  │ (EOD)        │ │ (snapshots)  │ │ (positions)  │            │
+│  │ NSE/BSE Raw  │ │ Option Chain │ │ Open Contracts│           │
+│  │ Bhavcopy     │ │ (snapshots)  │ │ (positions)  │            │
 │  └──────────────┘ └──────────────┘ └──────────────┘            │
 │  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐            │
 │  │ Corp Actions │ │ Market Cal   │ │ Ingestion Log│            │
@@ -227,7 +225,7 @@ await db.logIngestion({
 │                    CONSUMERS                                    │
 │  • Breakout Scanner (reads candles, instruments)               │
 │  • Paper Trading Monitor (reads/writes open_contracts)         │
-│  • Backtest Engine (reads candles, bhavcopy)                   │
+│  • Backtest Engine (reads verified market-data sources)        │
 │  • Analytics Dashboard (reads MVs, option chain)               │
 │  • Risk Engine (reads open_contracts, corporate_actions)       │
 └─────────────────────────────────────────────────────────────────┘
@@ -263,32 +261,32 @@ MStock WebSocket
 └──────────────────┘
 ```
 
-#### Bhavcopy Ingestion Flow (Daily Batch)
+#### NSE/BSE Bhavcopy Ingestion Flow (Local ZIP Batch)
 ```
-NSE Website (bhavcopy.csv.zip)
+Monthly archive in data/NSE_BSE_BHAVCOPY
        │
        ▼
 ┌──────────────────┐
-│ Download &       │ ── scheduled job (6:30 PM IST)
-│ Extract          │
+│ ZIP member scan  │ ── NSE, NSEFO, BSE daily CSV members
+│ no extraction    │
 └────────┬─────────┘
          │
          ▼
 ┌──────────────────┐
-│ CSV Parser       │ ── streams rows, validates schema
-│ (streaming)      │
+│ Python importer  │ ── validates headers, dates, numeric fields
+│ streaming rows   │
 └────────┬─────────┘
          │
          ▼
 ┌──────────────────┐
-│ BhavcopyInput[]  │ ── batch size 5000
-│ Batches          │
+│ Normalized rows  │ ── default commit batch size 1000
+│ with source key  │
 └────────┬─────────┘
          │
          ▼
 ┌──────────────────┐
-│ db.upsertBhavcopy│ ── MERGE INTO nifty_gainer_pe.bhavcopy
-│ (batch)          │     ON (trade_date, symbol, series, ...)
+│ OCI MERGE        │ ── RAW_NSE_BSE_BHAVCOPY
+│ (batch)          │     ON (source_record_key)
 └────────┬─────────┘
          │
          ▼
@@ -327,6 +325,7 @@ MStock Option Chain API (polling every 60s)
 
 | Decision | Rationale |
 |----------|-----------|
+| **Bhavcopy source keys** | SHA-256 keys make ZIP replay idempotent without nullable composite-key columns |
 | **MERGE upserts** | Idempotent - safe to replay, handles late/out-of-order data |
 | **executeMany batches** | 10-100x faster than single inserts; reduces round-trips |
 | **Schema-qualified tables** | Multi-tenant ready, clear ownership, security isolation |
@@ -369,7 +368,7 @@ WHERE start_time < SYSDATE - 90;
 
 ### Short-term (Week 2-3)
 1. **Implement MStock WebSocket → Candle aggregator** (in `src/utils/`)
-2. **Build Bhavcopy downloader** (scheduled job, `src/utils/mstockDataDownloader.ts`)
+2. **Validate and import bhavcopy archives** using `scripts/import_nse_bse_bhavcopy.py` after a full dry run and one-member-per-format OCI check
 3. **Add Option Chain poller** (MStock API, stores snapshots)
 4. **Wire BreakoutScanner to read from candles table** instead of in-memory
 

@@ -254,19 +254,68 @@ export function getMStockRateLimitDelayMs(
   retryIndex: number,
   now = Date.now()
 ): number {
-  const maxDelayMs = 30_000;
+  const maxBackoffMs = 30_000;
   const retryAfterValue = String(retryAfter || '').trim();
   if (retryAfterValue) {
     const retryAfterSeconds = Number(retryAfterValue);
     if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0) {
-      return Math.min(Math.ceil(retryAfterSeconds * 1000), maxDelayMs);
+      return Math.ceil(Math.min(retryAfterSeconds, Number.MAX_SAFE_INTEGER / 1000) * 1000);
     }
     const retryAfterDate = Date.parse(retryAfterValue);
     if (Number.isFinite(retryAfterDate)) {
-      return Math.min(Math.max(0, retryAfterDate - now), maxDelayMs);
+      return Math.max(0, retryAfterDate - now);
     }
   }
-  return Math.min(1000 * (2 ** Math.max(0, retryIndex)), maxDelayMs);
+  return Math.min(1000 * (2 ** Math.max(0, retryIndex)), maxBackoffMs);
+}
+
+export const MSTOCK_DATA_API_REQUESTS_PER_SECOND = 1;
+export const MSTOCK_QUOTE_API_REQUESTS_PER_SECOND = 20;
+export const MSTOCK_DATA_API_REQUEST_INTERVAL_MS = 1000 / MSTOCK_DATA_API_REQUESTS_PER_SECOND;
+export const MSTOCK_QUOTE_API_REQUEST_INTERVAL_MS = 1000 / MSTOCK_QUOTE_API_REQUESTS_PER_SECOND;
+
+export function getMStockRequestPacingIntervalMs(pathname: string): number {
+  const normalizedPath = pathname.toLowerCase();
+  if (/\/instruments\/quote(?:\/|$)/.test(normalizedPath)) return MSTOCK_QUOTE_API_REQUEST_INTERVAL_MS;
+  if (/\/instruments\//.test(normalizedPath) || /\/getoptionchain(?:master)?(?:\/|$)/.test(normalizedPath)) {
+    return MSTOCK_DATA_API_REQUEST_INTERVAL_MS;
+  }
+  return 0;
+}
+
+export function createMStockRequestPacer(
+  intervalMs = MSTOCK_DATA_API_REQUEST_INTERVAL_MS,
+  wait: (delayMs: number) => Promise<void> = delayMs => new Promise(resolve => setTimeout(resolve, delayMs)),
+  now: () => number = Date.now
+): () => Promise<void> {
+  const minimumIntervalMs = Math.max(0, Number.isFinite(intervalMs) ? intervalMs : 0);
+  let lastRequestAt: number | null = null;
+  let queue = Promise.resolve();
+
+  return () => {
+    const requestSlot = queue.then(async () => {
+      if (lastRequestAt !== null) {
+        const remainingDelayMs = minimumIntervalMs - (now() - lastRequestAt);
+        if (remainingDelayMs > 0) await wait(remainingDelayMs);
+      }
+      lastRequestAt = now();
+    });
+    queue = requestSlot.catch(() => undefined);
+    return requestSlot;
+  };
+}
+
+function waitForRetryDelay(delayMs: number): Promise<void> {
+  const maxTimeoutMs = 2_147_483_647;
+  return new Promise(resolve => {
+    const waitChunk = (remainingMs: number) => {
+      setTimeout(() => {
+        if (remainingMs > maxTimeoutMs) waitChunk(remainingMs - maxTimeoutMs);
+        else resolve();
+      }, Math.min(remainingMs, maxTimeoutMs));
+    };
+    waitChunk(Math.max(0, delayMs));
+  });
 }
 
 export async function retryMStockRateLimitedRequest<T extends {
@@ -274,7 +323,7 @@ export async function retryMStockRateLimitedRequest<T extends {
   retryAfter?: string;
 }>(
   request: () => Promise<T>,
-  wait: (delayMs: number) => Promise<void> = delayMs => new Promise(resolve => setTimeout(resolve, delayMs)),
+  wait: (delayMs: number) => Promise<void> = waitForRetryDelay,
   maxRetries = 3
 ): Promise<T> {
   const retryLimit = Math.max(0, Math.floor(maxRetries));

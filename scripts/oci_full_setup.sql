@@ -129,39 +129,7 @@ CREATE TABLE nifty_gainer_pe.ticks (
 CREATE INDEX idx_ticks_instrument_time ON nifty_gainer_pe.ticks(instrument_id, timestamp DESC);
 CREATE INDEX idx_ticks_time ON nifty_gainer_pe.ticks(timestamp DESC);
 
--- 4.4 BHAVCOPY
-CREATE TABLE nifty_gainer_pe.bhavcopy (
-    bhavcopy_id            NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    trade_date             DATE NOT NULL,
-    symbol                 VARCHAR2(50) NOT NULL,
-    series                 VARCHAR2(10) NOT NULL,
-    open_price             NUMBER(18,4),
-    high_price             NUMBER(18,4),
-    low_price              NUMBER(18,4),
-    close_price            NUMBER(18,4),
-    last_price             NUMBER(18,4),
-    prev_close             NUMBER(18,4),
-    volume                 NUMBER(20),
-    value                  NUMBER(20,2),
-    trades                 NUMBER(10),
-    isin                   VARCHAR2(20),
-    instrument_type        VARCHAR2(20),
-    expiry_date            DATE,
-    strike_price           NUMBER(18,2),
-    option_type            VARCHAR2(2),
-    oi                     NUMBER(20),
-    oi_change              NUMBER(20),
-    underlying             VARCHAR2(50),
-    source_file            VARCHAR2(200),
-    created_at             TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT uk_bhavcopy UNIQUE (trade_date, symbol, series, instrument_type, expiry_date, strike_price, option_type)
-);
-CREATE INDEX idx_bhavcopy_date ON nifty_gainer_pe.bhavcopy(trade_date DESC);
-CREATE INDEX idx_bhavcopy_symbol ON nifty_gainer_pe.bhavcopy(symbol, trade_date DESC);
-CREATE INDEX idx_bhavcopy_underlying ON nifty_gainer_pe.bhavcopy(underlying, trade_date DESC);
-CREATE INDEX idx_bhavcopy_fno ON nifty_gainer_pe.bhavcopy(instrument_type, expiry_date, trade_date);
-
--- 4.5 OPTION CHAIN SNAPSHOTS
+-- 4.4 OPTION CHAIN SNAPSHOTS
 CREATE TABLE nifty_gainer_pe.option_chain_snapshots (
     snapshot_id            NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     underlying_symbol      VARCHAR2(50) NOT NULL,
@@ -192,7 +160,7 @@ CREATE TABLE nifty_gainer_pe.option_chain_snapshots (
 CREATE INDEX idx_option_chain_underlying_expiry ON nifty_gainer_pe.option_chain_snapshots(underlying_symbol, expiry_date, snapshot_time DESC);
 CREATE INDEX idx_option_chain_time ON nifty_gainer_pe.option_chain_snapshots(snapshot_time DESC);
 
--- 4.6 OPEN CONTRACTS
+-- 4.5 OPEN CONTRACTS
 CREATE TABLE nifty_gainer_pe.open_contracts (
     contract_id            NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     instrument_id          NUMBER NOT NULL REFERENCES nifty_gainer_pe.instruments(instrument_id),
@@ -212,7 +180,7 @@ CREATE TABLE nifty_gainer_pe.open_contracts (
 CREATE INDEX idx_open_contracts_active ON nifty_gainer_pe.open_contracts(is_active);
 CREATE INDEX idx_open_contracts_instrument ON nifty_gainer_pe.open_contracts(instrument_id, is_active);
 
--- 4.7 CORPORATE ACTIONS
+-- 4.6 CORPORATE ACTIONS
 CREATE TABLE nifty_gainer_pe.corporate_actions (
     action_id              NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     symbol                 VARCHAR2(50) NOT NULL,
@@ -230,7 +198,7 @@ CREATE TABLE nifty_gainer_pe.corporate_actions (
 CREATE INDEX idx_corporate_actions_symbol ON nifty_gainer_pe.corporate_actions(symbol, ex_date DESC);
 CREATE INDEX idx_corporate_actions_unprocessed ON nifty_gainer_pe.corporate_actions(is_processed);
 
--- 4.8 MARKET CALENDAR
+-- 4.7 MARKET CALENDAR
 CREATE TABLE nifty_gainer_pe.market_calendar (
     calendar_id            NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     trade_date             DATE NOT NULL,
@@ -242,7 +210,7 @@ CREATE TABLE nifty_gainer_pe.market_calendar (
 );
 CREATE INDEX idx_market_calendar_date ON nifty_gainer_pe.market_calendar(trade_date DESC, exchange);
 
--- 4.9 DATA INGESTION LOG
+-- 4.8 DATA INGESTION LOG
 CREATE TABLE nifty_gainer_pe.data_ingestion_log (
     log_id                 NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     table_name             VARCHAR2(50) NOT NULL,
@@ -331,7 +299,6 @@ BEGIN
   EXECUTE IMMEDIATE 'GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.instruments TO nifty_gainer_app_role';
   EXECUTE IMMEDIATE 'GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.candles TO nifty_gainer_app_role';
   EXECUTE IMMEDIATE 'GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.ticks TO nifty_gainer_app_role';
-  EXECUTE IMMEDIATE 'GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.bhavcopy TO nifty_gainer_app_role';
   EXECUTE IMMEDIATE 'GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.option_chain_snapshots TO nifty_gainer_app_role';
   EXECUTE IMMEDIATE 'GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.open_contracts TO nifty_gainer_app_role';
   EXECUTE IMMEDIATE 'GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.corporate_actions TO nifty_gainer_app_role';

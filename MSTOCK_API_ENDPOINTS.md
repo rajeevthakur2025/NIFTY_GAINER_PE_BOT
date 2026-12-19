@@ -22,6 +22,17 @@ Complete reference of documented **mStock Trading API** endpoints across **Type 
   - `Authorization: Bearer <jwt_access_token>`
   - `Content-Type: application/json` (for JSON POST/PUT payloads) or `application/x-www-form-urlencoded` (for Type A form auth)
 
+### Published Rate Limits
+
+The [official mStock Trading API documentation](https://tradingapi.miraeassetmaps.in/docs/v1/Introduction/#rate-limits) lists these request ceilings:
+
+| API category | Per second | Per minute | Per hour |
+| --- | ---: | ---: | ---: |
+| Data APIs | 1 | 1,000 | 5,000 |
+| Quote APIs | 20 | Unlimited | Unlimited |
+
+This app spaces MStock market-data calls according to the stricter per-second ceiling (one request per second for data endpoints and one every 50 ms for quote endpoints). HTTP 429 retries honor the complete `Retry-After` header when present; otherwise, they use bounded exponential backoff. The scheduler is shared within the running server process.
+
 ---
 
 ## 1. Authentication & Session Management
@@ -55,8 +66,7 @@ Complete reference of documented **mStock Trading API** endpoints across **Type 
 | Scrip Master (Instrument List) | Type A | `GET` | `/openapi/typea/instruments/scriptmaster` | Download consolidated instrument master (CSV) |
 | Scrip Master (Instrument List) | Type B | `GET` | `/openapi/typeb/instruments/OpenAPIScripMaster` | Download Type B instrument master (tokens, lot sizes, strikes, expiries) |
 | Option Chain Master (Exchanges/Expiries) | Type B | `GET` | `/openapi/typeb/getoptionchainmaster/{exch}` | Fetch option chain master metadata for an exchange |
-| Option Chain Data (by Expiry & Token) | Type B | `GET` | `/openapi/typeb/getoptionchainmaster/{exch}/{expiry}/{token}` | Fetch option chain contracts via master path |
-| Option Chain Data | Type B | `GET` | `/openapi/typeb/GetOptionChain/{exch}/{token}/{expiry}` | Fetch option chain strikes, OI, and LTPs |
+| Option Chain Data (by Expiry & Token) | Type B | `GET` | `/openapi/typeb/GetOptionChain/{exch}/{expiry}/{token}` | Fetch an option-chain snapshot containing the underlying/expiry model and call/put token-strike entries |
 
 ---
 
@@ -142,6 +152,6 @@ In this repository, all Type B market-data payloads are centrally constructed in
 - **Authentication:** `typea`/`typeb` `connect/login`, `session/token`, `session/verifytotp` (`server.ts`)
 - **Instruments:** `typea/instruments/scriptmaster`, `typeb/instruments/OpenAPIScripMaster` (`server.ts`)
 - **Market Data & Quotes:**
-  - Type B: `instruments/intraday`, `instruments/historical`, `instruments/quote`, plus `wss://ws.mstock.trade` Snap Quote (`server.ts`, `src/utils/mstockExchange.ts`)
+  - Type B: `instruments/intraday`, `instruments/historical`, `instruments/quote`, `getoptionchainmaster/{exch}`, `GetOptionChain/{exch}/{expiry}/{token}`, plus `wss://ws.mstock.trade` Snap Quote (`server.ts`, `src/utils/mstockExchange.ts`)
   - Type A: `instruments/intraday/...`, `instruments/historical/...`, `instruments/quote/ohlc` (`server.ts`)
 - **Execution (gated behind `MSTOCK_LIVE_TRADING_ENABLED=true`):** `typeb/orders`, `typeb/orders/regular`, `typeb/orders/regular/{OrderID}` (`server.ts`)

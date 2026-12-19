@@ -106,7 +106,7 @@ def grant_object_privs(conn, username):
     """Grant object privileges on schema objects (run after schema created)."""
     cursor = conn.cursor()
     objects = [
-        'INSTRUMENTS', 'CANDLES', 'TICKS', 'BHAVCOPY',
+        'INSTRUMENTS', 'CANDLES', 'TICKS',
         'OPTION_CHAIN_SNAPSHOTS', 'OPEN_CONTRACTS',
         'CORPORATE_ACTIONS', 'MARKET_CALENDAR', 'DATA_INGESTION_LOG'
     ]

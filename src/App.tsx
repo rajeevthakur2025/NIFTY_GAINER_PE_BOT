@@ -42,7 +42,9 @@ import LivePaperMonitorTab from './components/LivePaperMonitorTab';
 import BreakoutScannerTab from './components/BreakoutScannerTab';
 import MarketDatabaseTab from './components/MarketDatabaseTab';
 import MStockDataDownloaderTab from './components/MStockDataDownloaderTab';
+import OptionChainTab from './components/OptionChainTab';
 import ApiTesterTab from './components/ApiTesterTab';
+import TradeVerificationTab from './components/TradeVerificationTab';
 import StockShortBacktestTab from './components/StockShortBacktestTab';
 import EntryTimeWindowFields from './components/EntryTimeWindowFields';
 import { logAppAction } from './utils/appLogger';
@@ -236,7 +238,7 @@ const historicalGains: Record<string, number> = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'replay' | 'verification' | 'live' | 'database' | 'downloader' | 'apiTester' | 'config' | 'guide'>('runner');
+  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'replay' | 'verification' | 'tradeVerification' | 'live' | 'database' | 'downloader' | 'optionChain' | 'apiTester' | 'config' | 'guide'>('runner');
   const [hasUnresolvedPositions, setHasUnresolvedPositions] = useState(() => localStorage.getItem('mstock_unresolved_positions') === 'true');
 
   useEffect(() => {
@@ -1096,6 +1098,18 @@ export default function App() {
             <span>Data Verification</span>
           </button>
           <button
+            onClick={() => setActiveTab('tradeVerification')}
+            aria-current={activeTab === 'tradeVerification' ? 'page' : undefined}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'tradeVerification'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <ShieldAlert className="w-4 h-4 text-amber-400" />
+            <span>Trade Verification</span>
+          </button>
+          <button
             onClick={() => setActiveTab('live')}
             aria-current={activeTab === 'live' ? 'page' : undefined}
             className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
@@ -1130,6 +1144,18 @@ export default function App() {
           >
             <Download className="w-4 h-4 text-cyan-400" />
             <span>Data Downloader</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('optionChain')}
+            aria-current={activeTab === 'optionChain' ? 'page' : undefined}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'optionChain'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <Percent className="w-4 h-4 text-amber-400" />
+            <span>Option Chain</span>
           </button>
           <button
             onClick={() => setActiveTab('apiTester')}
@@ -2293,6 +2319,16 @@ export default function App() {
             </div>
           )}
 
+          {activeTab === 'tradeVerification' && (
+            <TradeVerificationTab
+              sessionToken={liveSessionToken}
+              selectedRanks={selectedRanks}
+              openingDropThresholdPct={openingDropThresholdPct}
+              entryStartTime={peEntryStartTime}
+              entryEndTime={peEntryEndTime}
+            />
+          )}
+
           {/* Live Monitor Tab */}
           {activeTab === 'live' && (
             <div className="max-w-6xl mx-auto">
@@ -2942,9 +2978,10 @@ export default function App() {
           {activeTab === 'downloader' && (
             <MStockDataDownloaderTab
               sessionToken={liveSessionToken}
-              onGoToConfig={() => setActiveTab('config')}
             />
           )}
+
+          {activeTab === 'optionChain' && <OptionChainTab sessionToken={liveSessionToken} />}
 
           {activeTab === 'apiTester' && <ApiTesterTab sessionToken={liveSessionToken} />}
 

@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { AlertCircle, CheckCircle2, Database, Download, Layers, Search, Send, Shield, Table, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertCircle, Archive, CheckCircle2, Database, Download, Layers, RefreshCw, Search, Send, Shield, Table, X } from 'lucide-react';
 import { getIstDateString, getMStockCandleIstDate } from '../breakout/liveQuote';
 import {
   getMStockBulkPersistenceTable,
@@ -9,6 +9,17 @@ import {
   MSTOCK_INDEX_INSTRUMENTS
 } from '../utils/mstockDataDownloader';
 import { readJsonApiResponse } from '../utils/apiResponse';
+import {
+  MAX_BHAVCOPY_MEMBERS_PER_IMPORT,
+  type BhavcopyMemberSelection
+} from '../utils/bhavcopyImport';
+import {
+  getBhavcopyMemberProgressLabel,
+  type BhavcopyJobPhase,
+  type BhavcopyJobState,
+  type BhavcopyMemberStage,
+  type BhavcopyMemberStatus
+} from '../utils/bhavcopyJobs';
 import type {
   MStockDataDownloadExchange,
   MStockDataDownloadOperation,
@@ -51,7 +62,6 @@ interface MStockDownloadResult {
 
 interface MStockDataDownloaderTabProps {
   sessionToken: string | null;
-  onGoToConfig: () => void;
 }
 
 interface BulkStockCandleResult {
@@ -87,6 +97,65 @@ interface MStockBulkIndexResult {
   error?: string;
 }
 
+interface BhavcopyArchive {
+  fileName: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  members: BhavcopyArchiveMember[];
+  errors?: string[];
+}
+
+interface BhavcopyArchiveMember {
+  archive: string;
+  member: string;
+  tradeDate: string;
+  dataset: 'NSE' | 'NSEFO' | 'BSE';
+}
+
+interface BhavcopyJobMember extends BhavcopyArchiveMember {
+  stage: BhavcopyMemberStage;
+  status: BhavcopyMemberStatus;
+  rowsParsed?: number;
+  rowsWritten?: number;
+  skippedRows?: number;
+  failedRows?: number;
+  error?: string;
+}
+
+interface BhavcopyJobSnapshot {
+  ok?: boolean;
+  jobId: string;
+  state: BhavcopyJobState;
+  phase: BhavcopyJobPhase;
+  apply: boolean;
+  targetTable: string;
+  totalCount: number;
+  completedCount: number;
+  failedCount: number;
+  startedAt?: string;
+  finishedAt?: string;
+  members: BhavcopyJobMember[];
+  output?: string;
+  error?: string;
+}
+
+interface BhavcopyImportResult {
+  ok: boolean;
+  apply?: boolean;
+  jobId?: string;
+  state?: BhavcopyJobState;
+  targetTable?: string;
+  archives?: string[];
+  members?: BhavcopyMemberSelection[];
+  totalCount?: number;
+  completedCount?: number;
+  failedCount?: number;
+  startedAt?: string;
+  finishedAt?: string;
+  output?: string;
+  error?: string;
+}
+
 function getProviderRows(result: MStockDownloadResult | null): { kind: 'candles' | 'quotes' | null; rows: any[] } {
   const data = result?.response?.data;
   if (Array.isArray(data?.candles)) return { kind: 'candles', rows: data.candles };
@@ -97,6 +166,48 @@ function getProviderRows(result: MStockDownloadResult | null): { kind: 'candles'
 
 function csvCell(value: unknown): string {
   return `"${String(value ?? '').replace(/"/g, '""')}"`;
+}
+
+function bhavcopyMemberKey(selection: BhavcopyMemberSelection): string {
+  return `${selection.archive}\0${selection.member}`;
+}
+
+const BHAVCOPY_JOB_ID_STORAGE_KEY = 'bhavcopy.activeJobId';
+const BHAVCOPY_JOB_APPLY_STORAGE_KEY = 'bhavcopy.activeJobApply';
+
+function getStoredBhavcopyJobId(): string | null {
+  try {
+    return typeof window === 'undefined' ? null : window.sessionStorage.getItem(BHAVCOPY_JOB_ID_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function getStoredBhavcopyApplyMode(): boolean | null {
+  try {
+    const stored = typeof window === 'undefined' ? null : window.sessionStorage.getItem(BHAVCOPY_JOB_APPLY_STORAGE_KEY);
+    return stored === 'true' ? true : stored === 'false' ? false : null;
+  } catch {
+    return null;
+  }
+}
+
+function storeBhavcopyJob(jobId: string, apply: boolean): void {
+  try {
+    window.sessionStorage.setItem(BHAVCOPY_JOB_ID_STORAGE_KEY, jobId);
+    window.sessionStorage.setItem(BHAVCOPY_JOB_APPLY_STORAGE_KEY, String(apply));
+  } catch {
+    // Polling continues for this page even if session storage is unavailable.
+  }
+}
+
+function clearStoredBhavcopyJob(): void {
+  try {
+    window.sessionStorage.removeItem(BHAVCOPY_JOB_ID_STORAGE_KEY);
+    window.sessionStorage.removeItem(BHAVCOPY_JOB_APPLY_STORAGE_KEY);
+  } catch {
+    // The in-memory tracking state is still cleared by the caller.
+  }
 }
 
 function getPreviousClose(result: MStockDownloadResult, candleRow: unknown): { date: string; close: number } | null {
@@ -116,9 +227,9 @@ function downloadText(filename: string, content: string, mimeType: string): void
   window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
-export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: MStockDataDownloaderTabProps) {
+export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDownloaderTabProps) {
   const today = getIstDateString();
-  const [downloadMode, setDownloadMode] = useState<'single' | 'bulk' | 'index'>('single');
+  const [downloadMode, setDownloadMode] = useState<'single' | 'bulk' | 'index' | 'bhavcopy'>('single');
   const [operation, setOperation] = useState<MStockDataDownloadOperation>('intraday');
   const [exchange, setExchange] = useState<MStockDataDownloadExchange>('NSE');
   const [instrumentQuery, setInstrumentQuery] = useState('');
@@ -159,6 +270,155 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
     error?: string;
   } | null>(null);
   const [autoPersistOci, setAutoPersistOci] = useState(false);
+  const [bhavcopyArchives, setBhavcopyArchives] = useState<BhavcopyArchive[]>([]);
+  const [selectedBhavcopyMembers, setSelectedBhavcopyMembers] = useState<BhavcopyMemberSelection[]>([]);
+  const [bhavcopyDirectoryFound, setBhavcopyDirectoryFound] = useState<boolean | null>(null);
+  const [bhavcopyListLoading, setBhavcopyListLoading] = useState(false);
+  const [bhavcopyActionLoading, setBhavcopyActionLoading] = useState(false);
+  const [bhavcopyActionApply, setBhavcopyActionApply] = useState<boolean | null>(() => getStoredBhavcopyApplyMode());
+  const [bhavcopyListError, setBhavcopyListError] = useState<string | null>(null);
+  const [bhavcopyResult, setBhavcopyResult] = useState<BhavcopyImportResult | null>(null);
+  const [bhavcopyJobId, setBhavcopyJobId] = useState<string | null>(() => getStoredBhavcopyJobId());
+  const [bhavcopyJob, setBhavcopyJob] = useState<BhavcopyJobSnapshot | null>(null);
+  const [bhavcopyPollError, setBhavcopyPollError] = useState<string | null>(null);
+
+  const refreshBhavcopyArchives = async () => {
+    if (!sessionToken) return;
+    setBhavcopyListLoading(true);
+    setBhavcopyListError(null);
+    try {
+      const response = await fetch('/api/mstock/data-downloader/bhavcopy/archives', {
+        headers: { Authorization: `Bearer ${sessionToken}` }
+      });
+      const data = await readJsonApiResponse<{
+        ok?: boolean;
+        error?: string;
+        directoryFound?: boolean;
+        archives?: BhavcopyArchive[];
+      }>(response, 'Bhavcopy archive list');
+      if (!response.ok || !data?.ok) throw new Error(data?.error || `Archive list failed (HTTP ${response.status}).`);
+      const archives = Array.isArray(data.archives) ? data.archives : [];
+      setBhavcopyArchives(archives);
+      setBhavcopyDirectoryFound(Boolean(data.directoryFound));
+      const available = new Set(archives.flatMap(archive => archive.members.map(bhavcopyMemberKey)));
+      setSelectedBhavcopyMembers(current => current.filter(member => available.has(bhavcopyMemberKey(member))));
+    } catch (error: any) {
+      setBhavcopyListError(error?.message || 'Could not load local bhavcopy ZIP files.');
+    } finally {
+      setBhavcopyListLoading(false);
+    }
+  };
+
+  const runBhavcopyAction = async (apply: boolean) => {
+    if (!sessionToken || selectedBhavcopyMembers.length === 0 || bhavcopyActionLoading) return;
+    if (apply && !window.confirm(`Persist ${selectedBhavcopyMembers.length} selected CSV member(s) into OCI table RAW_NSE_BSE_BHAVCOPY? The importer will validate every selected member before starting writes.`)) return;
+    setBhavcopyActionLoading(true);
+    setBhavcopyActionApply(apply);
+    setBhavcopyResult(null);
+    try {
+      const response = await fetch('/api/mstock/data-downloader/bhavcopy/import', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`
+        },
+        body: JSON.stringify({ members: selectedBhavcopyMembers, apply })
+      });
+      const data = await readJsonApiResponse<{ ok?: boolean; jobId?: string; error?: string }>(response, apply ? 'Bhavcopy OCI import' : 'Bhavcopy validation');
+      if (!response.ok || !data?.ok || typeof data.jobId !== 'string') {
+        throw new Error(data?.error || `Could not start Bhavcopy job (HTTP ${response.status}).`);
+      }
+      setBhavcopyJob(null);
+      setBhavcopyPollError(null);
+      storeBhavcopyJob(data.jobId, apply);
+      setBhavcopyJobId(data.jobId);
+    } catch (error: any) {
+      setBhavcopyResult({
+        ok: false,
+        apply,
+        archives: [...new Set(selectedBhavcopyMembers.map(member => member.archive))],
+        members: selectedBhavcopyMembers,
+        error: error?.message || 'Bhavcopy validation/import could not be completed.'
+      });
+      setBhavcopyActionLoading(false);
+      setBhavcopyActionApply(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!sessionToken || !bhavcopyJobId) return;
+    let cancelled = false;
+    let timeoutId: number | undefined;
+
+    const clearTracking = () => {
+      clearStoredBhavcopyJob();
+      setBhavcopyJobId(null);
+      setBhavcopyActionLoading(false);
+      setBhavcopyActionApply(null);
+    };
+
+    const pollJob = async () => {
+      try {
+        const response = await fetch(`/api/mstock/data-downloader/bhavcopy/jobs/${encodeURIComponent(bhavcopyJobId)}`, {
+          headers: { Authorization: `Bearer ${sessionToken}` }
+        });
+        const data = await readJsonApiResponse<BhavcopyJobSnapshot>(response, 'Bhavcopy job status');
+        if (!response.ok || !data?.ok) {
+          const error = data?.error || `Job status request failed (HTTP ${response.status}).`;
+          if ([401, 403, 404].includes(response.status)) {
+            if (!cancelled) {
+              setBhavcopyResult({
+                ok: false,
+                apply: getStoredBhavcopyApplyMode() ?? bhavcopyActionApply ?? false,
+                jobId: bhavcopyJobId,
+                error
+              });
+              clearTracking();
+            }
+            return;
+          }
+          throw new Error(error);
+        }
+        if (cancelled) return;
+        setBhavcopyJob(data);
+        setBhavcopyPollError(null);
+        setBhavcopyActionApply(data.apply);
+        const terminal = data.state === 'completed' || data.state === 'failed';
+        setBhavcopyActionLoading(!terminal);
+        if (terminal) {
+          setBhavcopyResult({
+            ok: data.state === 'completed' && data.failedCount === 0,
+            apply: data.apply,
+            jobId: data.jobId,
+            state: data.state,
+            targetTable: data.targetTable,
+            archives: [...new Set(data.members.map(member => member.archive))],
+            members: data.members,
+            totalCount: data.totalCount,
+            completedCount: data.completedCount,
+            failedCount: data.failedCount,
+            startedAt: data.startedAt,
+            finishedAt: data.finishedAt,
+            output: data.output,
+            error: data.error
+          });
+          clearTracking();
+          return;
+        }
+      } catch (error: any) {
+        if (cancelled) return;
+        setBhavcopyPollError(error?.message || 'Could not refresh Bhavcopy job status; polling will retry.');
+      }
+      if (!cancelled) timeoutId = window.setTimeout(pollJob, 900);
+    };
+
+    setBhavcopyActionLoading(true);
+    void pollJob();
+    return () => {
+      cancelled = true;
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+    };
+  }, [sessionToken, bhavcopyJobId]);
 
   const persistBulkToOci = async (targetBulk: MStockBulkIndexResult | null = bulkResult) => {
     if (!sessionToken || !targetBulk?.stocks) return;
@@ -451,19 +711,22 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
         <div>
           <div className="flex items-center gap-2 text-cyan-300">
             <Download className="h-5 w-5" />
-            <span className="text-[11px] font-bold uppercase tracking-[0.18em]">MStock Type B · Read only</span>
+            <span className="text-[11px] font-bold uppercase tracking-[0.18em]">{downloadMode === 'bhavcopy' ? 'NSE / BSE Archive Import' : 'MStock Type B · Read only'}</span>
           </div>
           <h2 className="mt-2 text-2xl font-bold text-white">Market Data Downloader</h2>
           <p className="mt-1 max-w-3xl text-sm text-slate-400">
-            Select an MStock instrument, choose an existing market-data endpoint, and inspect or export the provider response.
+            {downloadMode === 'bhavcopy'
+              ? 'Review local NSE/BSE bhavcopy ZIP archives, validate them, and persist selected records to OCI.'
+              : 'Select an MStock instrument, choose an existing market-data endpoint, and inspect or export the provider response.'}
           </p>
         </div>
-        {!sessionToken && <button type="button" onClick={onGoToConfig} className="rounded-lg bg-cyan-600 px-4 py-2 text-sm font-semibold text-white hover:bg-cyan-500">Connect MStock</button>}
       </header>
 
       <div role="note" className="flex gap-2 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs leading-relaxed text-amber-100/80">
         <Shield className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
-        <p>Requests go through the authenticated server proxy using your Type B session. Only read-only candle and quote endpoints are available; order, account, and arbitrary URL requests are not. MStock timestamps are provider supplied and are not independently certified by the exchange. No cached or synthetic prices are added to the response.</p>
+        <p>{downloadMode === 'bhavcopy'
+          ? 'Bhavcopy Import reads selected CSV members directly from ZIP streams in the server’s data/NSE_BSE_BHAVCOPY folder; files are not extracted to disk. Every selected member is validated before OCI writes, and no MStock request is made.'
+          : 'Requests go through the authenticated server proxy using your Type B session. Only read-only candle and quote endpoints are available; order, account, and arbitrary URL requests are not. MStock timestamps are provider supplied and are not independently certified by the exchange. No cached or synthetic prices are added to the response.'}</p>
       </div>
 
       {!sessionToken ? (
@@ -475,11 +738,13 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
         <div className="grid gap-5 xl:grid-cols-[minmax(19rem,0.85fr)_minmax(0,1.5fr)]">
           <section aria-labelledby="downloader-request-title" className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-4 sm:p-5">
             <div>
-              <h3 id="downloader-request-title" className="text-sm font-bold text-white">Request setup</h3>
-              <p className="mt-1 text-xs text-slate-400">Choose a single-instrument query or download constituent OHLC data for NIFTY50, BANKNIFTY, or SENSEX.</p>
+              <h3 id="downloader-request-title" className="text-sm font-bold text-white">{downloadMode === 'bhavcopy' ? 'Bhavcopy ZIP Import' : 'Request setup'}</h3>
+              <p className="mt-1 text-xs text-slate-400">{downloadMode === 'bhavcopy'
+                ? 'Select available local archive files to validate or persist.'
+                : 'Choose a single-instrument query or download constituent OHLC data for NIFTY50, BANKNIFTY, or SENSEX.'}</p>
             </div>
 
-            <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-800 bg-slate-950 p-1">
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-800 bg-slate-950 p-1 md:grid-cols-4">
               <button
                 type="button"
                 onClick={() => { setDownloadMode('single'); setPersistResult(null); }}
@@ -509,30 +774,139 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
               >
                 Index Instrument
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDownloadMode('bhavcopy');
+                  setPersistResult(null);
+                  setBhavcopyResult(null);
+                  void refreshBhavcopyArchives();
+                }}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'bhavcopy' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+              >
+                <Archive className="h-3.5 w-3.5" /> Bhavcopy Import
+              </button>
             </div>
 
-            <label className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200 cursor-pointer">
-              <span className="flex items-center gap-2">
-                <Database className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                <span>Auto-persist downloads to OCI Raw Tables</span>
-              </span>
-              <input
-                type="checkbox"
-                checked={autoPersistOci}
-                onChange={e => setAutoPersistOci(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-700 bg-slate-950 accent-emerald-500"
-              />
-            </label>
-            <p className="-mt-2 px-1 text-[10px] text-slate-400">
-              If persisted, this download will be stored in{' '}
-              <span className="font-mono text-emerald-300">
-                {downloadMode === 'bulk'
-                  ? getMStockBulkPersistenceTable(bulkResult?.interval || bulkInterval)
-                  : operation !== 'quote' ? 'RAW_MSTOCK_CANDLES' : 'RAW_MSTOCK_QUOTES'}
-              </span>.
-            </p>
+            {downloadMode !== 'bhavcopy' && (
+              <>
+                <label className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200 cursor-pointer">
+                  <span className="flex items-center gap-2">
+                    <Database className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                    <span>Auto-persist downloads to OCI Raw Tables</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={autoPersistOci}
+                    onChange={e => setAutoPersistOci(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-700 bg-slate-950 accent-emerald-500"
+                  />
+                </label>
+                <p className="-mt-2 px-1 text-[10px] text-slate-400">
+                  If persisted, this download will be stored in{' '}
+                  <span className="font-mono text-emerald-300">
+                    {downloadMode === 'bulk'
+                      ? getMStockBulkPersistenceTable(bulkResult?.interval || bulkInterval)
+                      : operation !== 'quote' ? 'RAW_MSTOCK_CANDLES' : 'RAW_MSTOCK_QUOTES'}
+                  </span>.
+                </p>
+              </>
+            )}
 
-            {downloadMode === 'bulk' ? (
+            {downloadMode === 'bhavcopy' ? (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-slate-300">Available files in <code className="font-mono text-cyan-200">data/NSE_BSE_BHAVCOPY</code></p>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={refreshBhavcopyArchives} disabled={bhavcopyListLoading || bhavcopyActionLoading} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-50">
+                      <RefreshCw className={`h-3.5 w-3.5 ${bhavcopyListLoading ? 'animate-spin' : ''}`} /> {bhavcopyListLoading ? 'Refreshing…' : 'Refresh files'}
+                    </button>
+                    <button type="button" onClick={() => { setSelectedBhavcopyMembers(bhavcopyArchives.flatMap(archive => archive.members.map(member => ({ archive: archive.fileName, member: member.member })))); setBhavcopyResult(null); setBhavcopyJob(null); }} disabled={bhavcopyArchives.every(archive => archive.members.length === 0) || bhavcopyActionLoading} className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-50">Select all members</button>
+                    <button type="button" onClick={() => { setSelectedBhavcopyMembers([]); setBhavcopyResult(null); setBhavcopyJob(null); }} disabled={selectedBhavcopyMembers.length === 0 || bhavcopyActionLoading} className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-50">Clear</button>
+                  </div>
+                </div>
+
+                {bhavcopyListError && <p role="alert" className="rounded-lg border border-rose-500/25 bg-rose-500/10 p-3 text-xs text-rose-100">{bhavcopyListError}</p>}
+                {!bhavcopyListLoading && !bhavcopyListError && bhavcopyDirectoryFound === false && <p role="status" className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-3 text-xs text-amber-100">The server archive folder does not exist yet. Add ZIP files to <code>data/NSE_BSE_BHAVCOPY</code> and refresh.</p>}
+
+                <div className="max-h-[32rem] space-y-2 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/60 p-1.5" aria-label="Available dated bhavcopy CSV members grouped by archive">
+                  {bhavcopyArchives.map(archive => {
+                    const selectedCount = archive.members.filter(member => selectedBhavcopyMembers.some(selection => selection.archive === archive.fileName && selection.member === member.member)).length;
+                    return (
+                      <details key={archive.fileName} open className="rounded-md border border-slate-800 bg-slate-900/70">
+                        <summary className="cursor-pointer list-none px-2.5 py-2 hover:bg-slate-800">
+                          <span className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="min-w-0">
+                              <span className="block break-all text-xs font-semibold text-white">{archive.fileName}</span>
+                              <span className="mt-0.5 block text-[10px] text-slate-400">{(archive.sizeBytes / (1024 * 1024)).toFixed(2)} MB · {archive.members.length} dated CSV members · modified {new Date(archive.modifiedAt).toLocaleString()}</span>
+                            </span>
+                            <span className="text-[10px] text-cyan-200">{selectedCount} selected</span>
+                          </span>
+                        </summary>
+                        <div className="space-y-0.5 border-t border-slate-800 p-1.5">
+                          <label className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-xs font-medium text-cyan-100 hover:bg-slate-800">
+                            <span>Select all dates in this ZIP</span>
+                            <input
+                              type="checkbox"
+                              checked={archive.members.length > 0 && selectedCount === archive.members.length}
+                              ref={element => {
+                                if (element) element.indeterminate = selectedCount > 0 && selectedCount < archive.members.length;
+                              }}
+                              onChange={event => {
+                                setBhavcopyResult(null);
+                                setBhavcopyJob(null);
+                                const archiveSelections = archive.members.map(member => ({ archive: archive.fileName, member: member.member }));
+                                setSelectedBhavcopyMembers(current => event.target.checked
+                                  ? [...current, ...archiveSelections.filter(selection => !current.some(item => bhavcopyMemberKey(item) === bhavcopyMemberKey(selection)))]
+                                  : current.filter(item => item.archive !== archive.fileName));
+                              }}
+                              disabled={bhavcopyActionLoading || archive.members.length === 0}
+                              className="h-4 w-4 accent-cyan-500"
+                            />
+                          </label>
+                          {archive.members.map(member => {
+                            const selection = { archive: archive.fileName, member: member.member };
+                            const selected = selectedBhavcopyMembers.some(item => bhavcopyMemberKey(item) === bhavcopyMemberKey(selection));
+                            return (
+                              <label key={member.member} className={`flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 ${selected ? 'bg-cyan-500/10' : 'hover:bg-slate-800'}`}>
+                                <input type="checkbox" checked={selected} onChange={event => {
+                                  setBhavcopyResult(null);
+                                  setBhavcopyJob(null);
+                                  setSelectedBhavcopyMembers(current => event.target.checked
+                                    ? current.some(item => bhavcopyMemberKey(item) === bhavcopyMemberKey(selection)) ? current : [...current, selection]
+                                    : current.filter(item => bhavcopyMemberKey(item) !== bhavcopyMemberKey(selection)));
+                                }} disabled={bhavcopyActionLoading} className="h-4 w-4 accent-cyan-500" />
+                                <span className="min-w-0 flex-1">
+                                  <span className="block break-all text-xs font-medium text-white">{member.tradeDate} · {member.dataset}</span>
+                                  <span className="block break-all font-mono text-[10px] text-slate-400">{member.member}</span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                          {archive.errors?.map((error, index) => <p key={`${archive.fileName}-error-${index}`} role="alert" className="px-2 py-1 text-[10px] text-amber-200">{error}</p>)}
+                          {archive.members.length === 0 && !archive.errors?.length && <p className="px-2 py-2 text-[10px] text-slate-500">No recognized dated NSE, NSEFO, or BSE CSV members.</p>}
+                        </div>
+                      </details>
+                    );
+                  })}
+                  {!bhavcopyListLoading && bhavcopyDirectoryFound && bhavcopyArchives.length === 0 && <p className="p-3 text-xs text-slate-400">No safe ZIP archives were found in the server archive folder.</p>}
+                  {bhavcopyListLoading && <p role="status" className="p-3 text-xs text-cyan-100">Scanning ZIP members…</p>}
+                </div>
+
+                <div className="space-y-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3">
+                  <p className="text-xs text-emerald-100">Selected members: <strong>{selectedBhavcopyMembers.length}</strong> / {MAX_BHAVCOPY_MEMBERS_PER_IMPORT} max · destination: <code>RAW_NSE_BSE_BHAVCOPY</code></p>
+                  <p className="text-[10px] leading-relaxed text-slate-400">CSV rows are streamed directly from each ZIP member; nothing is extracted to disk. Validate first to inspect selected members without OCI writes. Persist runs the same full preflight before writing; one malformed member stops writes for the selected run.</p>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <button type="button" onClick={() => void runBhavcopyAction(false)} disabled={bhavcopyActionLoading || selectedBhavcopyMembers.length === 0 || selectedBhavcopyMembers.length > MAX_BHAVCOPY_MEMBERS_PER_IMPORT} className="inline-flex items-center justify-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-600/20 px-3 py-2.5 text-xs font-bold text-cyan-100 hover:bg-cyan-600/30 disabled:cursor-not-allowed disabled:opacity-50">
+                      <CheckCircle2 className="h-4 w-4" /> {bhavcopyActionLoading && bhavcopyActionApply === false ? 'Validating…' : 'Validate selected'}
+                    </button>
+                    <button type="button" onClick={() => void runBhavcopyAction(true)} disabled={bhavcopyActionLoading || selectedBhavcopyMembers.length === 0 || selectedBhavcopyMembers.length > MAX_BHAVCOPY_MEMBERS_PER_IMPORT} className="inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-2.5 text-xs font-bold text-emerald-100 hover:bg-emerald-600/30 disabled:cursor-not-allowed disabled:opacity-50">
+                      <Database className="h-4 w-4" /> {bhavcopyActionLoading && bhavcopyActionApply === true ? 'Persisting…' : 'Persist selected to OCI'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : downloadMode === 'bulk' ? (
               <div className="space-y-4">
                 <div className="space-y-2">
                   <span className="block text-xs font-medium text-slate-300">Select index constituent basket</span>
@@ -872,7 +1246,94 @@ export default function MStockDataDownloaderTab({ sessionToken, onGoToConfig }: 
           </section>
 
           <section aria-labelledby="downloader-response-title" className="min-w-0 space-y-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-4 sm:p-5">
-            {downloadMode === 'bulk' ? (
+            {downloadMode === 'bhavcopy' ? (
+              <>
+                <div>
+                  <h3 id="downloader-response-title" className="text-sm font-bold text-white">Bhavcopy Member Progress</h3>
+                  <p className="mt-1 text-xs text-slate-400">Per-member validation and OCI results for <code>RAW_NSE_BSE_BHAVCOPY</code>.</p>
+                </div>
+
+                {bhavcopyActionLoading && !bhavcopyJob && (
+                  <div role="status" className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-cyan-100">
+                    {bhavcopyJobId ? 'Reconnecting to the server-side Bhavcopy job…' : bhavcopyActionApply ? 'Starting the selected OCI import…' : 'Starting validation; this mode makes no OCI writes…'}
+                  </div>
+                )}
+
+                {bhavcopyPollError && bhavcopyJobId && <p role="status" className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-3 text-xs text-amber-100">{bhavcopyPollError} The server job continues; status polling will retry automatically.</p>}
+
+                {bhavcopyJob && (
+                  <div className="space-y-3 rounded-xl border border-cyan-500/20 bg-cyan-500/5 p-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-cyan-100">
+                          {bhavcopyJob.apply
+                            ? bhavcopyJob.phase === 'preflight' ? 'Validating all selected members before writes' : bhavcopyJob.phase === 'loading' ? 'Loading validated members to OCI' : 'OCI import job'
+                            : 'Validation-only job · no OCI writes'}
+                        </p>
+                        <p className="mt-1 break-all font-mono text-[10px] text-slate-400">Job {bhavcopyJob.jobId} · {bhavcopyJob.state} · {bhavcopyJob.completedCount}/{bhavcopyJob.totalCount} finished or stopped · {bhavcopyJob.failedCount} failed</p>
+                      </div>
+                      <span className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-300">{bhavcopyJob.phase}</span>
+                    </div>
+                    {bhavcopyJob.error && <p role="alert" className="text-xs text-rose-200">{bhavcopyJob.error}</p>}
+                    <div className="max-h-96 space-y-1.5 overflow-y-auto" aria-label="Selected bhavcopy member progress">
+                      {bhavcopyJob.members.map(member => {
+                        const statusTone = member.status === 'failed'
+                          ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                          : member.status === 'completed'
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                            : member.status === 'blocked'
+                              ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                              : 'border-cyan-500/30 bg-cyan-500/10 text-cyan-100';
+                        const counts = [
+                          member.rowsParsed !== undefined ? `${member.rowsParsed.toLocaleString()} rows read` : null,
+                          member.rowsWritten !== undefined ? `${member.rowsWritten.toLocaleString()} rows verified in OCI` : null,
+                          member.skippedRows ? `${member.skippedRows.toLocaleString()} skipped` : null,
+                          member.failedRows ? `${member.failedRows.toLocaleString()} row errors` : null
+                        ].filter(Boolean).join(' · ');
+                        return (
+                          <div key={bhavcopyMemberKey(member)} className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-xs font-medium text-white">{member.tradeDate} · {member.dataset}</p>
+                                <p className="break-all font-mono text-[10px] text-slate-400">{member.archive} / {member.member}</p>
+                              </div>
+                              <span className={`rounded-md border px-2 py-1 text-[10px] font-semibold ${statusTone}`}>
+                                {getBhavcopyMemberProgressLabel(member, bhavcopyJob.apply, bhavcopyJob.phase)}
+                              </span>
+                            </div>
+                            {counts && <p className="mt-1 text-[10px] text-slate-300">{counts}</p>}
+                            {member.error && <p className="mt-1 break-words text-[10px] text-rose-200">{member.error}</p>}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[10px] leading-relaxed text-slate-400">CSV rows are read directly from ZIP streams; no member files are extracted to disk.</p>
+                  </div>
+                )}
+
+                {bhavcopyResult && (
+                  <div role={bhavcopyResult.ok ? 'status' : 'alert'} className={`flex items-start gap-2 rounded-lg border p-3 text-xs ${bhavcopyResult.ok ? 'border-emerald-500/20 bg-emerald-500/5 text-emerald-100' : 'border-rose-500/25 bg-rose-500/10 text-rose-100'}`}>
+                    {bhavcopyResult.ok ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" /> : <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />}
+                    <div className="min-w-0">
+                      <strong>{bhavcopyResult.ok
+                        ? bhavcopyResult.apply ? 'OCI import completed' : 'Validation passed — no OCI writes made'
+                        : bhavcopyResult.apply ? bhavcopyResult.jobId ? 'Import failed or incomplete' : 'Import could not be started' : 'Validation failed — no OCI writes made'}</strong>
+                      <p className="mt-1 break-words">{bhavcopyResult.error || `${bhavcopyResult.totalCount ?? (bhavcopyResult.members || []).length} CSV member(s) · ${bhavcopyResult.failedCount ?? 0} failed · destination ${bhavcopyResult.targetTable || 'RAW_NSE_BSE_BHAVCOPY'}${bhavcopyResult.jobId ? ` · job ${bhavcopyResult.jobId}` : ''}${bhavcopyResult.startedAt ? ` · started ${new Date(bhavcopyResult.startedAt).toLocaleString()}` : ''}${bhavcopyResult.finishedAt ? ` · finished ${new Date(bhavcopyResult.finishedAt).toLocaleString()}` : ''}`}</p>
+                      {bhavcopyResult.apply && !bhavcopyResult.ok && bhavcopyResult.jobId && <p className="mt-1 text-amber-200">Some OCI batches may already have committed; check the per-member output and replay safely after resolving the reported issue.</p>}
+                    </div>
+                  </div>
+                )}
+
+                {bhavcopyResult?.output && <pre className="max-h-[36rem] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[10px] leading-relaxed text-slate-300">{bhavcopyResult.output}</pre>}
+                {!bhavcopyResult && !bhavcopyActionLoading && (
+                  <div className="flex min-h-64 flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center">
+                    <Archive className="h-8 w-8 text-slate-600" />
+                    <p className="mt-3 text-sm font-semibold text-slate-300">Select dated CSV members to inspect</p>
+                    <p className="mt-1 max-w-sm text-xs text-slate-500">Validate selected members first. Progress and row counts appear here while the server processes each ZIP stream.</p>
+                  </div>
+                )}
+              </>
+            ) : downloadMode === 'bulk' ? (
               <>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>

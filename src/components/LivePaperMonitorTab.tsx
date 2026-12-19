@@ -17,6 +17,7 @@ import { getIstDateString, isFreshMStockCandle, isFreshMStockCandleSeries } from
 import { logAppAction } from '../utils/appLogger';
 import { getOpeningDropPct, isQualifyingOpeningDrop, isValidOpeningDropThresholdPct } from '../utils/livePaperEntry';
 import { LIVE_PE_PROFIT_TARGET_PCT } from '../utils/livePeExit';
+import { evaluateLiveTradeDiagnostic, type LiveTradeScanDiagnostic } from '../utils/liveTradeExplainer';
 import type { Nifty50HistoryAuditRow } from '../utils/nifty50HistoryAudit';
 import {
   DEFAULT_ENTRY_END,
@@ -178,12 +179,15 @@ export default function LivePaperMonitorTab({
   const [scanDataNotice, setScanDataNotice] = useState<string | null>(null);
   const [freshnessNow, setFreshnessNow] = useState(Date.now());
   const [rankedStocks, setRankedStocks] = useState<LiveRankedStock[]>([]);
+  const [scanDiagnostics, setScanDiagnostics] = useState<LiveTradeScanDiagnostic[]>([]);
   const [historyAuditDate, setHistoryAuditDate] = useState(() => getIstDateString());
   const [historyAuditLoading, setHistoryAuditLoading] = useState(false);
   const [historyAuditError, setHistoryAuditError] = useState<string | null>(null);
   const [historyAudit, setHistoryAudit] = useState<NiftyHistoryAuditResponse | null>(null);
   const [inspectedSymbol, setInspectedSymbol] = useState<string>('');
   const [spotCandles, setSpotCandles] = useState<LiveCandleBar[]>([]);
+  const [selectedOpeningCandle, setSelectedOpeningCandle] = useState<LiveCandleBar | null>(null);
+  const [selectedOpeningCandleSource, setSelectedOpeningCandleSource] = useState<LiveTradeScanDiagnostic['openingCandleSource']>(null);
   const [peContract, setPeContract] = useState<LivePeContract | null>(null);
   const [peCandles, setPeCandles] = useState<LiveCandleBar[]>([]);
   const [breakdownStatus, setBreakdownStatus] = useState<string>('Waiting for live 09:15–09:16 candle check');
@@ -241,6 +245,8 @@ export default function LivePaperMonitorTab({
     if (rankDataStale || selectedDataStale) {
       setRankedStocks([]);
       setSpotCandles([]);
+      setSelectedOpeningCandle(null);
+      setSelectedOpeningCandleSource(null);
       setPeCandles([]);
       setPeContract(null);
       setScanMarketDate(null);
@@ -335,6 +341,7 @@ export default function LivePaperMonitorTab({
     setIsPolling(false);
     onSessionTokenChange(null);
     setRankedStocks([]);
+    setScanDiagnostics([]);
     setSpotCandles([]);
     setPeCandles([]);
     setPeContract(null);
@@ -349,6 +356,8 @@ export default function LivePaperMonitorTab({
     pollInFlightRef.current = true;
     setPollLoading(true);
     setFeedError(null);
+    setSelectedOpeningCandle(null);
+    setSelectedOpeningCandleSource(null);
     try {
       const scanResp = await fetch('/api/mstock/nifty50-scan', {
         headers: { Authorization: `Bearer ${sessionToken}` }
@@ -357,7 +366,10 @@ export default function LivePaperMonitorTab({
       if (!scanResp.ok || !scanJson.ok) {
         const msg = scanJson.error || `MStock scan returned HTTP ${scanResp.status}.`;
         setRankedStocks([]);
+        setScanDiagnostics([]);
         setSpotCandles([]);
+        setSelectedOpeningCandle(null);
+        setSelectedOpeningCandleSource(null);
         setPeCandles([]);
         setPeContract(null);
         setScanMarketDate(null);
@@ -374,6 +386,7 @@ export default function LivePaperMonitorTab({
 
       const expectedMarketDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
       const ranked: LiveRankedStock[] = Array.isArray(scanJson.ranked) ? scanJson.ranked : [];
+      const diagnostics: LiveTradeScanDiagnostic[] = Array.isArray(scanJson.diagnostics) ? scanJson.diagnostics : [];
       const scanServerMs = Date.parse(String(scanJson.dataReceivedAt || ''));
       const scanNowMs = Number.isFinite(scanServerMs) ? Math.max(Date.now(), scanServerMs) : Date.now();
       const freshRanked = ranked.filter(stock =>
@@ -383,9 +396,12 @@ export default function LivePaperMonitorTab({
         scanNowMs - stock.lastCandleTimestamp <= 120_000 &&
         stock.lastCandleTimestamp <= scanNowMs
       );
-      if (scanJson.marketDate !== expectedMarketDate || freshRanked.length === 0) {
+      if (scanJson.marketDate !== expectedMarketDate) {
         setRankedStocks([]);
+        setScanDiagnostics([]);
         setSpotCandles([]);
+        setSelectedOpeningCandle(null);
+        setSelectedOpeningCandleSource(null);
         setPeCandles([]);
         setPeContract(null);
         setScanMarketDate(null);
@@ -395,12 +411,26 @@ export default function LivePaperMonitorTab({
         return;
       }
       setRankedStocks(freshRanked);
+      setScanDiagnostics(diagnostics);
       setScanMarketDate(scanJson.marketDate);
       const filteredNotice = freshRanked.length < ranked.length
         ? ` (${ranked.length - freshRanked.length} stale symbol(s) hidden on client.)`
         : '';
-      setScanDataNotice(scanJson.dataNotice ? `${scanJson.dataNotice}${filteredNotice}` : null);
+      const diagnosticsNotice = diagnostics.length !== 50
+        ? ' The live scan response did not contain the expected 50 per-symbol diagnostic records; restart the current server to display complete trade reasoning.'
+        : '';
+      setScanDataNotice(scanJson.dataNotice ? `${scanJson.dataNotice}${filteredNotice}${diagnosticsNotice}` : diagnosticsNotice || null);
       setLastUpdated(new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }));
+
+      if (freshRanked.length === 0) {
+        setSpotCandles([]);
+        setSelectedOpeningCandle(null);
+        setSelectedOpeningCandleSource(null);
+        setPeCandles([]);
+        setPeContract(null);
+        setFeedError('No symbols passed the current-date candle freshness check. Review the per-symbol reasons below.');
+        return;
+      }
 
       const targetRank = selectedRanks[0] || 1;
       const defaultPick = freshRanked.find(s => s.rank === targetRank) || freshRanked[0];
@@ -478,6 +508,12 @@ export default function LivePaperMonitorTab({
             : firstReturnedCandle.time.slice(11, 16) === '09:15'
             ? firstReturnedCandle
             : null;
+        setSelectedOpeningCandle(openingCandle);
+        setSelectedOpeningCandleSource(openingCandle
+          ? cJson.openingCandleSource === 'CACHED_09:15_CANDLE'
+            ? 'CACHED_09:15_CANDLE'
+            : 'INTRADAY_09:15_CANDLE'
+          : null);
         const firstCandle = openingCandle || firstReturnedCandle;
         const livePePrice = fetchedPeCandles.length > 0
           ? fetchedPeCandles[fetchedPeCandles.length - 1].close
@@ -709,7 +745,10 @@ export default function LivePaperMonitorTab({
     } catch (err: any) {
       setFeedError(err?.message || 'Live feed request failed.');
       setRankedStocks([]);
+      setScanDiagnostics([]);
       setSpotCandles([]);
+      setSelectedOpeningCandle(null);
+      setSelectedOpeningCandleSource(null);
       setPeCandles([]);
       setPeContract(null);
       setLastUpdated(null);
@@ -950,6 +989,86 @@ export default function LivePaperMonitorTab({
     document.body.removeChild(link);
     logAppAction('EXPORT', 'PAPER_TRADES_CSV_DOWNLOADED', { rowCount: paperTrades.length });
   };
+
+  const explainerMarketDate = scanMarketDate || getIstDateString();
+  const explainerRows = scanDiagnostics.map(scanDiagnostic => {
+    const diagnostic = scanDiagnostic.symbol === inspectedSymbol && selectedOpeningCandle
+      ? {
+          ...scanDiagnostic,
+          openingCandleSource: selectedOpeningCandleSource,
+          openingCandle: {
+            time: selectedOpeningCandle.time,
+            timestamp: selectedOpeningCandle.timestamp ?? null,
+            open: selectedOpeningCandle.open,
+            high: selectedOpeningCandle.high,
+            low: selectedOpeningCandle.low,
+            close: selectedOpeningCandle.close,
+            volume: selectedOpeningCandle.volume
+          },
+          candles: spotCandles.length > 0
+            ? spotCandles.map(candle => ({
+                time: candle.time,
+                timestamp: candle.timestamp ?? null,
+                open: candle.open,
+                high: candle.high,
+                low: candle.low,
+                close: candle.close,
+                volume: candle.volume
+              }))
+            : scanDiagnostic.candles
+        }
+      : scanDiagnostic;
+    return {
+      diagnostic,
+      evaluation: evaluateLiveTradeDiagnostic(
+        diagnostic,
+        selectedRanks,
+        openingDropThresholdPct,
+        explainerMarketDate,
+        freshnessNow
+      )
+    };
+  }).sort((a, b) => (a.diagnostic.rank ?? Number.MAX_SAFE_INTEGER) - (b.diagnostic.rank ?? Number.MAX_SAFE_INTEGER)
+    || a.diagnostic.symbol.localeCompare(b.diagnostic.symbol));
+  const fallbackExplainerSelection = rankedStocks.find(stock => selectedRanks.includes(stock.rank)) || rankedStocks[0];
+  const explainerSelectedSymbol = inspectedSymbol || fallbackExplainerSelection?.symbol || '';
+  const selectedExplainerRow = explainerRows.find(row => row.diagnostic.symbol === explainerSelectedSymbol);
+  const selectedExplainerEvaluation = selectedExplainerRow?.evaluation;
+  const explainerIstTime = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }).format(new Date(freshnessNow));
+  const explainerEntryWindowOpen = isLiveEntryWindowValid && isWithinEntryTimeWindow(
+    explainerIstTime,
+    liveEntryStartTime,
+    liveEntryEndTime
+  );
+  const alreadyPaperEnteredToday = paperTrades.some(trade =>
+    trade.date === explainerMarketDate && trade.underlyingSymbol === explainerSelectedSymbol
+  );
+  const livePaperGateChecks = selectedExplainerEvaluation ? [
+    { label: 'Fresh current-session MStock candle', passed: selectedExplainerEvaluation.isFresh },
+    { label: `Configured target rank (${selectedRanks.map(rank => `#${rank}`).join(', ') || 'none'})`, passed: selectedExplainerEvaluation.rankSelected },
+    { label: `09:15 open-to-low drop ≥ ${openingDropThresholdPct.toFixed(2)}%`, passed: selectedExplainerEvaluation.openingDropPassed },
+    { label: 'Entry window is open', passed: explainerEntryWindowOpen },
+    { label: 'Live polling is active', passed: isPolling },
+    { label: 'Auto Paper Trade is enabled', passed: autoPaperTrade },
+    { label: 'A paper entry has not already been recorded today', passed: !alreadyPaperEnteredToday },
+    { label: 'Selected PE contract has a verified lot size', passed: Boolean(peContract && Number.isInteger(peContract.lotSize) && peContract.lotSize > 0) },
+    { label: 'Selected PE candle is fresh for today', passed: isFreshSelectedPeCandle }
+  ] : [];
+  const liveOrderGateChecks = selectedExplainerEvaluation ? [
+    { label: 'Live polling is active', passed: isPolling },
+    { label: 'Auto LIVE MStock Orders is enabled', passed: autoLiveTrade },
+    { label: 'Server live-trading environment gate is enabled', passed: Boolean(envStatus?.liveTradingEnabled) },
+    { label: 'Authenticated Type B order support is available', passed: Boolean(envStatus?.liveOrderSupported) },
+    { label: 'Equity rank and opening-drop gates pass', passed: selectedExplainerEvaluation.equitySignalPassed },
+    { label: 'Entry window is open', passed: explainerEntryWindowOpen },
+    { label: 'Selected PE contract has a verified lot size', passed: Boolean(peContract && Number.isInteger(peContract.lotSize) && peContract.lotSize > 0) },
+    { label: 'Selected PE candle is fresh for today', passed: isFreshSelectedPeCandle }
+  ] : [];
 
   return (
     <div className="space-y-6">
@@ -1466,6 +1585,205 @@ export default function LivePaperMonitorTab({
               </div>
             </div>
           </div>
+
+          <section aria-labelledby="live-trade-explainer-title" className="bg-slate-900/80 rounded-2xl border border-cyan-500/20 overflow-hidden">
+            <div className="p-4 border-b border-slate-800">
+              <h3 id="live-trade-explainer-title" className="text-sm font-bold text-white">Live Trade Explainer · all Nifty 50 symbols</h3>
+              <p className="mt-1 text-xs text-slate-400">
+                Shows the exact MStock ranking inputs, 09:15 candle evidence, freshness, target-rank match, and opening-drop result for each configured symbol. Click any available row to inspect its PE contract and candles.
+              </p>
+            </div>
+
+            <div className="grid gap-3 border-b border-slate-800 bg-slate-950/40 p-4 lg:grid-cols-2">
+              <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-slate-300">
+                <strong className="text-cyan-200">Currently inspected stock:</strong>{' '}
+                {explainerSelectedSymbol
+                  ? <>{explainerSelectedSymbol}{selectedExplainerRow?.diagnostic.rank ? ` · Rank #${selectedExplainerRow.diagnostic.rank}` : ''}</>
+                  : 'None yet — fetch a live snapshot to select a stock.'}
+                <div className="mt-1 text-[11px] text-slate-400">
+                  Target ranks: {selectedRanks.map(rank => `#${rank}`).join(', ') || 'none'}. By default the first available configured rank is inspected; clicking a scanner/explainer row changes the inspected stock. PE contract, PE candle, and premium checks are made for this inspected stock, not all 50 at once.
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-700 bg-slate-950/40 p-3 text-xs">
+                <strong className="text-white">Automatic paper-entry gates for the inspected stock</strong>
+                {livePaperGateChecks.length > 0 ? (
+                  <ul className="mt-2 grid gap-1 sm:grid-cols-2">
+                    {livePaperGateChecks.map(check => (
+                      <li key={check.label} className={check.passed ? 'text-emerald-300' : 'text-rose-300'}>
+                        {check.passed ? 'PASS' : 'BLOCKED'} · {check.label}
+                      </li>
+                    ))}
+                  </ul>
+                ) : <p className="mt-1 text-slate-400">No current scan row is available to evaluate.</p>}
+                <p className="mt-2 text-[11px] text-slate-400">
+                  Live orders additionally require Auto LIVE opt-in, server live-trading enablement, supported Type B session, and a fresh valid PE quote/depth/spread at submission. The server rechecks these gates; the table does not claim an order was sent.
+                </p>
+                <strong className="mt-3 block text-white">Live-order gate status</strong>
+                {liveOrderGateChecks.length > 0 ? (
+                  <ul className="mt-2 grid gap-1 sm:grid-cols-2">
+                    {liveOrderGateChecks.map(check => (
+                      <li key={check.label} className={check.passed ? 'text-emerald-300' : 'text-rose-300'}>
+                        {check.passed ? 'PASS' : 'BLOCKED'} · {check.label}
+                      </li>
+                    ))}
+                    <li className="text-amber-200 sm:col-span-2">Not yet checked here · Server must validate the live PE quote timestamp, two-sided depth, and spread at order submission.</li>
+                  </ul>
+                ) : <p className="mt-1 text-slate-400">No current scan row is available to evaluate.</p>}
+              </div>
+            </div>
+
+            <div className="border-b border-slate-800 px-4 py-3 text-[11px] text-slate-400">
+              Rank gap = ((session open − previous close) ÷ previous close) × 100. Opening drop = ((09:15 candle open − 09:15 candle low) ÷ 09:15 candle open) × 100; it must meet {openingDropThresholdPct.toFixed(2)}%. If only a quote-open fallback exists, ranking may be shown but the opening-drop test remains unverified without the 09:15 candle. Data date: {scanMarketDate || 'not loaded'}; latest scan response: {lastUpdated || 'not loaded'} IST.
+            </div>
+
+            <div className="max-h-[34rem] overflow-auto">
+              <table className="min-w-[1750px] w-full border-collapse text-left text-[11px] font-mono tabular-nums">
+                <thead className="sticky top-0 z-10 bg-slate-950 text-slate-400">
+                  <tr className="border-b border-slate-800">
+                    <th className="p-2.5">Symbol / decision</th>
+                    <th className="p-2.5 text-right">Rank</th>
+                    <th className="p-2.5 text-right">Previous close</th>
+                    <th className="p-2.5 text-right">Session open</th>
+                    <th className="p-2.5">Latest candle O / H / L / C</th>
+                    <th className="p-2.5 text-right">Latest volume</th>
+                    <th className="p-2.5 text-right">Gap %</th>
+                    <th className="p-2.5">09:15 O / H / L / C</th>
+                    <th className="p-2.5 text-right">09:15 volume</th>
+                    <th className="p-2.5 text-right">Drop / threshold</th>
+                    <th className="p-2.5">Why / remaining checks</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {explainerRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={11} className="p-6 text-center font-sans text-slate-400">
+                        {sessionToken
+                          ? 'No per-symbol explanation has loaded yet. Start polling or fetch a snapshot; if the scan response is missing diagnostic rows, restart the server from the project root.'
+                          : 'Connect an MStock session and fetch a live snapshot to load all 50 symbol decisions.'}
+                      </td>
+                    </tr>
+                  ) : explainerRows.map(({ diagnostic, evaluation }) => {
+                    const isSelected = diagnostic.symbol === explainerSelectedSymbol;
+                    const opening = diagnostic.openingCandle;
+                    const latest = diagnostic.lastCandle;
+                    const statusLabel = diagnostic.status === 'unavailable'
+                      ? 'DATA UNAVAILABLE'
+                      : !evaluation.isFresh
+                      ? 'STALE / BLOCKED'
+                      : evaluation.equitySignalPassed
+                      ? isSelected
+                        ? 'EQUITY SIGNAL QUALIFIES'
+                        : 'EQUITY GATES PASS · NOT INSPECTED'
+                      : 'NOT QUALIFIED';
+                    const statusClass = evaluation.equitySignalPassed
+                      ? 'text-emerald-300'
+                      : diagnostic.status === 'unavailable' || !evaluation.isFresh
+                      ? 'text-rose-300'
+                      : 'text-amber-300';
+                    const openSource = diagnostic.sessionOpenSource === 'INTRADAY_09:15_CANDLE'
+                      ? 'intraday 09:15 candle'
+                      : diagnostic.sessionOpenSource === 'CACHED_09:15_CANDLE'
+                      ? 'cached 09:15 candle'
+                      : diagnostic.sessionOpenSource === 'MSTOCK_OHLC_QUOTE'
+                      ? 'MStock OHLC quote fallback'
+                      : 'unavailable';
+                    const openingEvidenceSource = isSelected && selectedOpeningCandle
+                      ? selectedOpeningCandleSource === 'CACHED_09:15_CANDLE'
+                        ? 'selected-symbol request · server-cached MStock bar'
+                        : 'selected-symbol request · current MStock bar'
+                      : diagnostic.openingCandleSource === 'CACHED_09:15_CANDLE'
+                      ? 'server-cached opening candle'
+                      : 'MStock opening candle';
+                    const selectionReason = evaluation.equitySignalPassed && !isSelected
+                      ? ' Not inspected this cycle: PE contract/candle checks have not been run for this symbol. Click its row to inspect it.'
+                      : '';
+                    const reasons = `${evaluation.reasons.join(' ')}${selectionReason}`;
+
+                    return (
+                      <tr
+                        key={diagnostic.symbol}
+                        onClick={() => diagnostic.instrumentToken && fetchLiveMarketSnapshot(diagnostic.symbol)}
+                        className={`${diagnostic.instrumentToken ? 'cursor-pointer hover:bg-slate-800/50' : ''} ${isSelected ? 'bg-cyan-500/10' : ''}`}
+                        title={diagnostic.instrumentToken ? 'Click to inspect this stock and fetch its PE contract/candles.' : reasons}
+                      >
+                        <td className="max-w-[240px] whitespace-normal p-2.5">
+                          <strong className="text-white">{diagnostic.symbol}</strong>
+                          {isSelected && <span className="ml-1 text-cyan-300">· INSPECTED</span>}
+                          <span className={`block mt-1 text-[10px] font-bold ${statusClass}`}>{statusLabel}</span>
+                        </td>
+                        <td className="p-2.5 text-right text-cyan-200">{diagnostic.rank === null ? '—' : `#${diagnostic.rank}`}</td>
+                        <td className="p-2.5 text-right text-slate-300">
+                          {diagnostic.previousClose === null ? '—' : `₹${diagnostic.previousClose.toFixed(2)}`}
+                          <span className="block text-[9px] text-slate-500">{diagnostic.previousCloseDate || 'date unavailable'}</span>
+                        </td>
+                        <td className="p-2.5 text-right text-slate-200">
+                          {diagnostic.sessionOpen === null ? '—' : `₹${diagnostic.sessionOpen.toFixed(2)}`}
+                          <span className="block max-w-[150px] whitespace-normal text-[9px] text-slate-500">{openSource}</span>
+                        </td>
+                        <td className="whitespace-nowrap p-2.5 text-slate-200">
+                          {latest
+                            ? `${latest.open.toFixed(2)} / ${latest.high.toFixed(2)} / ${latest.low.toFixed(2)} / ${latest.close.toFixed(2)}`
+                            : 'Latest candle unavailable'}
+                          <span className="block text-[9px] text-slate-500">{latest?.time || '—'}</span>
+                        </td>
+                        <td className="p-2.5 text-right text-slate-300">{latest ? latest.volume.toLocaleString('en-IN') : '—'}</td>
+                        <td className="p-2.5 text-right text-slate-200">
+                          {diagnostic.gapPct === null ? '—' : `${diagnostic.gapPct >= 0 ? '+' : ''}${diagnostic.gapPct.toFixed(2)}%`}
+                          <span className="block text-[9px] text-slate-500">intraday {diagnostic.intradayChangePct === null ? '—' : `${diagnostic.intradayChangePct >= 0 ? '+' : ''}${diagnostic.intradayChangePct.toFixed(2)}%`}</span>
+                        </td>
+                        <td className="whitespace-nowrap p-2.5 text-slate-300">
+                          {opening
+                            ? `${opening.open.toFixed(2)} / ${opening.high.toFixed(2)} / ${opening.low.toFixed(2)} / ${opening.close.toFixed(2)}`
+                            : 'No date-matched 09:15 bar'}
+                          {opening && <span className="block text-[9px] text-slate-500">{opening.time} · {openingEvidenceSource}</span>}
+                        </td>
+                        <td className="p-2.5 text-right text-slate-300">{opening ? opening.volume.toLocaleString('en-IN') : '—'}</td>
+                        <td className="p-2.5 text-right text-slate-200">
+                          {evaluation.openingDropPct === null ? '—' : `${evaluation.openingDropPct.toFixed(2)}%`}
+                          <span className="block text-[9px] text-slate-500">required {openingDropThresholdPct.toFixed(2)}%</span>
+                        </td>
+                        <td className="max-w-[430px] whitespace-normal p-2.5 text-slate-300">
+                          <span className={statusClass}>{reasons}</span>
+                          {diagnostic.instrumentToken && <span className="block mt-1 text-[9px] text-slate-500">NSE token {diagnostic.instrumentToken} · market date {diagnostic.marketDate} · latest candle timestamp {latest?.timestamp ? new Date(latest.timestamp).toISOString() : 'unavailable'}</span>}
+                          {diagnostic.candles.length > 0 && (
+                            <details className="mt-2 rounded border border-slate-700/70 p-2">
+                              <summary className="cursor-pointer text-cyan-300">Show all {diagnostic.candles.length} validated 1-minute spot bars</summary>
+                              <div className="mt-2 max-h-48 overflow-auto">
+                                <table className="min-w-full text-[9px] text-slate-300">
+                                  <thead className="sticky top-0 bg-slate-950 text-slate-500">
+                                    <tr>
+                                      <th className="p-1 text-left">Time</th>
+                                      <th className="p-1 text-right">Open</th>
+                                      <th className="p-1 text-right">High</th>
+                                      <th className="p-1 text-right">Low</th>
+                                      <th className="p-1 text-right">Close</th>
+                                      <th className="p-1 text-right">Volume</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-800">
+                                    {diagnostic.candles.map((candle, index) => (
+                                      <tr key={`${candle.time}-${index}`}>
+                                        <td className="whitespace-nowrap p-1">{candle.time}</td>
+                                        <td className="p-1 text-right">{candle.open.toFixed(2)}</td>
+                                        <td className="p-1 text-right">{candle.high.toFixed(2)}</td>
+                                        <td className="p-1 text-right">{candle.low.toFixed(2)}</td>
+                                        <td className="p-1 text-right">{candle.close.toFixed(2)}</td>
+                                        <td className="p-1 text-right">{candle.volume.toLocaleString('en-IN')}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </details>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
 
           {/* Paper Trade Blotter */}
           <div className="bg-slate-900/80 rounded-2xl border border-slate-800 overflow-hidden">

@@ -1,0 +1,18 @@
+# mStock Python SDK - Requirements
+# Core dependencies
+requests>=2.31.0
+python-dotenv>=1.0.0
+websocket-client>=1.7.0
+
+# Type hints support (Python 3.9+)
+typing-extensions>=4.5.0; python_version < "3.10"
+
+# Testing
+pytest>=7.0.0
+pytest-mock>=3.10.0
+pytest-cov>=4.0.0
+
+# Development
+black>=23.0.0
+ruff>=0.1.0
+mypy>=1.0.0

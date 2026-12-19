@@ -86,6 +86,50 @@ CREATE TABLE RAW_MSTOCK_QUOTES (
 
 CREATE INDEX idx_raw_quotes_sym ON RAW_MSTOCK_QUOTES (trading_symbol, ingested_at_utc);
 
+CREATE TABLE RAW_NSE_BSE_BHAVCOPY (
+  source_record_key  VARCHAR2(64)   NOT NULL,
+  exchange_code      VARCHAR2(8)    NOT NULL,
+  source_dataset     VARCHAR2(16)   NOT NULL,
+  trade_date         DATE           NOT NULL,
+  symbol             VARCHAR2(64),
+  series             VARCHAR2(16),
+  instrument_type    VARCHAR2(16),
+  security_code      VARCHAR2(16),
+  security_name      VARCHAR2(200),
+  security_group     VARCHAR2(16),
+  security_type      VARCHAR2(16),
+  expiry_dt          DATE,
+  expiry_dt_final    DATE,
+  strike_price       NUMBER(18, 6),
+  option_type        VARCHAR2(8),
+  open_price         NUMBER(20, 6),
+  high_price         NUMBER(20, 6),
+  low_price          NUMBER(20, 6),
+  close_price        NUMBER(20, 6),
+  last_price         NUMBER(20, 6),
+  prev_close         NUMBER(20, 6),
+  settle_price       NUMBER(20, 6),
+  volume             NUMBER(22),
+  traded_value       NUMBER(24, 6),
+  turnover_unit      VARCHAR2(16),
+  trade_count        NUMBER(20),
+  contracts          NUMBER(20),
+  open_interest      NUMBER(22),
+  change_in_oi       NUMBER(22),
+  isin               VARCHAR2(20),
+  source_timestamp   VARCHAR2(32),
+  tdcloindi          VARCHAR2(64),
+  source_file        VARCHAR2(255)  NOT NULL,
+  source_member      VARCHAR2(128)  NOT NULL,
+  batch_id           VARCHAR2(64)   NOT NULL,
+  ingested_at_utc    VARCHAR2(32)   NOT NULL,
+  CONSTRAINT pk_raw_nse_bse_bhavcopy PRIMARY KEY (source_record_key)
+);
+
+CREATE INDEX idx_raw_bhav_date_src ON RAW_NSE_BSE_BHAVCOPY (trade_date, exchange_code, source_dataset);
+CREATE INDEX idx_raw_bhav_symbol_date ON RAW_NSE_BSE_BHAVCOPY (symbol, trade_date);
+CREATE INDEX idx_raw_bhav_code_date ON RAW_NSE_BSE_BHAVCOPY (security_code, trade_date);
+
 CREATE TABLE RAW_INGESTION_RUNS (
   run_id             VARCHAR2(64)   NOT NULL,
   trade_date         VARCHAR2(10)   NOT NULL,

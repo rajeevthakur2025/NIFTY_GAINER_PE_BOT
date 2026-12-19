@@ -34,4 +34,25 @@ describe('readJsonApiResponse', () => {
       /invalid JSON \(HTTP 502; text\/plain\)/
     );
   });
+
+  it('explains when an API response has an empty body', async () => {
+    const response = new Response(null, {
+      status: 502,
+      headers: { 'content-type': 'text/plain' }
+    });
+
+    await assert.rejects(
+      readJsonApiResponse(response, 'Trade verification'),
+      /empty response \(HTTP 502; text\/plain\).*check the server logs for the underlying failure/
+    );
+  });
+
+  it('explains when an API route returns an empty 404 response', async () => {
+    const response = new Response(null, { status: 404 });
+
+    await assert.rejects(
+      readJsonApiResponse(response, 'Trade verification'),
+      /API route was not found \(HTTP 404; unknown content type\).*older build.*different port.*proxy may not forward \/api requests/
+    );
+  });
 });

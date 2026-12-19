@@ -4,18 +4,18 @@ import {
   Instrument, InstrumentInput,
   Candle, CandleInput, Timeframe,
   Tick, TickInput,
-  BhavcopyRow, BhavcopyInput,
   OptionChainSnapshot, OptionChainSnapshotInput,
   OpenContract, OpenContractInput,
   CorporateAction, CorporateActionInput,
   MarketCalendar, MarketCalendarInput,
   IngestionLog, IngestionLogInput,
-  CandleQuery, TickQuery, BhavcopyQuery, OptionChainQuery, OpenContractQuery,
+  CandleQuery, TickQuery, OptionChainQuery, OpenContractQuery,
   DailyOHLCV, OptionIVSurface
 } from './marketDataTypes';
 import {
   OCI_RAW_DDL_STATEMENTS,
   OCI_RAW_TABLES,
+  OCI_RAW_NSE_BSE_BHAVCOPY_COLUMN_TYPES,
   OciRawTableName
 } from './ociRawSchema';
 
@@ -531,84 +531,6 @@ export class OracleLakehouseDb {
     });
   }
 
-  // --- BHAVCOPY ---
-  async upsertBhavcopy(rows: BhavcopyInput[]): Promise<number> {
-    if (rows.length === 0) return 0;
-    const sql = `
-      MERGE INTO bhavcopy t
-      USING (SELECT :tradeDate trade_date, :symbol symbol, :series series,
-               :instrumentType instrument_type, :expiryDate expiry_date,
-               :strikePrice strike_price, :optionType option_type FROM dual) s
-      ON (t.trade_date = s.trade_date AND t.symbol = s.symbol AND t.series = s.series
-          AND (t.instrument_type = s.instrument_type OR (t.instrument_type IS NULL AND s.instrument_type IS NULL))
-          AND (t.expiry_date = s.expiry_date OR (t.expiry_date IS NULL AND s.expiry_date IS NULL))
-          AND (t.strike_price = s.strike_price OR (t.strike_price IS NULL AND s.strike_price IS NULL))
-          AND (t.option_type = s.option_type OR (t.option_type IS NULL AND s.option_type IS NULL)))
-      WHEN MATCHED THEN UPDATE SET
-        open_price = :openPrice, high_price = :highPrice, low_price = :lowPrice, close_price = :closePrice,
-        last_price = :lastPrice, prev_close = :prevClose, volume = :volume, value = :value,
-        trades = :trades, isin = :isin, oi = :oi, oi_change = :oiChange, underlying = :underlying,
-        source_file = :sourceFile
-      WHEN NOT MATCHED THEN INSERT (
-        trade_date, symbol, series, open_price, high_price, low_price, close_price,
-        last_price, prev_close, volume, value, trades, isin,
-        instrument_type, expiry_date, strike_price, option_type,
-        oi, oi_change, underlying, source_file
-      ) VALUES (
-        :tradeDate, :symbol, :series, :openPrice, :highPrice, :lowPrice, :closePrice,
-        :lastPrice, :prevClose, :volume, :value, :trades, :isin,
-        :instrumentType, :expiryDate, :strikePrice, :optionType,
-        :oi, :oiChange, :underlying, :sourceFile
-      )`;
-    const binds = rows.map(r => ({
-      tradeDate: r.tradeDate,
-      symbol: r.symbol,
-      series: r.series,
-      openPrice: r.openPrice ?? null,
-      highPrice: r.highPrice ?? null,
-      lowPrice: r.lowPrice ?? null,
-      closePrice: r.closePrice ?? null,
-      lastPrice: r.lastPrice ?? null,
-      prevClose: r.prevClose ?? null,
-      volume: r.volume ?? null,
-      value: r.value ?? null,
-      trades: r.trades ?? null,
-      isin: r.isin ?? null,
-      instrumentType: r.instrumentType ?? null,
-      expiryDate: r.expiryDate ?? null,
-      strikePrice: r.strikePrice ?? null,
-      optionType: r.optionType ?? null,
-      oi: r.oi ?? null,
-      oiChange: r.oiChange ?? null,
-      underlying: r.underlying ?? null,
-      sourceFile: r.sourceFile ?? null,
-    }));
-    return this.withConnection(async conn => {
-      const res = await conn.executeMany(sql, binds, { autoCommit: true, batchErrors: true });
-      return Number(res?.rowsAffected ?? 0);
-    });
-  }
-
-  async getBhavcopy(query: BhavcopyQuery): Promise<BhavcopyRow[]> {
-    let sql = `SELECT * FROM bhavcopy WHERE 1=1`;
-    const binds: Record<string, any> = {};
-    if (query.tradeDate) { sql += ` AND trade_date = :tradeDate`; binds.tradeDate = query.tradeDate; }
-    if (query.fromDate) { sql += ` AND trade_date >= :fromDate`; binds.fromDate = query.fromDate; }
-    if (query.toDate) { sql += ` AND trade_date <= :toDate`; binds.toDate = query.toDate; }
-    if (query.symbol) { sql += ` AND symbol = :symbol`; binds.symbol = query.symbol; }
-    if (query.series) { sql += ` AND series = :series`; binds.series = query.series; }
-    if (query.instrumentType) { sql += ` AND instrument_type = :instrumentType`; binds.instrumentType = query.instrumentType; }
-    if (query.underlying) { sql += ` AND underlying = :underlying`; binds.underlying = query.underlying; }
-    sql += ` ORDER BY trade_date DESC, symbol`;
-    if (query.limit) { sql += ` FETCH FIRST :limit ROWS ONLY`; binds.limit = query.limit; }
-    if (query.offset) { sql += ` OFFSET :offset ROWS`; binds.offset = query.offset; }
-
-    return this.withConnection(async conn => {
-      const res = await conn.execute(sql, binds, { outFormat: this.oracledbMod.OUT_FORMAT_OBJECT });
-      return res.rows as BhavcopyRow[];
-    });
-  }
-
   // --- OPTION CHAIN ---
   async upsertOptionChainSnapshots(snapshots: OptionChainSnapshotInput[]): Promise<number> {
     if (snapshots.length === 0) return 0;
@@ -945,19 +867,19 @@ export class OracleLakehouseDb {
     configured: boolean;
     connected: boolean;
     rawTablesReady: boolean;
-    tables: Record<string, { exists: boolean; rows: number }>;
+    tables: Record<string, { exists: boolean; rows: number; schemaCompatible?: boolean; schemaError?: string }>;
     dateRange: { minDate: string | null; maxDate: string | null };
     recentRuns: any[];
     error?: string;
   }> {
-    const tables: Record<string, { exists: boolean; rows: number }> = {};
+    const tables: Record<string, { exists: boolean; rows: number; schemaCompatible?: boolean; schemaError?: string }> = {};
     for (const tbl of OCI_RAW_TABLES) {
       tables[tbl] = { exists: false, rows: 0 };
     }
 
     return this.withConnection(async conn => {
       const existingRes = await conn.execute(
-        `SELECT table_name FROM user_tables WHERE table_name IN ('RAW_MSTOCK_CANDLES','RAW_MSTOCK_OHLC','RAW_MSTOCK_SCRIP_MASTER','RAW_MSTOCK_QUOTES','RAW_INGESTION_RUNS')`
+        `SELECT table_name FROM user_tables WHERE table_name IN ('RAW_MSTOCK_CANDLES','RAW_MSTOCK_OHLC','RAW_MSTOCK_SCRIP_MASTER','RAW_MSTOCK_QUOTES','RAW_NSE_BSE_BHAVCOPY','RAW_INGESTION_RUNS')`
       );
       const existingSet = new Set<string>(
         (existingRes?.rows || []).map((r: any) => String(r.TABLE_NAME || r.table_name || '').toUpperCase())
@@ -969,6 +891,46 @@ export class OracleLakehouseDb {
           const cntRes = await conn.execute(`SELECT COUNT(*) AS CNT FROM ${tbl}`);
           const cntRow = cntRes?.rows?.[0] || {};
           tables[tbl].rows = Number(cntRow.CNT ?? cntRow.cnt ?? 0);
+        }
+      }
+
+      if (tables.RAW_NSE_BSE_BHAVCOPY.exists) {
+        const columnsRes = await conn.execute(
+          `SELECT column_name, data_type, nullable FROM user_tab_columns WHERE table_name = 'RAW_NSE_BSE_BHAVCOPY'`,
+          [],
+          { outFormat: this.oracledbMod.OUT_FORMAT_OBJECT }
+        );
+        const actualColumns = new Map<string, { dataType: string; nullable: string }>(
+          (columnsRes?.rows || []).map((row: any): [string, { dataType: string; nullable: string }] => [
+            String(row.COLUMN_NAME ?? row.column_name ?? '').toUpperCase(),
+            {
+              dataType: String(row.DATA_TYPE ?? row.data_type ?? '').toUpperCase(),
+              nullable: String(row.NULLABLE ?? row.nullable ?? '').toUpperCase()
+            }
+          ])
+        );
+        const missing = Object.keys(OCI_RAW_NSE_BSE_BHAVCOPY_COLUMN_TYPES).filter(column => !actualColumns.has(column));
+        const mismatched = Object.entries(OCI_RAW_NSE_BSE_BHAVCOPY_COLUMN_TYPES)
+          .filter(([column, expectedType]) => actualColumns.has(column) && actualColumns.get(column)?.dataType !== expectedType)
+          .map(([column, expectedType]) => `${column} expected ${expectedType}, found ${actualColumns.get(column)?.dataType}`);
+        const primaryKeyRes = await conn.execute(
+          `SELECT column_name FROM user_cons_columns WHERE table_name = 'RAW_NSE_BSE_BHAVCOPY' AND constraint_name IN (SELECT constraint_name FROM user_constraints WHERE table_name = 'RAW_NSE_BSE_BHAVCOPY' AND constraint_type = 'P')`,
+          [],
+          { outFormat: this.oracledbMod.OUT_FORMAT_OBJECT }
+        );
+        const primaryKeyColumns = new Set<string>(
+          (primaryKeyRes?.rows || []).map((row: any) => String(row.COLUMN_NAME ?? row.column_name ?? '').toUpperCase())
+        );
+        const keyIsPrimary = primaryKeyColumns.size === 1 && primaryKeyColumns.has('SOURCE_RECORD_KEY');
+        const keyIsRequired = actualColumns.get('SOURCE_RECORD_KEY')?.nullable === 'N';
+        tables.RAW_NSE_BSE_BHAVCOPY.schemaCompatible =
+          missing.length === 0 && mismatched.length === 0 && keyIsPrimary && keyIsRequired;
+        if (missing.length || mismatched.length || !keyIsPrimary || !keyIsRequired) {
+          tables.RAW_NSE_BSE_BHAVCOPY.schemaError = [
+            missing.length ? `missing columns: ${missing.join(', ')}` : '',
+            mismatched.length ? `type mismatches: ${mismatched.join('; ')}` : '',
+            !keyIsPrimary || !keyIsRequired ? 'SOURCE_RECORD_KEY must be the non-null primary key' : ''
+          ].filter(Boolean).join('; ');
         }
       }
 
@@ -1005,7 +967,8 @@ export class OracleLakehouseDb {
         }));
       }
 
-      const rawTablesReady = OCI_RAW_TABLES.every(tbl => tables[tbl].exists);
+      const rawTablesReady = OCI_RAW_TABLES.every(tbl => tables[tbl].exists) &&
+        tables.RAW_NSE_BSE_BHAVCOPY.schemaCompatible !== false;
       return {
         configured: true,
         connected: true,

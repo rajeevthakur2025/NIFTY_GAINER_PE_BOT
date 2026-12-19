@@ -32,6 +32,7 @@ const EXPORT_RAW_TABLES = [
   'RAW_MSTOCK_OHLC',
   'RAW_MSTOCK_SCRIP_MASTER',
   'RAW_MSTOCK_QUOTES',
+  'RAW_NSE_BSE_BHAVCOPY',
   'RAW_INGESTION_RUNS'
 ] as const;
 
@@ -39,7 +40,7 @@ interface RawDbStats {
   configured: boolean;
   connected: boolean;
   rawTablesReady: boolean;
-  tables: Record<string, { exists: boolean; rows: number }>;
+  tables: Record<string, { exists: boolean; rows: number; schemaCompatible?: boolean; schemaError?: string }>;
   dateRange: { minDate: string | null; maxDate: string | null };
   recentRuns: any[];
   error?: string;
@@ -306,24 +307,29 @@ export default function MarketDatabaseTab({
 
   const renderTableCard = (title: string, tableKey: string, subtitle: string) => {
     const info = stats?.tables?.[tableKey];
+    const schemaMismatch = info?.schemaCompatible === false;
     return (
       <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4">
         <div className="flex items-center justify-between gap-2">
           <div className="text-[11px] font-semibold text-slate-400 truncate">{title}</div>
           <span
             className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
-              info?.exists
+              info?.exists && !schemaMismatch
                 ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                : schemaMismatch
+                ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
                 : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
             }`}
           >
-            {loadingStats ? '…' : info?.exists ? 'READY' : 'MISSING'}
+            {loadingStats ? '…' : schemaMismatch ? 'SCHEMA MISMATCH' : info?.exists ? 'READY' : 'MISSING'}
           </span>
         </div>
         <div className="text-xl font-bold text-white mt-1">
           {loadingStats ? 'Loading…' : info ? info.rows.toLocaleString() : '—'}
         </div>
-        <div className="text-[10px] text-slate-500 mt-1 truncate">{subtitle}</div>
+        <div className="text-[10px] text-slate-500 mt-1 truncate" title={schemaMismatch ? info?.schemaError : subtitle}>
+          {schemaMismatch ? info?.schemaError || 'Required column names or Oracle types do not match.' : subtitle}
+        </div>
       </div>
     );
   };
@@ -338,7 +344,7 @@ export default function MarketDatabaseTab({
             <h2 className="text-xl font-bold text-white">OCI Raw Tables &amp; Market Lakehouse</h2>
           </div>
           <p className="text-xs text-slate-400 max-w-2xl">
-            Zero-SQLite architecture. Create raw Bronze landing tables in Oracle Cloud Autonomous Database (<code className="text-cyan-300">RAW_MSTOCK_*</code>) first, then persist downloaded MStock candles, daily OHLC, ScripMaster snapshots, and quotes directly into OCI.
+            Create raw landing tables in Oracle Cloud Autonomous Database, including <code className="text-cyan-300">RAW_MSTOCK_*</code> and <code className="text-cyan-300">RAW_NSE_BSE_BHAVCOPY</code>, before persisting downloaded market data or importing local exchange archives.
           </p>
         </div>
 
@@ -423,7 +429,7 @@ export default function MarketDatabaseTab({
       )}
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3">
         {renderTableCard(
           'RAW_MSTOCK_CANDLES',
           'RAW_MSTOCK_CANDLES',
@@ -432,6 +438,7 @@ export default function MarketDatabaseTab({
         {renderTableCard('RAW_MSTOCK_OHLC', 'RAW_MSTOCK_OHLC', 'Daily date/OHLC rows (no volume)')}
         {renderTableCard('RAW_MSTOCK_SCRIP_MASTER', 'RAW_MSTOCK_SCRIP_MASTER', 'NSE / NFO tokens & lot sizes')}
         {renderTableCard('RAW_MSTOCK_QUOTES', 'RAW_MSTOCK_QUOTES', 'LTP & OHLC quote payloads')}
+        {renderTableCard('RAW_NSE_BSE_BHAVCOPY', 'RAW_NSE_BSE_BHAVCOPY', 'NSE EQ/FO and BSE EOD bhavcopy rows')}
         {renderTableCard('RAW_INGESTION_RUNS', 'RAW_INGESTION_RUNS', 'Batch audit history')}
         <div className="bg-slate-900/70 border border-slate-800 rounded-2xl p-4 col-span-2 lg:col-span-1">
           <div className="text-[11px] text-slate-400">OCI Schema Status</div>
@@ -444,6 +451,8 @@ export default function MarketDatabaseTab({
               ? 'Disconnected'
               : stats.rawTablesReady
               ? 'Raw Tables Ready'
+              : stats.tables?.RAW_NSE_BSE_BHAVCOPY?.schemaCompatible === false
+              ? 'Schema Mismatch'
               : 'Create Raw Tables'}
           </div>
           <div className="text-[10px] text-slate-500 mt-1">Oracle Autonomous DB</div>

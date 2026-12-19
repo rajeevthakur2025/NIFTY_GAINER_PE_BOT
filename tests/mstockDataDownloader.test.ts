@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildMStockDataDownloadRequest,
+  createMStockRequestPacer,
   findMStockIndexInstrument,
+  getMStockRequestPacingIntervalMs,
   getMStockBulkPersistenceStatus,
   getMStockBulkPersistenceTable,
   getMStockRateLimitDelayMs,
@@ -54,6 +56,30 @@ describe('MStock data downloader request validation', () => {
 });
 
 describe('MStock bulk index downloader', () => {
+  it('uses the published per-second data and quote API request limits', () => {
+    assert.equal(getMStockRequestPacingIntervalMs('/openapi/typeb/instruments/historical'), 1000);
+    assert.equal(getMStockRequestPacingIntervalMs('/openapi/typea/instruments/intraday/NSE/3045/minute'), 1000);
+    assert.equal(getMStockRequestPacingIntervalMs('/openapi/typeb/instruments/quote'), 50);
+    assert.equal(getMStockRequestPacingIntervalMs('/openapi/typea/instruments/quote/ohlc'), 50);
+    assert.equal(getMStockRequestPacingIntervalMs('/openapi/typeb/orders'), 0);
+  });
+
+  it('paces concurrent requests at least the configured interval apart', async () => {
+    let now = 1000;
+    const waits: number[] = [];
+    const pace = createMStockRequestPacer(1000, async delayMs => {
+      waits.push(delayMs);
+      now += delayMs;
+    }, () => now);
+
+    await Promise.all([pace(), pace(), pace()]);
+    assert.deepEqual(waits, [1000, 1000]);
+
+    now += 1500;
+    await pace();
+    assert.deepEqual(waits, [1000, 1000]);
+  });
+
   it('retries rate-limited requests using Retry-After and returns the successful response', async () => {
     let calls = 0;
     const waits: number[] = [];
@@ -72,7 +98,7 @@ describe('MStock bulk index downloader', () => {
   it('uses bounded exponential backoff when Retry-After is absent or invalid', () => {
     assert.equal(getMStockRateLimitDelayMs(undefined, 0), 1000);
     assert.equal(getMStockRateLimitDelayMs('not-a-delay', 1), 2000);
-    assert.equal(getMStockRateLimitDelayMs('120', 0), 30000);
+    assert.equal(getMStockRateLimitDelayMs('120', 0), 120000);
     assert.equal(
       getMStockRateLimitDelayMs('Wed, 21 Oct 2015 07:28:00 GMT', 0, Date.parse('Wed, 21 Oct 2015 07:27:55 GMT')),
       5000

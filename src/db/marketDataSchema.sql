@@ -89,45 +89,7 @@ CREATE INDEX idx_ticks_time ON ticks(timestamp DESC);
 
 
 -- ============================================
--- 4. BHAVCOPY (NSE End-of-Day Data)
--- ============================================
-CREATE TABLE nifty_gainer_pe.bhavcopy (
-    bhavcopy_id            NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    trade_date             DATE NOT NULL,
-    symbol                 VARCHAR2(50) NOT NULL,
-    series                 VARCHAR2(10) NOT NULL,           -- EQ, BE, SM, etc.
-    open_price             NUMBER(18,4),
-    high_price             NUMBER(18,4),
-    low_price              NUMBER(18,4),
-    close_price            NUMBER(18,4),
-    last_price             NUMBER(18,4),
-    prev_close             NUMBER(18,4),
-    volume                 NUMBER(20),
-    value                  NUMBER(20,2),                    -- Turnover in lakhs
-    trades                 NUMBER(10),
-    isin                   VARCHAR2(20),
-    -- Derivatives specific
-    instrument_type        VARCHAR2(20),                    -- FUTSTK, OPTSTK, FUTIDX, OPTIDX
-    expiry_date            DATE,
-    strike_price           NUMBER(18,2),
-    option_type            VARCHAR2(2),                     -- CE, PE
-    oi                     NUMBER(20),
-    oi_change              NUMBER(20),
-    underlying             VARCHAR2(50),
-    source_file            VARCHAR2(200),                   -- Source filename
-    created_at             TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT uk_bhavcopy UNIQUE (trade_date, symbol, series, instrument_type, expiry_date, strike_price, option_type)
-);
-
-CREATE INDEX idx_bhavcopy_date ON nifty_gainer_pe.bhavcopy(trade_date DESC);
-CREATE INDEX idx_bhavcopy_symbol ON nifty_gainer_pe.bhavcopy(symbol, trade_date DESC);
-CREATE INDEX idx_bhavcopy_underlying ON nifty_gainer_pe.bhavcopy(underlying, trade_date DESC);
-CREATE INDEX idx_bhavcopy_fno ON nifty_gainer_pe.bhavcopy(instrument_type, expiry_date, trade_date)
-  WHERE instrument_type IN ('FUTSTK','OPTSTK','FUTIDX','OPTIDX');
-
-
--- ============================================
--- 5. OPTION CHAIN SNAPSHOTS
+-- 4. OPTION CHAIN SNAPSHOTS
 -- ============================================
 CREATE TABLE nifty_gainer_pe.option_chain_snapshots (
     snapshot_id            NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -165,7 +127,7 @@ CREATE INDEX idx_option_chain_time ON nifty_gainer_pe.option_chain_snapshots(sna
 
 
 -- ============================================
--- 6. OPEN CONTRACTS / POSITIONS TRACKING
+-- 5. OPEN CONTRACTS / POSITIONS TRACKING
 -- ============================================
 CREATE TABLE nifty_gainer_pe.open_contracts (
     contract_id            NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -191,7 +153,7 @@ CREATE INDEX idx_open_contracts_instrument ON nifty_gainer_pe.open_contracts(ins
 
 
 -- ============================================
--- 7. CORPORATE ACTIONS / ADJUSTMENTS
+-- 6. CORPORATE ACTIONS / ADJUSTMENTS
 -- ============================================
 CREATE TABLE nifty_gainer_pe.corporate_actions (
     action_id              NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -213,7 +175,7 @@ CREATE INDEX idx_corporate_actions_unprocessed ON corporate_actions(is_processed
 
 
 -- ============================================
--- 8. MARKET CALENDAR / HOLIDAYS
+-- 7. MARKET CALENDAR / HOLIDAYS
 -- ============================================
 CREATE TABLE nifty_gainer_pe.market_calendar (
     calendar_id            NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -229,7 +191,7 @@ CREATE INDEX idx_market_calendar_date ON nifty_gainer_pe.market_calendar(trade_d
 
 
 -- ============================================
--- 9. DATA QUALITY / INGESTION LOGS
+-- 8. DATA QUALITY / INGESTION LOGS
 -- ============================================
 CREATE TABLE nifty_gainer_pe.data_ingestion_log (
     log_id                 NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -252,7 +214,7 @@ CREATE INDEX idx_ingestion_log_status ON nifty_gainer_pe.data_ingestion_log(stat
 
 
 -- ============================================
--- 10. MATERIALIZED VIEWS FOR ANALYTICS
+-- 9. MATERIALIZED VIEWS FOR ANALYTICS
 -- ============================================
 
 -- Daily OHLCV summary per symbol (refresh daily)
@@ -297,7 +259,7 @@ GROUP BY underlying_symbol, expiry_date, strike_price, option_type;
 
 
 -- ============================================
--- 11. SEQUENCES & TRIGGERS FOR AUDIT
+-- 10. SEQUENCES & TRIGGERS FOR AUDIT
 -- ============================================
 
 -- Auto-update updated_at timestamp
@@ -325,7 +287,6 @@ END;
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.instruments TO app_user;
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.candles TO app_user;
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.ticks TO app_user;
--- GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.bhavcopy TO app_user;
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.option_chain_snapshots TO app_user;
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.open_contracts TO app_user;
 -- GRANT SELECT, INSERT, UPDATE, DELETE ON nifty_gainer_pe.corporate_actions TO app_user;
