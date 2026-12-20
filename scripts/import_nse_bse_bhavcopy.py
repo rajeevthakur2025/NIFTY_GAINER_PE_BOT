@@ -392,54 +392,84 @@ def validate_oracle_schema(cursor: Any) -> None:
 
 
 class OracleBhavcopyWriter:
-    def __init__(self, connection: Any):
-        self.connection = connection
+    def __init__(self, database: Any):
+        self.database = database
+
+    def _with_connection(self, operation: Any, retry_dpy4011: bool = True) -> Any:
+        for attempt in range(2):
+            try:
+                with self.database.connection() as connection:
+                    return operation(connection)
+            except Exception as exc:
+                error_code = getattr(exc, "full_code", None)
+                message = str(exc)
+                is_disconnected = error_code == "DPY-1001" or "DPY-1001" in message
+                is_connection_closed = error_code == "DPY-4011" or "DPY-4011" in message
+                is_retryable = is_disconnected or (retry_dpy4011 and is_connection_closed)
+                if attempt == 0 and is_retryable:
+                    continue
+                raise
 
     def persist_batch(self, rows: Sequence[dict[str, Any]]) -> tuple[int, list[str]]:
-        cursor = self.connection.cursor()
-        try:
-            cursor.executemany(UPSERT_SQL, rows, batcherrors=True)
-            batch_errors = cursor.getbatcherrors()
-            self.connection.commit()
-            messages = [
-                f"row offset {getattr(error, 'offset', '?')}: {error.message}"
-                for error in batch_errors
-            ]
-            return len(rows) - len(batch_errors), messages
-        except Exception:
-            self.connection.rollback()
-            raise
-        finally:
-            cursor.close()
+        def persist(connection: Any) -> tuple[int, list[str]]:
+            cursor = connection.cursor()
+            try:
+                cursor.executemany(UPSERT_SQL, rows, batcherrors=True)
+                batch_errors = cursor.getbatcherrors()
+                connection.commit()
+                messages = [
+                    f"row offset {getattr(error, 'offset', '?')}: {error.message}"
+                    for error in batch_errors
+                ]
+                return len(rows) - len(batch_errors), messages
+            except Exception:
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                cursor.close()
+
+        return self._with_connection(persist)
 
     def count_batch(self, batch_id: str) -> int:
-        cursor = self.connection.cursor()
-        try:
-            cursor.execute(f"SELECT COUNT(*) FROM {TABLE_NAME} WHERE batch_id = :batch_id", {"batch_id": batch_id})
-            result = cursor.fetchone()
-            return int(result[0] if result else 0)
-        finally:
-            cursor.close()
+        def count(connection: Any) -> int:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(f"SELECT COUNT(*) FROM {TABLE_NAME} WHERE batch_id = :batch_id", {"batch_id": batch_id})
+                result = cursor.fetchone()
+                return int(result[0] if result else 0)
+            finally:
+                cursor.close()
+
+        return self._with_connection(count)
 
     def record_audit(self, audit: dict[str, Any]) -> None:
-        cursor = self.connection.cursor()
-        try:
-            cursor.execute(
-                """INSERT INTO RAW_INGESTION_RUNS (
-                    run_id, trade_date, data_source, run_type, target_table, status,
-                    instruments_count, rows_written, started_at_utc, finished_at_utc, details_json
-                ) VALUES (
-                    :run_id, :trade_date, :data_source, :run_type, :target_table, :status,
-                    :instruments_count, :rows_written, :started_at_utc, :finished_at_utc, :details_json
-                )""",
-                audit,
-            )
-            self.connection.commit()
-        except Exception:
-            self.connection.rollback()
-            raise
-        finally:
-            cursor.close()
+        def record(connection: Any) -> None:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(
+                    """INSERT INTO RAW_INGESTION_RUNS (
+                        run_id, trade_date, data_source, run_type, target_table, status,
+                        instruments_count, rows_written, started_at_utc, finished_at_utc, details_json
+                    ) VALUES (
+                        :run_id, :trade_date, :data_source, :run_type, :target_table, :status,
+                        :instruments_count, :rows_written, :started_at_utc, :finished_at_utc, :details_json
+                    )""",
+                    audit,
+                )
+                connection.commit()
+            except Exception:
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                cursor.close()
+
+        self._with_connection(record, retry_dpy4011=False)
 
 
 def _new_run_id(dataset: str, member_date: date) -> str:
@@ -496,7 +526,7 @@ def process_member(
         flush()
     except Exception as exc:
         parse_error = str(exc)
-        failed_rows += 1 + len(batch)
+        failed_rows += len(batch)
         batch.clear()
         error_messages.append(parse_error)
 
@@ -790,15 +820,15 @@ def run_import(args: argparse.Namespace) -> int:
                     validate_oracle_schema(cursor)
                 finally:
                     cursor.close()
-                writer = OracleBhavcopyWriter(connection)
-                emit_progress("phase", phase="loading")
-                outcomes = process_members_for_loading(members, writer, args.batch_size)
-                for (archive_path, member), outcome in zip(members, outcomes):
-                    print(
-                        f"{outcome['status']:7} {archive_path.name}:{member} "
-                        f"parsed={outcome['parsed_rows']} verified={outcome['rows_written']}"
-                    )
-                return 1 if any(outcome["status"] != "SUCCESS" for outcome in outcomes) else 0
+            writer = OracleBhavcopyWriter(db)
+            emit_progress("phase", phase="loading")
+            outcomes = process_members_for_loading(members, writer, args.batch_size)
+            for (archive_path, member), outcome in zip(members, outcomes):
+                print(
+                    f"{outcome['status']:7} {archive_path.name}:{member} "
+                    f"parsed={outcome['parsed_rows']} verified={outcome['rows_written']}"
+                )
+            return 1 if any(outcome["status"] != "SUCCESS" for outcome in outcomes) else 0
         finally:
             db.close()
 

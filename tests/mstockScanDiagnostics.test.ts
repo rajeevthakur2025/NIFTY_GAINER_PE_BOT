@@ -8,6 +8,13 @@ import {
 import { getMStockTypeBHistoricalExchangeName } from '../src/utils/mstockExchange.ts';
 
 describe('MStock Live Monitor scan diagnostics', () => {
+  it('handles transport failures, provider success, and alternate candle payloads', () => {
+    assert.equal(getMStockProviderFailure(null, 'Daily history'), 'Daily history request failed or timed out.');
+    assert.equal(getMStockProviderFailure({ status: 200, ok: true, data: { status: true } }, 'Daily history'), null);
+    assert.equal(getMStockProviderFailure({ status: 200, ok: false, data: {} }, 'Daily history'), 'Daily history request rejected (HTTP 200).');
+    assert.deepEqual(getMStockScanCandleRows({ status: 200, ok: true, data: { data: [] } }), []);
+    assert.equal(getMStockScanCandleRows({ status: 200, ok: true, data: null }), null);
+  });
   it('uses the historical endpoint exchange name rather than the intraday code', () => {
     assert.equal(getMStockTypeBHistoricalExchangeName('nse'), 'NSE');
     assert.throws(() => getMStockTypeBHistoricalExchangeName('UNKNOWN'), /Unsupported MStock Type B exchange/);
@@ -46,5 +53,7 @@ describe('MStock Live Monitor scan diagnostics', () => {
       'MStock returned no candle rows (HTTP 200). (2 symbols)',
       'previous close rejected (IA400). (1 symbol)'
     ]);
+    assert.deepEqual(summarizeMStockScanFailures(['no prefix', 'no prefix', 'other'], 1), ['no prefix (2 symbols)']);
+    assert.deepEqual(summarizeMStockScanFailures([], 3), []);
   });
 });

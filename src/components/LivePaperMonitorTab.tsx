@@ -13,6 +13,7 @@ import {
   Lock
 } from 'lucide-react';
 import EntryTimeWindowFields from './EntryTimeWindowFields';
+import FnoOpeningBreakStrategy from './FnoOpeningBreakStrategy';
 import { getIstDateString, isFreshMStockCandle, isFreshMStockCandleSeries } from '../breakout/liveQuote';
 import { logAppAction } from '../utils/appLogger';
 import { getOpeningDropPct, isQualifyingOpeningDrop, isValidOpeningDropThresholdPct } from '../utils/livePaperEntry';
@@ -87,6 +88,7 @@ interface LivePeTrade {
   id: string;
   tradeDate: string;
   underlyingSymbol: string;
+  strategyType?: 'NIFTY_OPENING_DROP' | 'FNO_OPENING_BREAK';
   rank: number;
   peSymbol: string;
   lotSize: number;
@@ -191,6 +193,9 @@ export default function LivePaperMonitorTab({
   const [peContract, setPeContract] = useState<LivePeContract | null>(null);
   const [peCandles, setPeCandles] = useState<LiveCandleBar[]>([]);
   const [breakdownStatus, setBreakdownStatus] = useState<string>('Waiting for live 09:15–09:16 candle check');
+  const [hasFnoUnresolvedPositions, setHasFnoUnresolvedPositions] = useState(() =>
+    localStorage.getItem('mstock_fno_unresolved_positions') === 'true'
+  );
 
   // Simulated Paper Trade Blotter
   const [paperTrades, setPaperTrades] = useState<PaperTradeRecord[]>(() => {
@@ -210,10 +215,11 @@ export default function LivePaperMonitorTab({
   }, [paperTrades]);
 
   const hasUnresolvedLiveTrades = livePeTrades.some(trade => !['CLOSED', 'ENTRY_REJECTED', 'ENTRY_CANCELLED'].includes(trade.status));
+  const niftyLivePeTrades = livePeTrades.filter(trade => trade.strategyType !== 'FNO_OPENING_BREAK');
   const hasPersistedUnresolvedPosition = localStorage.getItem('mstock_unresolved_positions') === 'true';
   const unresolvedLivePositionFallback = !livePeTradesLoaded && hasPersistedUnresolvedPosition;
   const hasOpenPaperTrades = paperTrades.some(trade => trade.status === 'OPEN_PAPER');
-  const hasUnresolvedPositions = hasUnresolvedLiveTrades || unresolvedLivePositionFallback || hasOpenPaperTrades;
+  const hasUnresolvedPositions = hasUnresolvedLiveTrades || unresolvedLivePositionFallback || hasOpenPaperTrades || hasFnoUnresolvedPositions;
   const isLiveEntryWindowValid = isValidEntryTimeWindow(liveEntryStartTime, liveEntryEndTime);
   const isOpeningDropThresholdValid = isValidOpeningDropThresholdPct(openingDropThresholdPct);
   const isFreshPaperPrice = (trade: PaperTradeRecord) => {
@@ -1106,6 +1112,19 @@ export default function LivePaperMonitorTab({
         <strong className="text-cyan-300">Market-data source:</strong> MStock Type B current-session one-minute candles; previous close comes from the dated daily-candle history. The latest candle must be today’s IST session and at most 120 seconds old. Provider timestamps are not independently certified by the exchange; expired values are cleared.
       </div>
 
+      {sessionToken && (
+        <FnoOpeningBreakStrategy
+          sessionToken={sessionToken}
+          liveTradingEnabled={Boolean(envStatus?.liveTradingEnabled)}
+          liveOrderSupported={Boolean(envStatus?.liveOrderSupported)}
+          onUnresolvedPositionsChange={value => {
+            localStorage.setItem('mstock_fno_unresolved_positions', String(value));
+            setHasFnoUnresolvedPositions(value);
+          }}
+          onLiveTradesRefresh={fetchLivePeTrades}
+        />
+      )}
+
       {/* Single-Place Auth Redirect Banner (when not yet authenticated) */}
       {!sessionToken && (
         <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -1265,7 +1284,7 @@ export default function LivePaperMonitorTab({
             <div className="p-4 border-b border-slate-800">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
                 <Shield className="w-4 h-4 text-amber-400" />
-                Live MStock PE Orders ({livePeTrades.length})
+                Nifty 50 Live PE Orders ({niftyLivePeTrades.length})
               </h3>
               <p className="text-xs text-slate-400 mt-1">Broker-reported order status and average fills. Rejected/uncertain exits require checking the MStock order book and open positions.</p>
             </div>
@@ -1282,9 +1301,9 @@ export default function LivePaperMonitorTab({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums">
-                  {livePeTrades.length === 0 ? (
+                  {niftyLivePeTrades.length === 0 ? (
                     <tr><td colSpan={6} className="p-6 text-center font-sans text-slate-500">No live broker orders for this session.</td></tr>
-                  ) : livePeTrades.map(trade => {
+                  ) : niftyLivePeTrades.map(trade => {
                     const freshMark = isFreshLiveTradePrice(trade);
                     return (
                     <tr key={trade.id} className="hover:bg-slate-800/40">

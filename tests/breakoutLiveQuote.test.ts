@@ -41,6 +41,9 @@ describe('Breakout Scanner MStock quote validation', () => {
   it('rejects missing prices and inconsistent OHLC ranges', () => {
     assert.equal(isValidMStockEquityQuote({ ...validHdfcQuote, ltp: 0 }, '1333', 'HDFCBANK'), false);
     assert.equal(isValidMStockEquityQuote({ ...validHdfcQuote, high: 878 }, '1333', 'HDFCBANK'), false);
+    assert.equal(isValidMStockEquityQuote(null, '1333', 'HDFCBANK'), false);
+    assert.equal(isValidMStockEquityQuote(validHdfcQuote, '', 'HDFCBANK'), false);
+    assert.equal(isValidMStockEquityQuote({ ...validHdfcQuote, low: 881 }, '1333', 'HDFCBANK'), false);
   });
 });
 
@@ -137,6 +140,11 @@ describe('Breakout Scanner MStock intraday date validation', () => {
     assert.equal(isFreshMStockCandleSeries([
       { time: '2026-12-15 09:15:00', timestamp: Date.parse('2026-12-15T03:45:00Z') },
       { time: '2026-12-15 11:04:00', timestamp: now - 121_000 }
+    ], now), false);
+    assert.equal(isFreshMStockCandleSeries([], now), false);
+    assert.equal(isFreshMStockCandleSeries([null as any], now), false);
+    assert.equal(isFreshMStockCandleSeries([
+      { time: '2026-12-14 09:15:00', timestamp: now - 30_000 }
     ], now), false);
   });
 

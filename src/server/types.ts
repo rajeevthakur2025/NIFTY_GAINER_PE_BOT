@@ -42,12 +42,14 @@ interface LivePeTrade {
   sessionId: string | null;
   tradeDate: string;
   underlyingSymbol: string;
+  strategyType?: 'NIFTY_OPENING_DROP' | 'FNO_OPENING_BREAK';
   rank: number;
   peSymbol: string;
   peToken: string;
   lotSize: number;
   quantity: number;
   openingDropPct: number;
+  openingGapPct?: number | null;
   waitMinutes: number;
   targetProfitPct: number;
   entryStartTime: string;

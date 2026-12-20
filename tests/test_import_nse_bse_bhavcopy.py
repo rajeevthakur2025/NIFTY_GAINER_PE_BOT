@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -342,6 +342,166 @@ class FakeConnection:
 
 
 class PersistenceTests(unittest.TestCase):
+    def test_batch_writer_discards_dead_connection_and_retries_once(self):
+        class DisconnectedError(Exception):
+            full_code = "DPY-1001"
+
+        class DisconnectedCursor(FakeCursor):
+            def executemany(self, _sql, _rows, batcherrors=False):
+                raise DisconnectedError("DPY-1001: not connected to database")
+
+        class FakeDatabase:
+            def __init__(self):
+                self.disconnected = FakeConnection(DisconnectedCursor())
+                self.reconnected = FakeConnection(FakeCursor())
+                self.connections = [self.disconnected, self.reconnected]
+                self.dropped = []
+
+            @contextmanager
+            def connection(self):
+                connection = self.connections.pop(0)
+                try:
+                    yield connection
+                except DisconnectedError:
+                    self.dropped.append(connection)
+                    raise
+
+        database = FakeDatabase()
+        writer = IMPORTER.OracleBhavcopyWriter(database)
+
+        committed, errors = writer.persist_batch([{"row": 1}])
+
+        self.assertEqual((committed, errors), (1, []))
+        self.assertEqual(database.dropped, [database.disconnected])
+        self.assertEqual(database.reconnected.commits, 1)
+
+    def test_batch_writer_retries_dpy4011_after_connection_is_dropped(self):
+        class DisconnectedError(Exception):
+            full_code = "DPY-4011"
+
+        class DisconnectedCursor(FakeCursor):
+            def executemany(self, _sql, _rows, batcherrors=False):
+                raise DisconnectedError("DPY-4011: the database or network closed the connection")
+
+        class FakeDatabase:
+            def __init__(self):
+                self.disconnected = FakeConnection(DisconnectedCursor())
+                self.reconnected = FakeConnection(FakeCursor())
+                self.connections = [self.disconnected, self.reconnected]
+                self.dropped = []
+
+            @contextmanager
+            def connection(self):
+                connection = self.connections.pop(0)
+                try:
+                    yield connection
+                except DisconnectedError:
+                    self.dropped.append(connection)
+                    raise
+
+        database = FakeDatabase()
+        writer = IMPORTER.OracleBhavcopyWriter(database)
+
+        committed, errors = writer.persist_batch([{"row": 1}])
+
+        self.assertEqual((committed, errors), (1, []))
+        self.assertEqual(database.dropped, [database.disconnected])
+        self.assertEqual(database.reconnected.commits, 1)
+
+    def test_database_context_drops_dpy1001_connection_from_pool(self):
+        class FakeConnection:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakePool:
+            def __init__(self):
+                self.connection = FakeConnection()
+                self.dropped = []
+
+            def acquire(self):
+                return self.connection
+
+            def drop(self, connection):
+                self.dropped.append(connection)
+
+        class DisconnectedError(Exception):
+            full_code = "DPY-1001"
+
+        helper_path = MODULE_PATH.with_name("oracle_lakehouse_db.py")
+        helper_spec = importlib.util.spec_from_file_location("oracle_lakehouse_db_test", helper_path)
+        helper = importlib.util.module_from_spec(helper_spec)
+        sys.modules[helper_spec.name] = helper
+        original_driver = sys.modules.get("oracledb")
+        sys.modules["oracledb"] = SimpleNamespace()
+        try:
+            helper_spec.loader.exec_module(helper)
+        finally:
+            if original_driver is None:
+                del sys.modules["oracledb"]
+            else:
+                sys.modules["oracledb"] = original_driver
+
+        database = object.__new__(helper.OracleLakehouseDB)
+        pool = FakePool()
+        database._pool = pool
+
+        with self.assertRaises(DisconnectedError):
+            with database.connection():
+                raise DisconnectedError("DPY-1001: not connected to database")
+
+        self.assertEqual(pool.dropped, [pool.connection])
+        self.assertFalse(pool.connection.closed)
+
+    def test_database_context_drops_dpy4011_connection_from_pool(self):
+        class FakeConnection:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakePool:
+            def __init__(self):
+                self.connection = FakeConnection()
+                self.dropped = []
+
+            def acquire(self):
+                return self.connection
+
+            def drop(self, connection):
+                self.dropped.append(connection)
+
+        class DisconnectedError(Exception):
+            full_code = "DPY-4011"
+
+        helper_path = MODULE_PATH.with_name("oracle_lakehouse_db.py")
+        helper_spec = importlib.util.spec_from_file_location("oracle_lakehouse_db_dpy4011_test", helper_path)
+        helper = importlib.util.module_from_spec(helper_spec)
+        sys.modules[helper_spec.name] = helper
+        original_driver = sys.modules.get("oracledb")
+        sys.modules["oracledb"] = SimpleNamespace()
+        try:
+            helper_spec.loader.exec_module(helper)
+        finally:
+            if original_driver is None:
+                del sys.modules["oracledb"]
+            else:
+                sys.modules["oracledb"] = original_driver
+
+        database = object.__new__(helper.OracleLakehouseDB)
+        pool = FakePool()
+        database._pool = pool
+
+        with self.assertRaises(DisconnectedError):
+            with database.connection():
+                raise DisconnectedError("DPY-4011: the database or network closed the connection")
+
+        self.assertEqual(pool.dropped, [pool.connection])
+        self.assertFalse(pool.connection.closed)
+
     def test_schema_check_rejects_missing_or_incompatible_columns(self):
         cursor = FakeCursor(schema_rows=[("SOURCE_RECORD_KEY", "NUMBER", "N")])
         with self.assertRaisesRegex(ValueError, "schema is incompatible"):
@@ -395,7 +555,13 @@ class PersistenceTests(unittest.TestCase):
     def test_batch_commit_reports_partial_success(self):
         cursor = FakeCursor(batch_errors=[SimpleNamespace(offset=1, message="invalid number")])
         connection = FakeConnection(cursor)
-        writer = IMPORTER.OracleBhavcopyWriter(connection)
+
+        class FakeDatabase:
+            @contextmanager
+            def connection(self):
+                yield connection
+
+        writer = IMPORTER.OracleBhavcopyWriter(FakeDatabase())
 
         committed, errors = writer.persist_batch([{"row": 1}, {"row": 2}, {"row": 3}])
 
@@ -437,6 +603,33 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(outcome["rows_written"], 2)
         self.assertEqual(writer.audit["rows_written"], 2)
         self.assertEqual(writer.audit["target_table"], "RAW_NSE_BSE_BHAVCOPY")
+
+    def test_process_member_does_not_count_batch_error_as_a_failed_row(self):
+        headers = ",".join(IMPORTER.DATASET_HEADERS["NSE"])
+        rows = [
+            f"SYM{i},EQ,1,2,1,2,2,1,10,20,12-Mar-2026,5,ISIN" for i in range(2)
+        ]
+        archive = make_archive("20260312_NSE.csv", f"{headers}\n" + "\n".join(rows) + "\n")
+
+        class Writer:
+            def __init__(self):
+                self.audit = None
+
+            def persist_batch(self, _batch):
+                raise RuntimeError("DPY-4011: the database or network closed the connection")
+
+            def count_batch(self, _batch_id):
+                return 0
+
+            def record_audit(self, audit):
+                self.audit = audit
+
+        writer = Writer()
+        with archive:
+            outcome = IMPORTER.process_member(archive, "march.zip", "20260312_NSE.csv", writer, 2)
+
+        self.assertEqual(outcome["status"], "PARTIAL")
+        self.assertEqual(outcome["failed_rows"], 2)
 
 
 if __name__ == "__main__":

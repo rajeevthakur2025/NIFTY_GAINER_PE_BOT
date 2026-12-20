@@ -2,12 +2,20 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildPreviousCloseByCandleDate,
+  getMStockCandleRows,
   getMStockPreviousCloseLookupRange
 } from '../src/utils/mstockPreviousClose.ts';
 
 const now = Date.parse('2026-12-16T12:00:00+05:30');
 
 describe('MStock previous close enrichment', () => {
+  it('extracts candle rows from both provider response shapes and ignores malformed payloads', () => {
+    const candle = ['2026-12-15 09:15:00', 110, 112, 109, 111, 1000];
+    assert.deepEqual(getMStockCandleRows({ data: { candles: [candle] } }), [candle]);
+    assert.deepEqual(getMStockCandleRows({ data: [candle] }), [candle]);
+    assert.deepEqual(getMStockCandleRows({ data: { candles: 'invalid' } }), []);
+    assert.deepEqual(getMStockCandleRows(null), []);
+  });
   it('uses the latest earlier daily candle for each candle date, skipping non-trading days', () => {
     const candleRows = [
       ['2026-12-15 09:15:00', 110, 112, 109, 111, 1000],
@@ -58,5 +66,11 @@ describe('MStock previous close enrichment', () => {
       operation: 'historical', exchange: 'NSE', instrumentToken: '3045', interval: 'FIVE_MINUTE',
       fromDate: '2026-12-01', toDate: '2026-12-15'
     }, '2026-12-15'), { fromDate: '2026-10-31', toDate: '2026-12-15' });
+    assert.equal(getMStockPreviousCloseLookupRange({
+      operation: 'quote', exchange: 'NSE', instrumentToken: '3045'
+    }, '2026-12-15'), null);
+    assert.equal(getMStockPreviousCloseLookupRange({
+      operation: 'historical', exchange: 'NSE', instrumentToken: '3045', interval: 'ONE_MINUTE'
+    }, '2026-12-15'), null);
   });
 });

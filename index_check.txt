@@ -1,1 +1,0 @@
-CREATE INDEX idx_instruments_underlying ON instruments(underlying_symbol, expiry_date);

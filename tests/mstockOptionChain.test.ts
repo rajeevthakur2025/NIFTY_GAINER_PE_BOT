@@ -43,6 +43,9 @@ describe('MStock option chain contracts', () => {
       { epoch: expiry, date: '2026-12-31' }
     ]);
     assert.deepEqual(parseMStockOptionChainExpiries(master, '999', now), []);
+    assert.deepEqual(parseMStockOptionChainExpiries({ data: { dctExp: {}, OPTIDX: [['NIFTY', '26000', '8']] } }, '26000', now), []);
+    assert.deepEqual(parseMStockOptionChainExpiries(master, 'not-a-token', now), []);
+    assert.deepEqual(parseMStockOptionChainExpiries(null, '26000', now), []);
   });
 
   it('normalizes provider chain legs, joins quote fields, and selects the nearest strikes around spot', () => {
@@ -91,5 +94,7 @@ describe('MStock option chain contracts', () => {
     assert.equal(rows.length, 1);
     assert.equal(rows[0].call?.token, '1001');
     assert.equal(rows[0].put, null);
+    assert.deepEqual(selectMStockOptionChainRows({ call: 'invalid' }, 26000, 'NIFTY', [], [], '2026-12-31'), []);
+    assert.deepEqual(selectMStockOptionChainRows({ call: [] }, 0, 'NIFTY', [], [], '2026-12-31'), []);
   });
 });

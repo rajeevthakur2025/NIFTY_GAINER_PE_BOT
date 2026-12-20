@@ -52,6 +52,17 @@ describe('MStock data downloader request validation', () => {
     assert.match(String(validateMStockDataDownloadInput({
       operation: 'quote', exchange: 'NSE', instrumentToken: '3045', quoteMode: 'FULL'
     }, latestDate)), /LTP or OHLC/);
+    assert.equal(validateMStockDataDownloadInput({
+      operation: 'quote', exchange: 'NSE', instrumentToken: '3045', quoteMode: 'LTP'
+    }, latestDate), null);
+    assert.equal(validateMStockDataDownloadInput({
+      operation: 'quote', exchange: 'NFO', instrumentToken: '3045', quoteMode: 'OHLC'
+    }, latestDate), null);
+    assert.match(String(validateMStockDataDownloadInput(null, latestDate)), /request is required/);
+    assert.match(String(validateMStockDataDownloadInput({
+      operation: 'historical', exchange: 'NSE', instrumentToken: '3045', interval: 'ONE_MINUTE',
+      fromDate: '2026-02-30', toDate: latestDate
+    }, latestDate)), /valid historical/);
   });
 });
 
@@ -62,6 +73,8 @@ describe('MStock bulk index downloader', () => {
     assert.equal(getMStockRequestPacingIntervalMs('/openapi/typeb/instruments/quote'), 50);
     assert.equal(getMStockRequestPacingIntervalMs('/openapi/typea/instruments/quote/ohlc'), 50);
     assert.equal(getMStockRequestPacingIntervalMs('/openapi/typeb/orders'), 0);
+    assert.equal(getMStockRequestPacingIntervalMs('/openapi/typeb/getoptionchainmaster'), 1000);
+    assert.equal(getMStockRequestPacingIntervalMs(''), 0);
   });
 
   it('paces concurrent requests at least the configured interval apart', async () => {
@@ -78,6 +91,9 @@ describe('MStock bulk index downloader', () => {
     now += 1500;
     await pace();
     assert.deepEqual(waits, [1000, 1000]);
+
+    const immediatePace = createMStockRequestPacer(0, async () => {});
+    await Promise.all([immediatePace(), immediatePace()]);
   });
 
   it('retries rate-limited requests using Retry-After and returns the successful response', async () => {
@@ -144,6 +160,8 @@ describe('MStock bulk index downloader', () => {
   });
 
   it('rejects success responses with zero verified rows or the wrong destination table', () => {
+    const failedResponse = { ok: false, targetTable: 'RAW_MSTOCK_OHLC', rowsWritten: 0, error: 'Import failed.' };
+    assert.equal(normalizeMStockBulkPersistenceResponse(failedResponse, 'RAW_MSTOCK_OHLC'), failedResponse);
     assert.deepEqual(normalizeMStockBulkPersistenceResponse({
       ok: true, targetTable: 'RAW_MSTOCK_OHLC', rowsWritten: 14
     }, 'RAW_MSTOCK_OHLC'), {
@@ -220,6 +238,9 @@ describe('MStock bulk index downloader', () => {
     }, 'ONE_DAY'), ['2026-12-01', 100, 110, 90, 105]);
     const minuteCandle = ['2026-12-01 09:15', 100, 110, 90, 105, 2500];
     assert.equal(normalizeMStockBulkCandleRow(minuteCandle, 'ONE_MINUTE'), minuteCandle);
+    const sparseCandle = { time: '2026-12-01', open: 100, high: 110, low: 90, close: 105 };
+    assert.deepEqual(normalizeMStockBulkCandleRow(sparseCandle, 'ONE_DAY'), ['2026-12-01', 100, 110, 90, 105]);
+    assert.equal(normalizeMStockBulkCandleRow(null, 'ONE_DAY'), null);
   });
 
   it('enforces 120s freshness during market hours and permits today finalized close after 15:32 IST', () => {
@@ -287,5 +308,11 @@ describe('MStock Type B data downloader request builder', () => {
       path: '/openapi/typeb/instruments/quote',
       parameters: { mode: 'OHLC', exchangeTokens: { NSE: ['3045'] } }
     });
+    assert.deepEqual(buildMStockDataDownloadRequest({
+      operation: 'quote', exchange: 'NFO', instrumentToken: '12345', quoteMode: 'LTP'
+    }).parameters, { mode: 'LTP', exchangeTokens: { NFO: ['12345'] } });
+    assert.throws(() => buildMStockDataDownloadRequest({
+      operation: 'quote', exchange: 'NSE', instrumentToken: '3045', quoteMode: 'FULL'
+    }), /Unsupported MStock quote mode/);
   });
 });

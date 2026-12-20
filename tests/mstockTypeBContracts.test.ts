@@ -102,6 +102,8 @@ describe('MStock option expiry rollover, strike normalization & lot-size contrac
     assert.equal(parseMStockExpiryIsoDate('2026-12-31'), '2026-12-31');
     assert.equal(parseMStockExpiryIsoDate('26NOV25'), '2025-11-26');
     assert.equal(parseMStockExpiryIsoDate('20261229'), '2026-12-29');
+    assert.equal(parseMStockExpiryIsoDate('20260230'), null);
+    assert.equal(parseMStockExpiryIsoDate('not-an-expiry'), null);
   });
 
   it('keeps expiry-day contracts valid on expiry date and rolls forward the next day (Tuesday/Thursday shifts)', () => {
@@ -124,5 +126,8 @@ describe('MStock option expiry rollover, strike normalization & lot-size contrac
     assert.equal(normalizeOptionStrike(97000, 971), 970);
     assert.equal(resolveNfoLotSize(sampleRecords, 'INDUSINDBK', '2026-12-30', janPick?.contract), 650);
     assert.equal(resolveNfoLotSize(sampleRecords, 'INDUSINDBK', '2026-12-30'), 650);
+    assert.equal(resolveNfoLotSize([], 'UNKNOWN', '2026-12-30'), null);
+    assert.equal(resolveNfoLotSize(sampleRecords, 'INDUSINDBK', '2026-12-30', sampleRecords[0]), 700);
+    assert.equal(selectNearestAtmPeContract(sampleRecords, 'INDUSINDBK', 0, '2026-12-16'), null);
   });
 });

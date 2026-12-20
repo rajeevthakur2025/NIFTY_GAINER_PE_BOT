@@ -229,7 +229,7 @@ function downloadText(filename: string, content: string, mimeType: string): void
 
 export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDownloaderTabProps) {
   const today = getIstDateString();
-  const [downloadMode, setDownloadMode] = useState<'single' | 'bulk' | 'index' | 'bhavcopy'>('single');
+  const [downloadMode, setDownloadMode] = useState<'single' | 'bulk' | 'index' | 'bhavcopy'>(sessionToken ? 'single' : 'bhavcopy');
   const [operation, setOperation] = useState<MStockDataDownloadOperation>('intraday');
   const [exchange, setExchange] = useState<MStockDataDownloadExchange>('NSE');
   const [instrumentQuery, setInstrumentQuery] = useState('');
@@ -282,14 +282,15 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
   const [bhavcopyJob, setBhavcopyJob] = useState<BhavcopyJobSnapshot | null>(null);
   const [bhavcopyPollError, setBhavcopyPollError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!sessionToken) setDownloadMode('bhavcopy');
+  }, [sessionToken]);
+
   const refreshBhavcopyArchives = async () => {
-    if (!sessionToken) return;
     setBhavcopyListLoading(true);
     setBhavcopyListError(null);
     try {
-      const response = await fetch('/api/mstock/data-downloader/bhavcopy/archives', {
-        headers: { Authorization: `Bearer ${sessionToken}` }
-      });
+      const response = await fetch('/api/mstock/data-downloader/bhavcopy/archives');
       const data = await readJsonApiResponse<{
         ok?: boolean;
         error?: string;
@@ -310,7 +311,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
   };
 
   const runBhavcopyAction = async (apply: boolean) => {
-    if (!sessionToken || selectedBhavcopyMembers.length === 0 || bhavcopyActionLoading) return;
+    if (selectedBhavcopyMembers.length === 0 || bhavcopyActionLoading) return;
     if (apply && !window.confirm(`Persist ${selectedBhavcopyMembers.length} selected CSV member(s) into OCI table RAW_NSE_BSE_BHAVCOPY? The importer will validate every selected member before starting writes.`)) return;
     setBhavcopyActionLoading(true);
     setBhavcopyActionApply(apply);
@@ -319,8 +320,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
       const response = await fetch('/api/mstock/data-downloader/bhavcopy/import', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ members: selectedBhavcopyMembers, apply })
       });
@@ -346,7 +346,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
   };
 
   useEffect(() => {
-    if (!sessionToken || !bhavcopyJobId) return;
+    if (!bhavcopyJobId) return;
     let cancelled = false;
     let timeoutId: number | undefined;
 
@@ -359,9 +359,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
 
     const pollJob = async () => {
       try {
-        const response = await fetch(`/api/mstock/data-downloader/bhavcopy/jobs/${encodeURIComponent(bhavcopyJobId)}`, {
-          headers: { Authorization: `Bearer ${sessionToken}` }
-        });
+        const response = await fetch(`/api/mstock/data-downloader/bhavcopy/jobs/${encodeURIComponent(bhavcopyJobId)}`);
         const data = await readJsonApiResponse<BhavcopyJobSnapshot>(response, 'Bhavcopy job status');
         if (!response.ok || !data?.ok) {
           const error = data?.error || `Job status request failed (HTTP ${response.status}).`;
@@ -418,7 +416,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
       cancelled = true;
       if (timeoutId !== undefined) window.clearTimeout(timeoutId);
     };
-  }, [sessionToken, bhavcopyJobId]);
+  }, [bhavcopyJobId]);
 
   const persistBulkToOci = async (targetBulk: MStockBulkIndexResult | null = bulkResult) => {
     if (!sessionToken || !targetBulk?.stocks) return;
@@ -725,11 +723,11 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
       <div role="note" className="flex gap-2 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs leading-relaxed text-amber-100/80">
         <Shield className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
         <p>{downloadMode === 'bhavcopy'
-          ? 'Bhavcopy Import reads selected CSV members directly from ZIP streams in the server’s data/NSE_BSE_BHAVCOPY folder; files are not extracted to disk. Every selected member is validated before OCI writes, and no MStock request is made.'
+          ? 'Bhavcopy Import reads selected CSV members directly from ZIP streams in the server’s data/NSE_BSE_BHAVCOPY folder; files are not extracted to disk. It does not require an MStock session and is restricted to this machine.'
           : 'Requests go through the authenticated server proxy using your Type B session. Only read-only candle and quote endpoints are available; order, account, and arbitrary URL requests are not. MStock timestamps are provider supplied and are not independently certified by the exchange. No cached or synthetic prices are added to the response.'}</p>
       </div>
 
-      {!sessionToken ? (
+      {!sessionToken && downloadMode !== 'bhavcopy' ? (
         <div role="status" className="rounded-2xl border border-slate-800 bg-slate-900/80 p-8 text-center">
           <p className="text-sm font-semibold text-white">Connect an MStock Type B session to download market data.</p>
           <p className="mt-2 text-xs text-slate-400">The session token stays in application memory and is sent only to this app's server.</p>
@@ -744,36 +742,42 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                 : 'Choose a single-instrument query or download constituent OHLC data for NIFTY50, BANKNIFTY, or SENSEX.'}</p>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-800 bg-slate-950 p-1 md:grid-cols-4">
-              <button
-                type="button"
-                onClick={() => { setDownloadMode('single'); setPersistResult(null); }}
-                className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'single' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-              >
-                Single Instrument
-              </button>
-              <button
-                type="button"
-                onClick={() => { setDownloadMode('bulk'); setPersistResult(null); }}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'bulk' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-              >
-                <Layers className="h-3.5 w-3.5" /> Index Constituents
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDownloadMode('index');
-                  setOperation('historical');
-                  setInterval('ONE_MINUTE');
-                  setExchange('NSE');
-                  setSelectedInstrument(null);
-                  setResult(null);
-                  setPersistResult(null);
-                }}
-                className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'index' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-              >
-                Index Instrument
-              </button>
+            <div className={`grid ${sessionToken ? 'grid-cols-2 md:grid-cols-4' : 'grid-cols-1'} gap-2 rounded-xl border border-slate-800 bg-slate-950 p-1`}>
+              {sessionToken && (
+                <button
+                  type="button"
+                  onClick={() => { setDownloadMode('single'); setPersistResult(null); }}
+                  className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'single' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                >
+                  Single Instrument
+                </button>
+              )}
+              {sessionToken && (
+                <button
+                  type="button"
+                  onClick={() => { setDownloadMode('bulk'); setPersistResult(null); }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'bulk' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                >
+                  <Layers className="h-3.5 w-3.5" /> Index Constituents
+                </button>
+              )}
+              {sessionToken && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDownloadMode('index');
+                    setOperation('historical');
+                    setInterval('ONE_MINUTE');
+                    setExchange('NSE');
+                    setSelectedInstrument(null);
+                    setResult(null);
+                    setPersistResult(null);
+                  }}
+                  className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'index' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                >
+                  Index Instrument
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {

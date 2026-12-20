@@ -99,4 +99,35 @@ describe('Bhavcopy background job registry', () => {
     assert.equal(getBhavcopyMemberProgressLabel({ stage: 'completed', status: 'completed' }, false, 'completed'), 'Validation complete · no OCI writes');
     assert.equal(getBhavcopyMemberProgressLabel({ stage: 'loading', status: 'running' }, true, 'loading'), 'Loading to OCI');
   });
+
+  it('covers progress counters, ignored events, and unreported member completion', () => {
+    const jobs = new BhavcopyJobRegistry();
+    const job = jobs.create('job-9', [member, {
+      ...member,
+      member: '20260103_NSE.csv',
+      tradeDate: '2026-01-03'
+    }], true, 1_000);
+    applyBhavcopyProgressEvent(job, { type: 'bhavcopy_progress', event: 'phase', phase: 'completed' }, 2_000);
+    applyBhavcopyProgressEvent(job, { type: 'bhavcopy_progress', event: 'member', stage: 'failed' }, 3_000);
+    applyBhavcopyProgressEvent(job, {
+      type: 'bhavcopy_progress', event: 'member', ...member, stage: 'loading',
+      rowsParsed: -1, rowsWritten: 3.8, skippedRows: Number.NaN, failedRows: 2,
+      error: 'x'.repeat(2_001)
+    }, 4_000);
+    assert.equal(job.members[0].status, 'running');
+    assert.equal(job.members[0].rowsParsed, undefined);
+    assert.equal(job.members[0].rowsWritten, 3);
+    assert.equal(job.members[0].skippedRows, undefined);
+    assert.equal(job.members[0].failedRows, 2);
+    assert.equal(job.members[0].error?.length, 2_000);
+    assert.equal(getBhavcopyMemberProgressLabel({ stage: 'validated', status: 'blocked' }, true, 'loading'), 'Preflight passed · OCI loading did not start');
+    assert.equal(getBhavcopyMemberProgressLabel({ stage: 'queued', status: 'blocked' }, true, 'failed'), 'Not processed');
+    assert.equal(getBhavcopyMemberProgressLabel({ stage: 'validated', status: 'running' }, true, 'loading'), 'Validated · waiting for OCI load');
+    assert.equal(getBhavcopyMemberProgressLabel({ stage: 'failed', status: 'running' }, true, 'failed'), 'Failed');
+
+    finishBhavcopyJob(job, true, undefined, 5_000);
+    assert.equal(job.members[0].status, 'failed');
+    assert.equal(job.members[0].error?.length, 2_000);
+    assert.match(job.members[1].error || '', /without a completion result/);
+  });
 });

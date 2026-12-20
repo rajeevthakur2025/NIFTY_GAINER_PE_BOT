@@ -41,6 +41,7 @@ import HistoricMatrixTab from './components/HistoricMatrixTab';
 import LivePaperMonitorTab from './components/LivePaperMonitorTab';
 import BreakoutScannerTab from './components/BreakoutScannerTab';
 import MarketDatabaseTab from './components/MarketDatabaseTab';
+import DatabaseStatisticsTab from './components/DatabaseStatisticsTab';
 import MStockDataDownloaderTab from './components/MStockDataDownloaderTab';
 import OptionChainTab from './components/OptionChainTab';
 import ApiTesterTab from './components/ApiTesterTab';
@@ -238,7 +239,7 @@ const historicalGains: Record<string, number> = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'replay' | 'verification' | 'tradeVerification' | 'live' | 'database' | 'downloader' | 'optionChain' | 'apiTester' | 'config' | 'guide'>('runner');
+  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'replay' | 'verification' | 'tradeVerification' | 'live' | 'database' | 'databaseStats' | 'downloader' | 'optionChain' | 'apiTester' | 'config' | 'guide'>('runner');
   const [hasUnresolvedPositions, setHasUnresolvedPositions] = useState(() => localStorage.getItem('mstock_unresolved_positions') === 'true');
 
   useEffect(() => {
@@ -1132,6 +1133,18 @@ export default function App() {
           >
             <Database className="w-4 h-4 text-cyan-400" />
             <span>Market Candle DB</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('databaseStats')}
+            aria-current={activeTab === 'databaseStats' ? 'page' : undefined}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'databaseStats'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <Table className="w-4 h-4 text-cyan-400" />
+            <span>Database Statistics</span>
           </button>
           <button
             onClick={() => setActiveTab('downloader')}
@@ -2330,22 +2343,20 @@ export default function App() {
           )}
 
           {/* Live Monitor Tab */}
-          {activeTab === 'live' && (
-            <div className="max-w-6xl mx-auto">
-              <LivePaperMonitorTab
-                sessionToken={liveSessionToken}
-                onSessionTokenChange={(token, maskedClient) => {
-                  setLiveSessionToken(token);
-                  if (maskedClient) setClientCode(maskedClient);
-                }}
-                onUnresolvedPositionsChange={setHasUnresolvedPositions}
-                waitMinutes={waitMinutes}
-                openingDropThresholdPct={openingDropThresholdPct}
-                selectedRanks={selectedRanks}
-                stockLotSizes={effectiveLotSizes}
-              />
-            </div>
-          )}
+          <div className={activeTab === 'live' ? 'max-w-6xl mx-auto' : 'hidden'}>
+            <LivePaperMonitorTab
+              sessionToken={liveSessionToken}
+              onSessionTokenChange={(token, maskedClient) => {
+                setLiveSessionToken(token);
+                if (maskedClient) setClientCode(maskedClient);
+              }}
+              onUnresolvedPositionsChange={setHasUnresolvedPositions}
+              waitMinutes={waitMinutes}
+              openingDropThresholdPct={openingDropThresholdPct}
+              selectedRanks={selectedRanks}
+              stockLotSizes={effectiveLotSizes}
+            />
+          </div>
 
           {/* Configuration Tab */}
           {activeTab === 'config' && (
@@ -2974,6 +2985,8 @@ export default function App() {
               onGoToConfig={() => setActiveTab('config')}
             />
           )}
+
+          {activeTab === 'databaseStats' && <DatabaseStatisticsTab />}
 
           {activeTab === 'downloader' && (
             <MStockDataDownloaderTab

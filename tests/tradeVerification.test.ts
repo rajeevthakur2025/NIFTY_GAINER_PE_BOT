@@ -45,6 +45,10 @@ describe('trade verification signal audit', () => {
     ];
     assert.equal(getMissingPreviousCloseDate('2026-12-21', fridayCandle), null);
     assert.equal(getMissingPreviousCloseDate('2026-12-21', []), '2026-12-18');
+    assert.equal(getMissingPreviousCloseDate('not-a-date', []), null);
+    assert.equal(getMissingPreviousCloseDate(marketDate, [
+      { date: '2026-12-17', open: 100, high: 99, low: 98, close: 100 }
+    ]), '2026-12-17');
   });
 
   it('does not verify a trade with a stale close when the prior session close is missing', () => {

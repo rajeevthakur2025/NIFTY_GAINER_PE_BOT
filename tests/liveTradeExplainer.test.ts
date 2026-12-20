@@ -81,6 +81,19 @@ describe('Live Monitor trade explainer', () => {
     assert.ok(result.reasons.some(reason => reason.includes('session-open quote alone cannot verify')));
   });
 
+  it('rejects an opening candle stamped for another session date', () => {
+    const result = evaluateLiveTradeDiagnostic(makeDiagnostic({
+      openingCandle: {
+        ...makeDiagnostic().openingCandle!,
+        time: '2026-12-17 09:15:00'
+      }
+    }), [1], 0.2, marketDate, now);
+
+    assert.equal(result.openingDropPct, null);
+    assert.equal(result.openingDropPassed, false);
+    assert.ok(result.reasons.some(reason => reason.includes('date-matched 09:15')));
+  });
+
   it('reports stale and unavailable data as blocked rather than treating it as a rejection by the strategy', () => {
     const stale = evaluateLiveTradeDiagnostic(makeDiagnostic({
       lastCandle: { ...makeDiagnostic().lastCandle!, timestamp: now - 120_001 }

@@ -19,6 +19,15 @@ from typing import Any, Iterator, Sequence
 import oracledb
 
 
+def _is_connection_closed_error(exc: Exception) -> bool:
+    error_code = getattr(exc, "full_code", None)
+    message = str(exc)
+    return any(
+        error_code == code or code in message
+        for code in ("DPY-1001", "DPY-4011")
+    )
+
+
 def _load_dotenv(env_path: Path | None = None) -> None:
     """Load key=value pairs from .env into os.environ without overriding existing vars."""
     target = env_path or (Path(__file__).resolve().parent.parent / ".env")
@@ -96,8 +105,30 @@ class OracleLakehouseDB:
     @contextmanager
     def connection(self) -> Iterator[oracledb.Connection]:
         pool = self.get_pool()
-        with pool.acquire() as conn:
+        conn = pool.acquire()
+        dropped = False
+        try:
             yield conn
+        except Exception as exc:
+            if _is_connection_closed_error(exc):
+                try:
+                    pool.drop(conn)
+                    dropped = True
+                except Exception:
+                    pass
+            raise
+        finally:
+            if not dropped:
+                try:
+                    conn.close()
+                except Exception as exc:
+                    if _is_connection_closed_error(exc):
+                        try:
+                            pool.drop(conn)
+                        except Exception:
+                            pass
+                    else:
+                        raise
 
     def health_check(self) -> bool:
         with self.connection() as conn:

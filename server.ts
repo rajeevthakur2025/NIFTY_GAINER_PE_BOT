@@ -104,6 +104,18 @@ import {
   getMStockPreviousCloseLookupRange
 } from './src/utils/mstockPreviousClose.ts';
 import {
+  getFnoStockSymbolsFromScripMaster,
+  hasFnoOpeningBreak,
+  rankFnoOpeningGapLosers
+} from './src/utils/fnoOpeningBreakStrategy.ts';
+import {
+  prepareFnoOpeningBreakBacktestDay,
+  rankFnoOpeningBreakBacktestUniverse,
+  settleFnoOpeningBreakBacktestTrade,
+  type FnoHistoricalCandle,
+  type FnoHistoricalDailyClose
+} from './src/utils/fnoOpeningBreakBacktest.ts';
+import {
   getOracleLakehouseDb,
   isOracleConfigured,
   OracleLakehouseDb,
@@ -129,6 +141,7 @@ import {
   finishBhavcopyJob,
   type BhavcopyProgressEvent
 } from './src/utils/bhavcopyJobs.ts';
+import { isLoopbackAddress } from './src/utils/localRequest.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -626,12 +639,14 @@ interface LivePeTrade {
   sessionId: string | null;
   tradeDate: string;
   underlyingSymbol: string;
+  strategyType?: 'NIFTY_OPENING_DROP' | 'FNO_OPENING_BREAK';
   rank: number;
   peSymbol: string;
   peToken: string;
   lotSize: number;
   quantity: number;
   openingDropPct: number;
+  openingGapPct?: number | null;
   waitMinutes: number;
   targetProfitPct: number;
   entryStartTime: string;
@@ -656,6 +671,29 @@ interface LivePeTrade {
   isManaging: boolean;
 }
 
+interface FnoOpeningGapScanStock {
+  rank: number;
+  symbol: string;
+  instrumentToken: string;
+  marketDate: string;
+  prevCloseDate: string;
+  prevClose: number;
+  open: number;
+  gapPct: number;
+}
+
+interface FnoOpeningGapScanResponse {
+  ok: true;
+  marketDate: string;
+  dataReceivedAt: string;
+  universeTotal: number;
+  completeUniverse: boolean;
+  omittedCount: number;
+  omitted: string[];
+  ranked: FnoOpeningGapScanStock[];
+  dataNotice: string;
+}
+
 const sessions = new Map<string, MStockSession>();
 let cachedScripMaster: { fetchedAt: number; dateStr: string; records: ScripRecord[] } | null = null;
 const OPTION_CHAIN_MASTER_CACHE_MS = 5 * 60 * 1000;
@@ -664,6 +702,8 @@ const livePeTrades = new Map<string, LivePeTrade>();
 const livePeEntryReservations = new Set<string>();
 const liveRankCache = new Map<string, { expiresAt: number; response: any }>();
 const liveRankInFlight = new Map<string, Promise<{ response: any; validUntil: number }>>();
+const fnoOpeningGapCache = new Map<string, { expiresAt: number; response: FnoOpeningGapScanResponse }>();
+const fnoOpeningGapInFlight = new Map<string, Promise<{ response: FnoOpeningGapScanResponse; validUntil: number }>>();
 const livePeTradeStorePath = path.resolve(__dirname, 'data', 'mstock_live_pe_trades.json');
 
 function getClientCodeHash(clientCode: string): string {
@@ -1407,6 +1447,14 @@ function requireAuthenticatedSession(req: Request, res: Response, next: NextFunc
     return;
   }
   (req as any).mstockSession = session;
+  next();
+}
+
+function requireLocalBhavcopyRequest(req: Request, res: Response, next: NextFunction) {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) {
+    res.status(403).json({ ok: false, error: 'Bhavcopy import endpoints are available only from this machine.' });
+    return;
+  }
   next();
 }
 
@@ -2646,6 +2694,9 @@ async function createServer() {
       return;
     }
 
+    const strategyType = req.body?.strategyType === 'FNO_OPENING_BREAK'
+      ? 'FNO_OPENING_BREAK'
+      : 'NIFTY_OPENING_DROP';
     const symbol = String(req.body?.symbol || '').trim().toUpperCase();
     const rank = Number(req.body?.rank);
     const selectedRanks: number[] = Array.isArray(req.body?.selectedRanks)
@@ -2660,16 +2711,26 @@ async function createServer() {
     const entryStartTime = String(req.body?.entryStartTime || DEFAULT_ENTRY_START);
     const entryEndTime = String(req.body?.entryEndTime || DEFAULT_ENTRY_END);
 
-    if (!NIFTY_50_SYMBOLS.includes(symbol) || !Number.isInteger(rank) || rank < 1 || rank > 4 || !selectedRanks.includes(rank)) {
+    if (strategyType === 'NIFTY_OPENING_DROP' && (
+      !NIFTY_50_SYMBOLS.includes(symbol) || !Number.isInteger(rank) || rank < 1 || rank > 4 || !selectedRanks.includes(rank)
+    )) {
       res.status(400).json({ ok: false, error: 'A Nifty 50 symbol and currently selected rank from #1 to #4 are required.' });
+      return;
+    }
+    if (strategyType === 'FNO_OPENING_BREAK' && (!symbol || rank !== 1)) {
+      res.status(400).json({ ok: false, error: 'The F&O opening-break strategy only accepts the current #1 opening-gap loser.' });
       return;
     }
     if (!requestedPeToken || !Number.isInteger(waitMinutes) || waitMinutes < 5 || waitMinutes > 45) {
       res.status(400).json({ ok: false, error: 'A PE contract token and 5–45 minute wait duration are required.' });
       return;
     }
-    if (!isValidOpeningDropThresholdPct(openingDropThresholdPct)) {
+    if (strategyType === 'NIFTY_OPENING_DROP' && !isValidOpeningDropThresholdPct(openingDropThresholdPct)) {
       res.status(400).json({ ok: false, error: 'Opening-drop threshold must be between 0.01% and 5.00%.' });
+      return;
+    }
+    if (strategyType === 'FNO_OPENING_BREAK' && entryStartTime !== '09:16') {
+      res.status(400).json({ ok: false, error: 'F&O opening-break entries must start after the 09:15 candle closes.' });
       return;
     }
     if (!isValidEntryTimeWindow(entryStartTime, entryEndTime)) {
@@ -2690,22 +2751,30 @@ async function createServer() {
     }
 
     const rankCacheKey = crypto.createHash('sha256').update(session.accessToken).digest('hex');
-    const latestRankSnapshot = liveRankCache.get(rankCacheKey);
+    const latestRankSnapshot = strategyType === 'FNO_OPENING_BREAK'
+      ? fnoOpeningGapCache.get(rankCacheKey)
+      : liveRankCache.get(rankCacheKey);
     const serverRank = latestRankSnapshot?.response?.ranked?.find((item: any) => item.symbol === symbol);
+    const validFnoSnapshot = strategyType !== 'FNO_OPENING_BREAK' || Boolean(
+      latestRankSnapshot?.response?.completeUniverse &&
+      latestRankSnapshot.response.ranked?.[0]?.symbol === symbol &&
+      serverRank?.gapPct < 0
+    );
     if (
       !latestRankSnapshot ||
       latestRankSnapshot.expiresAt <= Date.now() ||
       latestRankSnapshot.response.marketDate !== clock.date ||
       !serverRank ||
       serverRank.rank !== rank ||
-      serverRank.instrumentToken === ''
+      !serverRank.instrumentToken ||
+      !validFnoSnapshot
     ) {
       res.status(409).json({ ok: false, error: 'Live order blocked: a fresh server-verified ranking for this symbol is unavailable or no longer matches.' });
       return;
     }
 
     const clientCodeHash = getClientCodeHash(session.clientCode);
-    const id = `LIVE_PE_${clock.date}_${symbol}_${clientCodeHash.slice(0, 12)}`;
+    const id = `${strategyType === 'FNO_OPENING_BREAK' ? 'LIVE_FNO_PE' : 'LIVE_PE'}_${clock.date}_${symbol}_${clientCodeHash.slice(0, 12)}`;
     const existingTrade = livePeTrades.get(id);
     if (existingTrade) {
       existingTrade.sessionId = session.sessionId;
@@ -2746,7 +2815,7 @@ async function createServer() {
       const cachedOpening = niftyScanOpeningCandleCache.get(`${clock.date}:${spotInstrument.token}`);
       const openingSpotCandle =
         fullSpot.candles.find(candle => candle.time === '09:15:00') ||
-        (cachedOpening && cachedOpening.time.slice(11, 16) === '09:15'
+        (strategyType === 'NIFTY_OPENING_DROP' && cachedOpening && cachedOpening.time.slice(11, 16) === '09:15'
           ? { ...cachedOpening, time: '09:15:00' }
           : null);
       if (!openingSpotCandle) {
@@ -2756,12 +2825,30 @@ async function createServer() {
       const spotOpen = openingSpotCandle.open;
       const spotLow = openingSpotCandle.low;
       const spotPrice = fullSpot.lastCandle.close;
-      if (!isQualifyingOpeningDrop(spotOpen, spotLow, openingDropThresholdPct)) {
+      if (strategyType === 'FNO_OPENING_BREAK' && Math.abs(spotOpen - Number(serverRank.open)) > Math.max(0.05, spotOpen * 0.0001)) {
+        res.status(409).json({ ok: false, error: 'Live order blocked: the verified 09:15 candle open does not match the cached F&O opening-gap ranking. Refresh the scan before retrying.' });
+        return;
+      }
+      const fnoBreakPassed = strategyType === 'FNO_OPENING_BREAK' && hasFnoOpeningBreak(
+        spotOpen,
+        fullSpot.candles.map(candle => ({
+          time: `${clock.date} ${candle.time}`,
+          timestamp: candle.timestamp,
+          close: candle.close
+        })),
+        clock.date,
+        Date.now()
+      );
+      if (strategyType === 'NIFTY_OPENING_DROP' && !isQualifyingOpeningDrop(spotOpen, spotLow, openingDropThresholdPct)) {
         res.status(409).json({
           ok: false,
           error: `Server-verified opening drop is below ${openingDropThresholdPct.toFixed(2)}%; no live order was submitted.`,
           openingDropPct: getOpeningDropPct(spotOpen, spotLow)
         });
+        return;
+      }
+      if (strategyType === 'FNO_OPENING_BREAK' && !fnoBreakPassed) {
+        res.status(409).json({ ok: false, error: 'Live order blocked: no completed post-open one-minute candle has closed below the verified 09:15 opening price.' });
         return;
       }
 
@@ -2792,12 +2879,14 @@ async function createServer() {
         sessionId: session.sessionId,
         tradeDate: clock.date,
         underlyingSymbol: symbol,
+        strategyType,
         rank,
         peSymbol: expectedContract.symbol,
         peToken: expectedContract.token,
         lotSize,
         quantity: lotSize,
-        openingDropPct: getOpeningDropPct(spotOpen, spotLow),
+        openingDropPct: strategyType === 'NIFTY_OPENING_DROP' ? getOpeningDropPct(spotOpen, spotLow) : 0,
+        openingGapPct: strategyType === 'FNO_OPENING_BREAK' ? Number(serverRank.gapPct) : null,
         waitMinutes,
         targetProfitPct: LIVE_PE_PROFIT_TARGET_PCT,
         entryStartTime,
@@ -3566,6 +3655,342 @@ async function createServer() {
       res.status(502).json({ ok: false, error: `Date-verified Nifty 50 scan unavailable: ${err?.message || 'MStock candles failed validation.'}` });
     } finally {
       if (liveRankInFlight.get(cacheKey) === scanPromise) liveRankInFlight.delete(cacheKey);
+    }
+  });
+
+  app.get('/api/mstock/fno-opening-gap-scan', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    const session: MStockSession = (req as any).mstockSession;
+    if (session.apiType !== 'typeb' || !session.accessToken) {
+      res.status(503).json({ ok: false, error: 'The F&O opening-gap scan requires an authenticated MStock Type B session.' });
+      return;
+    }
+
+    const clock = getIstClock();
+    if (clock.time < '09:16') {
+      res.status(409).json({ ok: false, error: 'The F&O opening-gap scan is available after the 09:15 IST opening candle has completed.' });
+      return;
+    }
+    const weekday = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', weekday: 'short' }).format(new Date());
+    if (weekday === 'Sat' || weekday === 'Sun') {
+      res.status(409).json({ ok: false, error: 'The F&O opening-gap scan is unavailable on weekends; wait for an NSE trading session.' });
+      return;
+    }
+
+    const cacheKey = crypto.createHash('sha256').update(session.accessToken).digest('hex');
+    const cached = fnoOpeningGapCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() && cached.response.marketDate === clock.date) {
+      res.json(cached.response);
+      return;
+    }
+
+    let scanPromise = fnoOpeningGapInFlight.get(cacheKey);
+    if (!scanPromise) {
+      scanPromise = (async () => {
+        const marketDate = getIstDateString();
+        const scrip = await getOrFetchScripMaster(session);
+        const nseEquities = scrip.filter(record =>
+          record.exchange === 'NSE' && record.instrumentType.toUpperCase() === 'EQ' && Boolean(record.token)
+        );
+        const universeSymbols = getFnoStockSymbolsFromScripMaster(nseEquities, scrip, marketDate);
+        if (universeSymbols.length === 0) {
+          throw new Error('No active NSE stock PE contracts were found in the current MStock ScripMaster.');
+        }
+
+        const mapped = universeSymbols.flatMap(symbol => {
+          const instrument = findNseEquityScripRecord(scrip, symbol);
+          return instrument?.token ? [{ symbol, token: instrument.token }] : [];
+        });
+        const omitted: string[] = universeSymbols
+          .filter(symbol => !mapped.some(item => item.symbol === symbol))
+          .map(symbol => `${symbol}: NSE equity instrument token was not found in the current MStock ScripMaster.`);
+        const quoteByToken = new Map<string, { open: number }>();
+
+        for (let index = 0; index < mapped.length; index += 25) {
+          const tokenChunk = mapped.slice(index, index + 25);
+          const quoteResponse = await callMStockTypeBApi(
+            session,
+            buildMStockTypeBQuoteRequest('OHLC', 'NSE', tokenChunk.map(item => item.token))
+          ).catch(() => null);
+          const fetched = quoteResponse?.ok && isMStockSuccess(quoteResponse.data)
+            ? quoteResponse.data?.data?.fetched
+            : null;
+          if (!Array.isArray(fetched)) continue;
+          for (const quote of fetched) {
+            const token = String(quote?.symbolToken ?? quote?.symboltoken ?? quote?.token ?? '').trim();
+            const open = Number(quote?.open ?? quote?.ohlc?.open ?? 0);
+            if (token && Number.isFinite(open) && open > 0) quoteByToken.set(token, { open });
+          }
+        }
+
+        const previousDate = new Date(Date.parse(`${marketDate}T00:00:00Z`));
+        previousDate.setUTCDate(previousDate.getUTCDate() - 10);
+        const fromDate = previousDate.toISOString().slice(0, 10);
+        const validRows: Array<{ symbol: string; token: string; open: number; prevClose: number; prevCloseDate: string }> = [];
+
+        for (let index = 0; index < mapped.length; index += 5) {
+          const batch = mapped.slice(index, index + 5);
+          const results = await Promise.all(batch.map(async ({ symbol, token }) => {
+            const quote = quoteByToken.get(token);
+            if (!quote) return { symbol, error: 'MStock did not return a valid session OHLC open quote.' };
+
+            const prevCacheKey = `${marketDate}:${token}`;
+            let previousClose = niftyScanPrevCloseCache.get(prevCacheKey) || null;
+            if (!previousClose) {
+              const dailyResponse = await callMStockTypeBApi(
+                session,
+                buildMStockTypeBHistoricalRequest('NSE', token, 'ONE_DAY', fromDate, marketDate)
+              ).catch(() => null);
+              const dailyFailure = getMStockProviderFailure(dailyResponse, 'MStock previous-close history');
+              const dailyRows = dailyResponse ? getMStockScanCandleRows(dailyResponse) : null;
+              if (dailyFailure || !dailyRows?.length) {
+                return { symbol, error: dailyFailure || 'MStock previous-close history returned no candle rows.' };
+              }
+              const previousCloses = dailyRows.flatMap((row: any) => {
+                if (!Array.isArray(row)) return [];
+                const date = getMStockCandleIstDate(row[0]);
+                const close = Number(row[4]);
+                return date && date < marketDate && Number.isFinite(close) && close > 0 ? [{ date, close }] : [];
+              }).sort((a: any, b: any) => a.date.localeCompare(b.date));
+              previousClose = previousCloses[previousCloses.length - 1] || null;
+              if (!previousClose) return { symbol, error: 'Date-stamped previous-session close unavailable.' };
+              niftyScanPrevCloseCache.set(prevCacheKey, previousClose);
+            }
+            return { symbol, data: { symbol, token, open: quote.open, prevClose: previousClose.close, prevCloseDate: previousClose.date } };
+          }));
+
+          for (const result of results) {
+            if ('data' in result && result.data) validRows.push(result.data);
+            else omitted.push(`${result.symbol}: ${'error' in result ? result.error : 'MStock data unavailable.'}`);
+          }
+        }
+
+        const ranked = rankFnoOpeningGapLosers(validRows).map(item => {
+          const source = validRows.find(row => row.symbol === item.symbol)!;
+          return {
+            ...item,
+            instrumentToken: source.token,
+            marketDate,
+            prevCloseDate: source.prevCloseDate
+          };
+        });
+        const completeUniverse = omitted.length === 0 && validRows.length === universeSymbols.length;
+        const response: FnoOpeningGapScanResponse = {
+          ok: true,
+          marketDate,
+          dataReceivedAt: new Date().toISOString(),
+          universeTotal: universeSymbols.length,
+          completeUniverse,
+          omittedCount: omitted.length,
+          omitted,
+          ranked,
+          dataNotice: completeUniverse
+            ? `Ranked ${universeSymbols.length} active NSE F&O stocks by their opening gap from the previous dated daily close. Only negative gaps are listed; rank #1 is the most negative. MStock OHLC quotes supply session open; the selected stock's exact 09:15 candle and completed break candle are rechecked before entry.`
+            : `Only ${validRows.length} of ${universeSymbols.length} active NSE F&O stocks had valid open and previous-close data. The list is incomplete and all automatic entries are blocked until the full universe is verified.`
+        };
+        const sessionEndMs = getIstWindowEndMs(marketDate, '15:30');
+        const validUntil = completeUniverse ? sessionEndMs : Date.now() + 30_000;
+        return { response, validUntil };
+      })();
+      fnoOpeningGapInFlight.set(cacheKey, scanPromise);
+    }
+
+    try {
+      const { response, validUntil } = await scanPromise;
+      if (validUntil > Date.now()) fnoOpeningGapCache.set(cacheKey, { response, expiresAt: validUntil });
+      res.json(response);
+    } catch (error: any) {
+      res.status(502).json({ ok: false, error: `F&O opening-gap scan failed: ${error?.message || 'MStock data unavailable.'}` });
+    } finally {
+      if (fnoOpeningGapInFlight.get(cacheKey) === scanPromise) fnoOpeningGapInFlight.delete(cacheKey);
+    }
+  });
+
+  app.post('/api/mstock/fno-opening-break-backtest', requireAuthenticatedSession, async (req: Request, res: Response) => {
+    const session: MStockSession = (req as any).mstockSession;
+    if (session.apiType !== 'typeb' || !session.accessToken) {
+      res.status(503).json({ ok: false, error: 'The F&O opening-break backtest requires an authenticated MStock Type B session.' });
+      return;
+    }
+    if (!isOracleConfigured()) {
+      res.status(503).json({ ok: false, error: 'OCI Autonomous Database is required. The backtest reads archived ScripMaster snapshots and persisted historical candles from OCI raw tables.' });
+      return;
+    }
+
+    const startDate = String(req.body?.startDate || '').trim();
+    const endDate = String(req.body?.endDate || '').trim();
+    const hardExitTime = String(req.body?.hardExitTime || '15:30').trim();
+    const holdMinutes = Number(req.body?.holdMinutes);
+    const isValidIsoDate = (date: string): boolean => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+      const timestamp = Date.parse(`${date}T00:00:00Z`);
+      return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === date;
+    };
+    const startMs = isValidIsoDate(startDate) ? Date.parse(`${startDate}T00:00:00Z`) : NaN;
+    const endMs = isValidIsoDate(endDate) ? Date.parse(`${endDate}T00:00:00Z`) : NaN;
+    const dayCount = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.floor((endMs - startMs) / 86_400_000) + 1 : 0;
+    const latestAllowedDate = getIstDateString();
+    if (!dayCount || startMs > endMs || dayCount > 31 || endDate >= latestAllowedDate) {
+      res.status(400).json({ ok: false, error: `Enter a valid historical date range on or before ${new Date(Date.parse(`${latestAllowedDate}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10)} (maximum 31 calendar days).` });
+      return;
+    }
+    if (!Number.isInteger(holdMinutes) || holdMinutes < 5 || holdMinutes > 45 ||
+        !/^\d{2}:\d{2}$/.test(hardExitTime) || hardExitTime < '09:17' || hardExitTime > '15:30') {
+      res.status(400).json({ ok: false, error: 'Use a maximum hold of 5–45 minutes and a hard-exit time from 09:17 to 15:30 IST.' });
+      return;
+    }
+
+    const marketDates: string[] = [];
+    for (let timestamp = startMs; timestamp <= endMs; timestamp += 86_400_000) {
+      const date = new Date(timestamp);
+      if (date.getUTCDay() !== 0 && date.getUTCDay() !== 6) marketDates.push(date.toISOString().slice(0, 10));
+    }
+    if (marketDates.length === 0) {
+      res.status(400).json({ ok: false, error: 'The selected range contains no weekdays.' });
+      return;
+    }
+
+    try {
+      const oracleDb = getOracleLakehouseDb();
+      const days: Array<{ date: string; status: 'TRADE' | 'NO_CANDIDATE' | 'NO_SIGNAL' | 'UNTESTABLE'; reason: string; omittedSymbols?: string[]; symbol?: string }> = [];
+      const trades = [];
+      const toHistoricalCandle = (row: any): FnoHistoricalCandle => ({
+        time: String(row.candle_ts_ist || ''),
+        open: Number(row.open_price),
+        high: Number(row.high_price),
+        low: Number(row.low_price),
+        close: Number(row.close_price)
+      });
+
+      for (const marketDate of marketDates) {
+        const snapshotRows = await oracleDb.queryRawFnoScripMasterSnapshot(marketDate);
+        const instruments = snapshotRows.map(row => ({
+          token: String(row.token || ''),
+          symbol: String(row.symbol || ''),
+          name: String(row.name || ''),
+          expiry: String(row.expiry || ''),
+          strike: Number(row.strike || 0),
+          lotSize: Number(row.lotSize || 0),
+          instrumentType: String(row.instrumentType || ''),
+          exchange: String(row.exchange || '')
+        }));
+        if (instruments.length === 0) {
+          days.push({ date: marketDate, status: 'UNTESTABLE', reason: 'No archived MStock F&O ScripMaster snapshot exists for this date.' });
+          continue;
+        }
+
+        const equities = instruments.filter(record => record.exchange.toUpperCase() === 'NSE' && record.instrumentType.toUpperCase() === 'EQ');
+        const universeSymbols = getFnoStockSymbolsFromScripMaster(equities, instruments, marketDate);
+        const equityBySymbol = new Map<string, typeof equities[number]>();
+        for (const record of equities) {
+          const symbol = String(record.name || record.symbol).trim().toUpperCase().replace(/-EQ$/, '');
+          if (symbol && !equityBySymbol.has(symbol)) equityBySymbol.set(symbol, record);
+        }
+        const equityTokens = universeSymbols.flatMap(symbol => {
+          const token = equityBySymbol.get(symbol)?.token;
+          return token ? [token] : [];
+        });
+        if (equityTokens.length === 0) {
+          days.push({ date: marketDate, status: 'UNTESTABLE', reason: 'No NSE equity tokens matched the archived F&O option universe.' });
+          continue;
+        }
+
+        const previousDate = new Date(Date.parse(`${marketDate}T00:00:00Z`));
+        previousDate.setUTCDate(previousDate.getUTCDate() - 10);
+        const priorDate = new Date(Date.parse(`${marketDate}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+        const [dailyRows, openingRows] = await Promise.all([
+          oracleDb.queryRawOhlcForTokens({
+            exchange: 'NSE', tokens: equityTokens, startDate: previousDate.toISOString().slice(0, 10), endDate: priorDate
+          }),
+          oracleDb.queryRawCandlesForTokens({
+            exchange: 'NSE', tokens: equityTokens, startDate: marketDate, endDate: marketDate, timeframe: '1M', timeOfDay: '09:15'
+          })
+        ]);
+        const dailyClosesByToken: Record<string, FnoHistoricalDailyClose[]> = {};
+        for (const row of dailyRows) {
+          const token = String(row.symbol_token || '');
+          if (!token) continue;
+          (dailyClosesByToken[token] ||= []).push({ date: String(row.trade_date || '').slice(0, 10), close: Number(row.close_price) });
+        }
+        const openingCandlesByToken: Record<string, FnoHistoricalCandle[]> = {};
+        for (const row of openingRows) {
+          const token = String(row.symbol_token || '');
+          if (!token) continue;
+          (openingCandlesByToken[token] ||= []).push(toHistoricalCandle(row));
+        }
+        const ranking = rankFnoOpeningBreakBacktestUniverse({ marketDate, instruments, dailyClosesByToken, openingCandlesByToken });
+        if (ranking.status === 'UNTESTABLE') {
+          days.push({ date: marketDate, status: 'UNTESTABLE', reason: ranking.reason, omittedSymbols: ranking.omittedSymbols });
+          continue;
+        }
+        if (ranking.status === 'NO_CANDIDATE') {
+          days.push({ date: marketDate, status: 'NO_CANDIDATE', reason: ranking.reason });
+          continue;
+        }
+
+        const spotRows = await oracleDb.queryRawCandlesForTokens({
+          exchange: 'NSE', tokens: [ranking.topLoser.instrumentToken], startDate: marketDate, endDate: marketDate, timeframe: '1M'
+        });
+        const spotCandlesByToken = { [ranking.topLoser.instrumentToken]: spotRows.map(toHistoricalCandle) };
+        const prepared = prepareFnoOpeningBreakBacktestDay({
+          marketDate, instruments, dailyClosesByToken, openingCandlesByToken, spotCandlesByToken, hardExitTime
+        });
+        if (prepared.status === 'UNTESTABLE') {
+          days.push({ date: marketDate, status: 'UNTESTABLE', reason: prepared.reason, omittedSymbols: prepared.omittedSymbols });
+          continue;
+        }
+        if (prepared.status === 'NO_CANDIDATE' || prepared.status === 'NO_SIGNAL') {
+          days.push({ date: marketDate, status: prepared.status, reason: prepared.reason, symbol: prepared.status === 'NO_SIGNAL' ? prepared.symbol : undefined });
+          continue;
+        }
+
+        const optionRows = await oracleDb.queryRawCandlesForTokens({
+          exchange: 'NFO', tokens: [prepared.signal.contract.token], startDate: marketDate, endDate: marketDate, timeframe: '1M'
+        });
+        const settlement = settleFnoOpeningBreakBacktestTrade({
+          signal: prepared.signal,
+          optionCandles: optionRows.map(toHistoricalCandle),
+          holdMinutes,
+          hardExitTime
+        });
+        if (settlement.status === 'TRADE') {
+          trades.push(settlement.trade);
+          days.push({ date: marketDate, status: 'TRADE', reason: `${settlement.trade.exitReason === 'PROFIT_TARGET' ? '10% PE premium target reached' : 'Configured time limit reached'}; gross one-lot P&L excludes fees and slippage.`, symbol: settlement.trade.symbol });
+        } else {
+          days.push({ date: marketDate, status: 'UNTESTABLE', reason: settlement.reason, omittedSymbols: [prepared.signal.symbol] });
+        }
+      }
+
+      const winningTrades = trades.filter((trade: any) => trade.pnl > 0);
+      const losingTrades = trades.filter((trade: any) => trade.pnl < 0);
+      const grossProfit = winningTrades.reduce((sum: number, trade: any) => sum + trade.pnl, 0);
+      const grossLoss = Math.abs(losingTrades.reduce((sum: number, trade: any) => sum + trade.pnl, 0));
+      const totalPnl = trades.reduce((sum: number, trade: any) => sum + trade.pnl, 0);
+      const summary = {
+        sessionsRequested: marketDates.length,
+        testedSessions: days.filter(day => day.status !== 'UNTESTABLE').length,
+        untestableSessions: days.filter(day => day.status === 'UNTESTABLE').length,
+        trades: trades.length,
+        wins: winningTrades.length,
+        losses: losingTrades.length,
+        winRatePct: trades.length ? Math.round((winningTrades.length / trades.length) * 10_000) / 100 : 0,
+        totalPnl: Math.round(totalPnl * 100) / 100,
+        averageReturnPct: trades.length ? Math.round((trades.reduce((sum: number, trade: any) => sum + trade.returnPct, 0) / trades.length) * 100) / 100 : 0,
+        profitFactor: grossLoss > 0 ? Math.round((grossProfit / grossLoss) * 100) / 100 : null
+      };
+      appLogger.log('MSTOCK_DATA', 'FNO_OPENING_BREAK_BACKTEST', { startDate, endDate, hardExitTime, holdMinutes, summary });
+      res.json({
+        ok: true,
+        startDate,
+        endDate,
+        settings: { holdMinutes, hardExitTime, targetProfitPct: 10 },
+        summary,
+        trades,
+        days,
+        dataNotice: 'Historical replay uses date-stamped archived ScripMaster snapshots and persisted NSE/NFO candles only. Missing or incomplete data is marked untestable; no current-contract substitution or stale-price fallback is used. Results are gross, one-lot estimates excluding brokerage, taxes, spread, slippage, and market impact.'
+      });
+    } catch (error: any) {
+      appLogger.log('MSTOCK_DATA', 'FNO_OPENING_BREAK_BACKTEST_FAILED', { startDate, endDate, error: error?.message || String(error) }, 'ERROR');
+      res.status(500).json({ ok: false, error: `F&O opening-break backtest failed: ${error?.message || 'Archived market data could not be read.'}` });
     }
   });
 
@@ -4742,7 +5167,7 @@ async function createServer() {
     }
   });
 
-  app.get('/api/mstock/data-downloader/bhavcopy/archives', requireAuthenticatedSession, async (_req: Request, res: Response) => {
+  app.get('/api/mstock/data-downloader/bhavcopy/archives', requireLocalBhavcopyRequest, async (_req: Request, res: Response) => {
     try {
       const directoryFound = fs.existsSync(BHAVCOPY_DATA_DIR) && fs.statSync(BHAVCOPY_DATA_DIR).isDirectory();
       const archiveFiles = directoryFound
@@ -4780,7 +5205,7 @@ async function createServer() {
     }
   });
 
-  app.post('/api/mstock/data-downloader/bhavcopy/import', requireAuthenticatedSession, async (req: Request, res: Response) => {
+  app.post('/api/mstock/data-downloader/bhavcopy/import', requireLocalBhavcopyRequest, async (req: Request, res: Response) => {
     let requestedMembers: BhavcopyMemberSelection[];
     let archives: string[];
     try {
@@ -4869,7 +5294,7 @@ async function createServer() {
     }
   });
 
-  app.get('/api/mstock/data-downloader/bhavcopy/jobs/:jobId', requireAuthenticatedSession, (req: Request, res: Response) => {
+  app.get('/api/mstock/data-downloader/bhavcopy/jobs/:jobId', requireLocalBhavcopyRequest, (req: Request, res: Response) => {
     const jobId = typeof req.params.jobId === 'string' ? req.params.jobId : '';
     const job = bhavcopyJobRegistry.get(jobId);
     if (!job) {
@@ -6683,7 +7108,14 @@ async function createServer() {
         configured: false,
         connected: false,
         rawTablesReady: false,
-        tables: Object.fromEntries(OCI_RAW_TABLES.map(t => [t, { exists: false, rows: 0 }])),
+        tables: Object.fromEntries(OCI_RAW_TABLES.map(t => [t, {
+          exists: false,
+          rows: 0,
+          availableDays: 0,
+          minDate: null,
+          maxDate: null,
+          monthlyCoverage: []
+        }])),
         dateRange: { minDate: null, maxDate: null },
         recentRuns: [],
         error: 'OCI credentials not configured in .env (ORACLE_DB_USER, ORACLE_DB_PASSWORD, ORACLE_DB_DSN).'
@@ -6701,7 +7133,14 @@ async function createServer() {
         configured: true,
         connected: false,
         rawTablesReady: false,
-        tables: Object.fromEntries(OCI_RAW_TABLES.map(t => [t, { exists: false, rows: 0 }])),
+        tables: Object.fromEntries(OCI_RAW_TABLES.map(t => [t, {
+          exists: false,
+          rows: 0,
+          availableDays: 0,
+          minDate: null,
+          maxDate: null,
+          monthlyCoverage: []
+        }])),
         dateRange: { minDate: null, maxDate: null },
         recentRuns: [],
         error: err?.message || 'Could not query OCI raw table stats.'

@@ -867,14 +867,48 @@ export class OracleLakehouseDb {
     configured: boolean;
     connected: boolean;
     rawTablesReady: boolean;
-    tables: Record<string, { exists: boolean; rows: number; schemaCompatible?: boolean; schemaError?: string }>;
+    tables: Record<string, {
+      exists: boolean;
+      rows: number;
+      availableDays: number;
+      minDate: string | null;
+      maxDate: string | null;
+      monthlyCoverage: Array<{ month: string; availableDays: number }>;
+      schemaCompatible?: boolean;
+      schemaError?: string;
+    }>;
     dateRange: { minDate: string | null; maxDate: string | null };
     recentRuns: any[];
     error?: string;
   }> {
-    const tables: Record<string, { exists: boolean; rows: number; schemaCompatible?: boolean; schemaError?: string }> = {};
+    const tables: Record<string, {
+      exists: boolean;
+      rows: number;
+      availableDays: number;
+      minDate: string | null;
+      maxDate: string | null;
+      monthlyCoverage: Array<{ month: string; availableDays: number }>;
+      schemaCompatible?: boolean;
+      schemaError?: string;
+    }> = {};
+    const dateExpressions: Record<OciRawTableName, string> = {
+      RAW_MSTOCK_CANDLES: 'trade_date',
+      RAW_MSTOCK_OHLC: 'trade_date',
+      RAW_MSTOCK_SCRIP_MASTER: 'snapshot_date',
+      RAW_MSTOCK_QUOTES: 'SUBSTR(quote_ts_ist, 1, 10)',
+      RAW_NSE_BSE_BHAVCOPY: "TO_CHAR(TRUNC(trade_date), 'YYYY-MM-DD')",
+      RAW_INGESTION_RUNS: 'trade_date'
+    };
+    const monthExpressions: Record<OciRawTableName, string> = {
+      RAW_MSTOCK_CANDLES: "TO_CHAR(TRUNC(trade_date, 'MM'), 'YYYY-MM')",
+      RAW_MSTOCK_OHLC: "TO_CHAR(TRUNC(trade_date, 'MM'), 'YYYY-MM')",
+      RAW_MSTOCK_SCRIP_MASTER: "TO_CHAR(TRUNC(snapshot_date, 'MM'), 'YYYY-MM')",
+      RAW_MSTOCK_QUOTES: 'SUBSTR(quote_ts_ist, 1, 7)',
+      RAW_NSE_BSE_BHAVCOPY: "TO_CHAR(TRUNC(trade_date, 'MM'), 'YYYY-MM')",
+      RAW_INGESTION_RUNS: "TO_CHAR(TRUNC(trade_date, 'MM'), 'YYYY-MM')"
+    };
     for (const tbl of OCI_RAW_TABLES) {
-      tables[tbl] = { exists: false, rows: 0 };
+      tables[tbl] = { exists: false, rows: 0, availableDays: 0, minDate: null, maxDate: null, monthlyCoverage: [] };
     }
 
     return this.withConnection(async conn => {
@@ -888,9 +922,38 @@ export class OracleLakehouseDb {
       for (const tbl of OCI_RAW_TABLES) {
         if (existingSet.has(tbl)) {
           tables[tbl].exists = true;
-          const cntRes = await conn.execute(`SELECT COUNT(*) AS CNT FROM ${tbl}`);
-          const cntRow = cntRes?.rows?.[0] || {};
-          tables[tbl].rows = Number(cntRow.CNT ?? cntRow.cnt ?? 0);
+          const dateExpression = dateExpressions[tbl];
+          const statsRes = await conn.execute(
+            `SELECT ${monthExpressions[tbl]} AS MONTH_KEY,
+                    COUNT(*) AS ROW_COUNT,
+                    COUNT(DISTINCT ${dateExpression}) AS AVAILABLE_DAYS,
+                    MIN(${dateExpression}) AS MIN_D,
+                    MAX(${dateExpression}) AS MAX_D
+             FROM ${tbl}
+             GROUP BY ${monthExpressions[tbl]}
+             ORDER BY MONTH_KEY`
+          );
+          const monthlyRows = statsRes?.rows || [];
+          const formatDate = (value: any): string | null => {
+            if (value === null || value === undefined || value === '') return null;
+            return value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
+          };
+          tables[tbl].rows = monthlyRows.reduce((total: number, row: any) =>
+            total + Number(row.ROW_COUNT ?? row.row_count ?? 0), 0);
+          tables[tbl].availableDays = monthlyRows.reduce((total: number, row: any) =>
+            total + Number(row.AVAILABLE_DAYS ?? row.available_days ?? 0), 0);
+          const dates = monthlyRows.flatMap((row: any) => [
+            formatDate(row.MIN_D ?? row.min_d),
+            formatDate(row.MAX_D ?? row.max_d)
+          ]).filter((value: string | null): value is string => value !== null).sort();
+          tables[tbl].minDate = dates[0] || null;
+          tables[tbl].maxDate = dates[dates.length - 1] || null;
+          tables[tbl].monthlyCoverage = monthlyRows
+            .map((row: any) => ({
+              month: String(row.MONTH_KEY ?? row.month_key ?? '').slice(0, 7),
+              availableDays: Number(row.AVAILABLE_DAYS ?? row.available_days ?? 0)
+            }))
+            .filter((entry: { month: string }) => /^\d{4}-\d{2}$/.test(entry.month));
         }
       }
 
@@ -934,17 +997,6 @@ export class OracleLakehouseDb {
         }
       }
 
-      let minDate: string | null = null;
-      let maxDate: string | null = null;
-      if (tables.RAW_MSTOCK_CANDLES.exists) {
-        const rangeRes = await conn.execute(
-          `SELECT MIN(trade_date) AS MIN_D, MAX(trade_date) AS MAX_D FROM RAW_MSTOCK_CANDLES`
-        );
-        const rr = rangeRes?.rows?.[0] || {};
-        minDate = rr.MIN_D ?? rr.min_d ?? null;
-        maxDate = rr.MAX_D ?? rr.max_d ?? null;
-      }
-
       let recentRuns: any[] = [];
       if (tables.RAW_INGESTION_RUNS.exists) {
         const runsRes = await conn.execute(
@@ -974,7 +1026,10 @@ export class OracleLakehouseDb {
         connected: true,
         rawTablesReady,
         tables,
-        dateRange: { minDate, maxDate },
+        dateRange: {
+          minDate: tables.RAW_MSTOCK_CANDLES.minDate,
+          maxDate: tables.RAW_MSTOCK_CANDLES.maxDate
+        },
         recentRuns
       };
     });
@@ -1498,6 +1553,120 @@ export class OracleLakehouseDb {
       strike_price: r.STRIKE_PRICE ?? r.strike_price,
       lot_size: Number(r.LOT_SIZE ?? r.lot_size ?? 1),
       ingested_at_utc: r.INGESTED_AT_UTC ?? r.ingested_at_utc
+    }));
+  }
+
+  async queryRawFnoScripMasterSnapshot(snapshotDate: string): Promise<any[]> {
+    const rows = await this.query<Record<string, any>>(
+      `SELECT snapshot_date, exchange_code, symbol_token, trading_symbol, instrument_name,
+              instrument_type, expiry_date, strike_price, lot_size
+       FROM RAW_MSTOCK_SCRIP_MASTER
+       WHERE snapshot_date = :snapshotDate
+         AND broker_source = 'MSTOCK'
+         AND ((UPPER(exchange_code) = 'NSE' AND UPPER(instrument_type) = 'EQ')
+           OR (UPPER(exchange_code) = 'NFO' AND UPPER(instrument_type) = 'OPTSTK'))`,
+      { snapshotDate }
+    );
+    return rows.map(r => ({
+      snapshot_date: r.SNAPSHOT_DATE ?? r.snapshot_date,
+      exchange: r.EXCHANGE_CODE ?? r.exchange_code,
+      token: String(r.SYMBOL_TOKEN ?? r.symbol_token ?? ''),
+      symbol: r.TRADING_SYMBOL ?? r.trading_symbol,
+      name: r.INSTRUMENT_NAME ?? r.instrument_name,
+      instrumentType: r.INSTRUMENT_TYPE ?? r.instrument_type,
+      expiry: r.EXPIRY_DATE ?? r.expiry_date ?? '',
+      strike: Number(r.STRIKE_PRICE ?? r.strike_price ?? 0),
+      lotSize: Number(r.LOT_SIZE ?? r.lot_size ?? 1)
+    }));
+  }
+
+  async queryRawOhlcForTokens(filters: {
+    exchange: 'NSE' | 'NFO';
+    tokens: string[];
+    startDate: string;
+    endDate: string;
+  }): Promise<any[]> {
+    const tokens = Array.from(new Set(filters.tokens.map(token => String(token || '').trim()).filter(Boolean)));
+    if (tokens.length === 0) return [];
+    const binds: Record<string, any> = { exchange: filters.exchange, startDate: filters.startDate, endDate: filters.endDate };
+    const tokenParams = tokens.map((token, index) => {
+      const key = `token${index}`;
+      binds[key] = token;
+      return `:${key}`;
+    });
+    const rows = await this.query<Record<string, any>>(
+      `SELECT exchange_code, symbol_token, trading_symbol, underlying_symbol, trade_date,
+              open_price, high_price, low_price, close_price, lot_size
+       FROM RAW_MSTOCK_OHLC
+       WHERE UPPER(exchange_code) = :exchange
+         AND symbol_token IN (${tokenParams.join(', ')})
+         AND trade_date >= :startDate AND trade_date <= :endDate
+       ORDER BY trade_date ASC, symbol_token ASC`,
+      binds
+    );
+    return rows.map(r => ({
+      exchange_code: r.EXCHANGE_CODE ?? r.exchange_code,
+      symbol_token: String(r.SYMBOL_TOKEN ?? r.symbol_token ?? ''),
+      trading_symbol: r.TRADING_SYMBOL ?? r.trading_symbol,
+      underlying_symbol: r.UNDERLYING_SYMBOL ?? r.underlying_symbol,
+      trade_date: String(r.TRADE_DATE ?? r.trade_date ?? '').slice(0, 10),
+      open_price: Number(r.OPEN_PRICE ?? r.open_price ?? 0),
+      high_price: Number(r.HIGH_PRICE ?? r.high_price ?? 0),
+      low_price: Number(r.LOW_PRICE ?? r.low_price ?? 0),
+      close_price: Number(r.CLOSE_PRICE ?? r.close_price ?? 0),
+      lot_size: Number(r.LOT_SIZE ?? r.lot_size ?? 1)
+    }));
+  }
+
+  async queryRawCandlesForTokens(filters: {
+    exchange: 'NSE' | 'NFO';
+    tokens: string[];
+    startDate: string;
+    endDate: string;
+    timeframe: '1M';
+    timeOfDay?: string;
+  }): Promise<any[]> {
+    const tokens = Array.from(new Set(filters.tokens.map(token => String(token || '').trim()).filter(Boolean)));
+    if (tokens.length === 0) return [];
+    const timeOfDay = filters.timeOfDay?.trim();
+    if (timeOfDay && !/^\d{2}:\d{2}$/.test(timeOfDay)) throw new Error('Invalid candle time filter.');
+    const binds: Record<string, any> = { exchange: filters.exchange, startDate: filters.startDate, endDate: filters.endDate };
+    const tokenParams = tokens.map((token, index) => {
+      const key = `token${index}`;
+      binds[key] = token;
+      return `:${key}`;
+    });
+    const timeframeClause = `UPPER(timeframe) IN ('1M', 'ONE_MINUTE', '1MINUTE')`;
+    const timeClause = timeOfDay ? ` AND REGEXP_SUBSTR(candle_ts_ist, '[0-9]{2}:[0-9]{2}') = :timeOfDay` : '';
+    if (timeOfDay) binds.timeOfDay = timeOfDay;
+    const rows = await this.query<Record<string, any>>(
+      `SELECT exchange_code, symbol_token, trading_symbol, underlying_symbol, timeframe,
+              candle_ts_ist, trade_date, open_price, high_price, low_price, close_price,
+              volume, open_interest, lot_size, data_source
+       FROM RAW_MSTOCK_CANDLES
+       WHERE UPPER(exchange_code) = :exchange
+         AND symbol_token IN (${tokenParams.join(', ')})
+         AND ${timeframeClause}
+         AND trade_date >= :startDate AND trade_date <= :endDate${timeClause}
+       ORDER BY trade_date ASC, candle_ts_ist ASC, symbol_token ASC`,
+      binds
+    );
+    return rows.map(r => ({
+      exchange_code: r.EXCHANGE_CODE ?? r.exchange_code,
+      symbol_token: String(r.SYMBOL_TOKEN ?? r.symbol_token ?? ''),
+      trading_symbol: r.TRADING_SYMBOL ?? r.trading_symbol,
+      underlying_symbol: r.UNDERLYING_SYMBOL ?? r.underlying_symbol,
+      timeframe: r.TIMEFRAME ?? r.timeframe,
+      candle_ts_ist: r.CANDLE_TS_IST ?? r.candle_ts_ist,
+      trade_date: String(r.TRADE_DATE ?? r.trade_date ?? '').slice(0, 10),
+      open_price: Number(r.OPEN_PRICE ?? r.open_price ?? 0),
+      high_price: Number(r.HIGH_PRICE ?? r.high_price ?? 0),
+      low_price: Number(r.LOW_PRICE ?? r.low_price ?? 0),
+      close_price: Number(r.CLOSE_PRICE ?? r.close_price ?? 0),
+      volume: Number(r.VOLUME ?? r.volume ?? 0),
+      open_interest: Number(r.OPEN_INTEREST ?? r.open_interest ?? 0),
+      lot_size: Number(r.LOT_SIZE ?? r.lot_size ?? 1),
+      data_source: r.DATA_SOURCE ?? r.data_source
     }));
   }
 
