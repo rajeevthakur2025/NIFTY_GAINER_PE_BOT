@@ -1,0 +1,70 @@
+{
+  "fixtureId": "poc-fno-paper-visibility-v1",
+  "marketDate": "2026-12-24",
+  "scanStartTime": "09:15",
+  "scanEndTime": "09:30",
+  "dataNotice": "Synthetic fixture for checking paper-position display and browser persistence only. These are not real securities, market prices, or historical performance results.",
+  "candidates": [
+    {
+      "rank": 1,
+      "symbol": "TEST_ALPHA",
+      "changePct": -4.25,
+      "openingPrice": 100,
+      "lastSpotLtp": 98.9,
+      "peSymbol": "FIXTURE_TEST_ALPHA_PE",
+      "lotSize": 10,
+      "events": [
+        { "type": "SIGNAL", "time": "09:16", "spotLtp": 99.8 },
+        { "type": "ENTRY", "time": "09:17", "pePremium": 50 },
+        { "type": "MARK", "time": "09:20", "pePremium": 49 }
+      ]
+    },
+    {
+      "rank": 2,
+      "symbol": "TEST_BETA",
+      "changePct": -3.7,
+      "openingPrice": 200,
+      "lastSpotLtp": 196.2,
+      "peSymbol": "FIXTURE_TEST_BETA_PE",
+      "lotSize": 20,
+      "events": [
+        { "type": "SIGNAL", "time": "09:16", "spotLtp": 199.5 },
+        { "type": "ENTRY", "time": "09:17", "pePremium": 25 },
+        { "type": "MARK", "time": "09:21", "pePremium": 30 },
+        { "type": "EXIT", "time": "09:30", "pePremium": 30, "reason": "TIME_LIMIT" }
+      ]
+    },
+    {
+      "rank": 3,
+      "symbol": "TEST_GAMMA",
+      "changePct": -2.9,
+      "openingPrice": 50,
+      "lastSpotLtp": 50.2,
+      "peSymbol": "FIXTURE_TEST_GAMMA_PE",
+      "lotSize": 15,
+      "events": []
+    },
+    {
+      "rank": 4,
+      "symbol": "TEST_DELTA",
+      "changePct": -2.2,
+      "openingPrice": 150,
+      "lastSpotLtp": 149.4,
+      "peSymbol": "FIXTURE_TEST_DELTA_PE",
+      "lotSize": 10,
+      "events": [
+        { "type": "SIGNAL", "time": "09:18", "spotLtp": 149.7 }
+      ]
+    },
+    {
+      "rank": 5,
+      "symbol": "TEST_EPSILON",
+      "changePct": -1.6,
+      "openingPrice": 80,
+      "lastSpotLtp": 80.15,
+      "peSymbol": "FIXTURE_TEST_EPSILON_PE",
+      "lotSize": 25,
+      "events": []
+    }
+  ]
+}

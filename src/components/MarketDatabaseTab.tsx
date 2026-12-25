@@ -16,6 +16,8 @@ import {
   PlugZap,
   ShieldCheck
 } from 'lucide-react';
+import { apiFetch as fetch } from '../utils/apiClient';
+import { formatOracleDateDisplay, formatOracleDateTimeDisplay } from '../utils/oracleDateDisplay';
 
 interface MarketDatabaseTabProps {
   sessionToken: string;
@@ -433,7 +435,9 @@ export default function MarketDatabaseTab({
         {renderTableCard(
           'RAW_MSTOCK_CANDLES',
           'RAW_MSTOCK_CANDLES',
-          stats?.dateRange?.minDate ? `${stats.dateRange.minDate} → ${stats.dateRange.maxDate}` : 'Intraday / candle OHLCV bars'
+          stats?.dateRange?.minDate
+            ? `${formatOracleDateDisplay(stats.dateRange.minDate)} → ${formatOracleDateDisplay(stats.dateRange.maxDate)}`
+            : 'Intraday / candle OHLCV bars'
         )}
         {renderTableCard('RAW_MSTOCK_OHLC', 'RAW_MSTOCK_OHLC', 'Daily date/OHLC rows (no volume)')}
         {renderTableCard('RAW_MSTOCK_SCRIP_MASTER', 'RAW_MSTOCK_SCRIP_MASTER', 'NSE / NFO tokens & lot sizes')}
@@ -617,7 +621,7 @@ export default function MarketDatabaseTab({
                         <td className="px-3 py-2 font-mono text-emerald-300">{c.trading_symbol}</td>
                         <td className="px-3 py-2 font-mono text-slate-400">{c.symbol_token}</td>
                         <td className="px-3 py-2 font-mono text-cyan-300">{c.timeframe}</td>
-                        <td className="px-3 py-2 font-mono text-slate-300">{c.candle_ts_ist}</td>
+                        <td className="px-3 py-2 font-mono text-slate-300">{formatOracleDateTimeDisplay(c.candle_ts_ist)}</td>
                         <td className="px-3 py-2 text-right font-mono">{Number(c.open_price).toFixed(2)}</td>
                         <td className="px-3 py-2 text-right font-mono">{Number(c.high_price).toFixed(2)}</td>
                         <td className="px-3 py-2 text-right font-mono">{Number(c.low_price).toFixed(2)}</td>
@@ -657,12 +661,12 @@ export default function MarketDatabaseTab({
                   ) : (
                     instruments.map((inst, i) => (
                       <tr key={`${inst.exchange_code}-${inst.symbol_token}-${i}`} className="hover:bg-slate-800/40">
-                        <td className="px-3 py-2 font-mono text-slate-400">{inst.snapshot_date}</td>
+                        <td className="px-3 py-2 font-mono text-slate-400">{formatOracleDateDisplay(inst.snapshot_date)}</td>
                         <td className="px-3 py-2 text-slate-300">{inst.exchange_code}</td>
                         <td className="px-3 py-2 font-mono text-cyan-300">{inst.symbol_token}</td>
                         <td className="px-3 py-2 font-mono text-emerald-300">{inst.trading_symbol}</td>
                         <td className="px-3 py-2 font-semibold">{inst.underlying_symbol}</td>
-                        <td className="px-3 py-2 font-mono text-slate-400">{inst.expiry_date || '—'}</td>
+                        <td className="px-3 py-2 font-mono text-slate-400">{formatOracleDateDisplay(inst.expiry_date)}</td>
                         <td className="px-3 py-2 text-right font-mono">{inst.strike_price ?? '—'}</td>
                         <td className="px-3 py-2 text-right font-mono text-amber-300">{inst.lot_size}</td>
                       </tr>
@@ -697,7 +701,7 @@ export default function MarketDatabaseTab({
                   ) : (
                     (stats?.recentRuns || []).map((run: any) => (
                       <tr key={run.run_id} className="hover:bg-slate-800/40">
-                        <td className="px-3 py-2 font-mono">{run.trade_date}</td>
+                        <td className="px-3 py-2 font-mono">{formatOracleDateDisplay(run.trade_date)}</td>
                         <td className="px-3 py-2 text-cyan-300">{run.run_type}</td>
                         <td className="px-3 py-2 font-mono text-slate-300">{run.target_table}</td>
                         <td className="px-3 py-2">{run.data_source}</td>

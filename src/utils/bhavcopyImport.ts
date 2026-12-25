@@ -11,6 +11,23 @@ export interface BhavcopyAvailableMember extends BhavcopyMemberSelection {
   dataset: 'NSE' | 'NSEFO' | 'BSE';
 }
 
+export function getWeekendBhavcopyDates(members: readonly BhavcopyMemberSelection[]): string[] {
+  const dates = new Set<string>();
+  for (const { member } of members) {
+    const match = /^(\d{4})(\d{2})(\d{2})_(?:NSEFO|NSE|BSE)\.csv$/i.exec(member);
+    if (!match) continue;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const parsedDate = new Date(Date.UTC(year, month - 1, day));
+    if (parsedDate.getUTCFullYear() !== year || parsedDate.getUTCMonth() !== month - 1 || parsedDate.getUTCDate() !== day) continue;
+    if (parsedDate.getUTCDay() === 0 || parsedDate.getUTCDay() === 6) {
+      dates.add(`${match[1]}-${match[2]}-${match[3]}`);
+    }
+  }
+  return [...dates].sort();
+}
+
 export function isValidBhavcopyArchiveName(value: unknown): value is string {
   return typeof value === 'string'
     && value === value.trim()
@@ -78,10 +95,17 @@ export function validateBhavcopyMemberSelection(
   return selections;
 }
 
-export function buildBhavcopyImporterArgs(members: BhavcopyMemberSelection[], apply: boolean): string[] {
+export function buildBhavcopyImporterArgs(
+  members: BhavcopyMemberSelection[],
+  apply: boolean,
+  reuseExtracted = false,
+  confirmWeekendMembers = false
+): string[] {
   validateBhavcopyMemberSelection(members, members);
   return [
     '--members-stdin',
-    apply ? '--apply' : '--dry-run'
+    apply ? '--apply' : '--dry-run',
+    ...(reuseExtracted ? ['--reuse-extracted'] : []),
+    ...(apply && confirmWeekendMembers ? ['--confirm-weekend-members'] : [])
   ];
 }

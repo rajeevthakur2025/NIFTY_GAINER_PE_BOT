@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildBhavcopyImporterArgs,
+  getWeekendBhavcopyDates,
   validateBhavcopyArchiveSelection,
   validateBhavcopyMemberSelection
 } from '../src/utils/bhavcopyImport.ts';
@@ -13,6 +14,19 @@ describe('bhavcopy archive selection', () => {
     const members = [{ archive: '202601.zip', member: '20260102_NSE.csv' }];
     assert.deepEqual(buildBhavcopyImporterArgs(members, true), ['--members-stdin', '--apply']);
     assert.deepEqual(buildBhavcopyImporterArgs(members, false), ['--members-stdin', '--dry-run']);
+    assert.deepEqual(buildBhavcopyImporterArgs(members, true, true), ['--members-stdin', '--apply', '--reuse-extracted']);
+    assert.deepEqual(buildBhavcopyImporterArgs(members, true, false, true), ['--members-stdin', '--apply', '--confirm-weekend-members']);
+  });
+
+  it('identifies unique Saturday and Sunday trade dates without flagging weekdays', () => {
+    const members = [
+      { archive: '202604.zip', member: '20260424_NSE.csv' },
+      { archive: '202604.zip', member: '20260425_BSE.csv' },
+      { archive: '202604.zip', member: '20260425_NSEFO.csv' },
+      { archive: '202604.zip', member: '20260426_BSE.csv' },
+      { archive: '202604.zip', member: '20260431_NSE.csv' }
+    ];
+    assert.deepEqual(getWeekendBhavcopyDates(members), ['2026-04-25', '2026-04-26']);
   });
 
   it('rejects empty selections, paths, non-ZIP names, duplicates, and excessive selections', () => {

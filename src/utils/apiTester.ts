@@ -29,82 +29,20 @@ const dailyConstituentOhlcExample = JSON.stringify({
   toDate: '2026-12-16'
 }, null, 2);
 
+const optionChainExample = JSON.stringify({
+  underlying: {
+    token: '2885',
+    symbol: 'RELIANCE-EQ',
+    name: 'RELIANCE',
+    exchange: 'NSE'
+  },
+  expiryEpoch: 0
+}, null, 2);
+
 export const API_TESTER_ENDPOINTS: readonly ApiTesterEndpoint[] = [
   {
-    path: '/api/mstock/status',
-    label: 'MStock session status [APP]',
-    description: 'Checks server configuration and current session status without exposing credentials.',
-    responseDescription: 'Returns session authentication, API type, masked client code, environment configuration flags, and read-only/live-trading capability flags.',
-    backendDestination: 'App server only; reports MStock session state without calling MStock.',
-    methods: ['GET'],
-    exampleUrl: '/api/mstock/status'
-  },
-  {
-    path: '/api/breakout/data-status',
-    label: 'Breakout data status [APP + MStock]',
-    description: 'Reports the availability of the cached instrument master and universe mapping.',
-    responseDescription: 'Returns universe and mapped-symbol counts, a sample of unmapped symbols, session status, and ScripMaster source/date/cache metadata.',
-    backendDestination: 'App cache/disk; may fetch the MStock ScripMaster if needed.',
-    methods: ['GET'],
-    exampleUrl: '/api/breakout/data-status'
-  },
-  {
-    path: '/api/breakout/paper-trades',
-    label: 'Paper trades [APP]',
-    description: 'Returns the current in-memory paper-trade list.',
-    responseDescription: 'Returns the number of paper trades and the trades array, including each trade’s status, prices, quantity, and P&L fields.',
-    backendDestination: 'App server memory only.',
-    methods: ['GET'],
-    exampleUrl: '/api/breakout/paper-trades'
-  },
-  {
-    path: '/api/mstock/lot-sizes',
-    label: 'MStock lot sizes [APP + MStock]',
-    description: 'Reads the latest available MStock lot-size snapshot.',
-    responseDescription: 'Returns availability, source/date/freshness metadata, the number of resolved symbols, and a symbol-to-lot-size map.',
-    backendDestination: 'App cache/disk; may fetch the MStock ScripMaster if needed.',
-    methods: ['GET'],
-    exampleUrl: '/api/mstock/lot-sizes'
-  },
-  {
-    path: '/api/db/stats',
-    label: 'OCI raw table stats [APP + OCI]',
-    description: 'Checks OCI connectivity and raw-table statistics.',
-    responseDescription: 'Returns OCI configuration/connection status, raw-table readiness and row counts, date range, recent ingestion runs, and any error.',
-    backendDestination: 'App server -> OCI Database.',
-    methods: ['GET'],
-    exampleUrl: '/api/db/stats'
-  },
-  {
-    path: '/api/db/instruments',
-    label: 'OCI instruments [APP + OCI]',
-    description: 'Reads instruments from the raw instrument table.',
-    responseDescription: 'Returns an instruments array matching the optional search/exchange filters and limit; each item contains stored instrument metadata.',
-    backendDestination: 'App server -> OCI Database.',
-    methods: ['GET'],
-    exampleUrl: '/api/db/instruments?search=RELIANCE&limit=5'
-  },
-  {
-    path: '/api/db/candles',
-    label: 'OCI candles [APP + OCI]',
-    description: 'Reads a limited candle sample from the raw candle table.',
-    responseDescription: 'Returns a candles array matching the optional symbol, timeframe, date-range, and limit filters, with stored candle and instrument fields.',
-    backendDestination: 'App server -> OCI Database.',
-    methods: ['GET'],
-    exampleUrl: '/api/db/candles?symbol=RELIANCE&timeframe=1M&limit=5'
-  },
-  {
-    path: '/api/mstock/data-downloader/instruments',
-    label: 'MStock instrument search [APP + MStock]',
-    description: 'Searches the instrument master; requires an authenticated MStock session.',
-    responseDescription: 'Returns the ScripMaster source/date, result count, and matching instruments with token, symbol, name, exchange, lot size, expiry, strike, and type.',
-    backendDestination: 'App server -> MStock ScripMaster; cached data may be used.',
-    methods: ['GET'],
-    exampleUrl: '/api/mstock/data-downloader/instruments?exchange=NSE&query=RELIANCE'
-  },
-  {
     path: '/api/mstock/data-downloader/request',
-    label: 'MStock data request [APP + MStock]',
+    label: 'MStock data request',
     description: 'Requests a quote or candles from MStock; this endpoint does not place orders or persist data.',
     responseDescription: 'Returns operation status, source/time, instrument details, request parameters, and MStock HTTP status; the response field contains the provider quote or candle payload. Historical candles may also include previous-close lookup details.',
     backendDestination: 'App server -> MStock API for the requested quote or candles.',
@@ -113,8 +51,56 @@ export const API_TESTER_ENDPOINTS: readonly ApiTesterEndpoint[] = [
     exampleBody: quoteExample
   },
   {
+    path: '/api/mstock/data-downloader/instruments',
+    label: 'MStock instrument search',
+    description: 'Searches the instrument master; requires an authenticated MStock session.',
+    responseDescription: 'Returns the ScripMaster source/date, result count, and matching instruments with token, symbol, name, exchange, lot size, expiry, strike, and type.',
+    backendDestination: 'App server -> MStock ScripMaster; cached data may be used.',
+    methods: ['GET'],
+    exampleUrl: '/api/mstock/data-downloader/instruments?exchange=NSE&query=RELIANCE'
+  },
+  {
+    path: '/api/mstock/market-movers',
+    label: 'MStock market gainers / losers',
+    description: 'Loads provider-ranked gainers or losers for a supported NSE/BSE index. Set direction=G for gainers or direction=L for losers.',
+    responseDescription: 'Returns the selected exchange, index code, direction, received time, and provider-ranked market-mover records. The F&O Scanner separately uses the NSE All-stocks losers list for live selection; coverage may omit eligible stocks. NIFTY selection is unchanged.',
+    backendDestination: 'App server -> MStock market movers API; read-only market data.',
+    methods: ['GET'],
+    exampleUrl: '/api/mstock/market-movers?exchange=NSE&securityIdCode=8&direction=G'
+  },
+  {
+    path: '/api/mstock/option-chain/expiries',
+    label: 'MStock option expiries',
+    description: 'Looks up listed option expiries for an NSE stock or index using its current MStock instrument details.',
+    responseDescription: 'Returns the resolved underlying instrument and its available expiry dates with provider epoch values.',
+    backendDestination: 'App server -> MStock ScripMaster and Type B option-chain master; read-only market data.',
+    methods: ['GET'],
+    exampleUrl: '/api/mstock/option-chain/expiries?token=2885&symbol=RELIANCE-EQ&name=RELIANCE-EQ'
+  },
+  {
+    path: '/api/mstock/option-chain',
+    label: 'MStock option chain',
+    description: 'Loads a read-only option-chain snapshot. Replace expiryEpoch with an epoch returned by the option-expiries preset.',
+    responseDescription: 'Returns the selected underlying and expiry, spot price, provider status, and nearby call/put strikes with available quote fields.',
+    backendDestination: 'App server -> MStock Type B option-chain and quote APIs; read-only market data.',
+    methods: ['POST'],
+    exampleUrl: '/api/mstock/option-chain',
+    exampleBody: optionChainExample,
+    timeoutMs: 30_000
+  },
+  {
+    path: '/api/mstock/live-candles',
+    label: 'MStock live stock / PE candles',
+    description: 'Loads today’s validated one-minute candles for a stock and its nearest ATM PE when available.',
+    responseDescription: 'Returns the market date, underlying token, stock candles, opening-candle status, and selected ATM PE details/candles.',
+    backendDestination: 'App server -> MStock current-session candle, ScripMaster, and quote APIs; read-only market data.',
+    methods: ['GET'],
+    exampleUrl: '/api/mstock/live-candles?symbol=RELIANCE',
+    timeoutMs: 30_000
+  },
+  {
     path: '/api/mstock/data-downloader/bulk-index',
-    label: 'Index constituent OHLC [APP + MStock]',
+    label: 'MStock index constituent OHLC',
     description: 'Downloads historical OHLC data for each constituent of NIFTY 50, BANKNIFTY, or SENSEX; requires an authenticated MStock Type B session.',
     responseDescription: 'Returns index and date-range metadata, requested/succeeded/failed symbol counts, total candle rows, and a stocks array with each constituent’s symbol, token, status, timestamps, candle count, and OHLC rows. Daily ONE_DAY rows contain date, Open, High, Low, and Close only; this endpoint does not persist to OCI.',
     backendDestination: 'App server -> MStock ScripMaster and historical candle API; no OCI write.',
@@ -122,6 +108,15 @@ export const API_TESTER_ENDPOINTS: readonly ApiTesterEndpoint[] = [
     exampleUrl: '/api/mstock/data-downloader/bulk-index',
     exampleBody: dailyConstituentOhlcExample,
     timeoutMs: 120_000
+  },
+  {
+    path: '/api/mstock/lot-sizes',
+    label: 'MStock lot sizes',
+    description: 'Reads the latest available MStock lot-size snapshot.',
+    responseDescription: 'Returns availability, source/date/freshness metadata, the number of resolved symbols, and a symbol-to-lot-size map.',
+    backendDestination: 'App cache/disk; may fetch the MStock ScripMaster if needed.',
+    methods: ['GET'],
+    exampleUrl: '/api/mstock/lot-sizes'
   }
 ];
 

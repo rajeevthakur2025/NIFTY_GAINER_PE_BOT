@@ -1,5 +1,6 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import { Check, CheckCircle2, Clipboard, Clock3, Code, LoaderCircle, Send, ShieldCheck, XCircle } from 'lucide-react';
+import { apiFetch as fetch } from '../utils/apiClient';
 import {
   API_TESTER_ENDPOINTS,
   validateApiTesterRequest,
@@ -150,15 +151,15 @@ export default function ApiTesterTab({ sessionToken }: ApiTesterTabProps) {
             <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-500/25 bg-cyan-500/10 text-cyan-300">
               <Code className="h-4 w-4" />
             </div>
-            <h2 className="text-lg font-bold text-white">API Endpoint Tester</h2>
+            <h2 className="text-lg font-bold text-white">MStock API Tester</h2>
           </div>
           <p className="max-w-2xl text-xs leading-relaxed text-slate-400">
-            Send a request to an approved app endpoint and inspect its HTTP status, timing, and response body.
+            Send a safe, read-only request through the app’s authenticated MStock connection and inspect its status, timing, and response.
           </p>
         </div>
         <div className="flex items-center gap-2 self-start rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-medium text-emerald-300 sm:self-auto">
           <ShieldCheck className="h-3.5 w-3.5" />
-          Same-origin safe routes
+          MStock read-only routes
         </div>
       </header>
 

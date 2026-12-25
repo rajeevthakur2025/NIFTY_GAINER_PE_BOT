@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, Calendar, CheckCircle2, Database, RefreshCw } from 'lucide-react';
+import { apiFetch as fetch } from '../utils/apiClient';
+import { formatOracleDateDisplay, formatOracleMonthDisplay } from '../utils/oracleDateDisplay';
 
 interface DatabaseTableStats {
   exists: boolean;
@@ -36,7 +38,9 @@ function formatCount(value: number | undefined): string {
 
 function formatCoverage(table: DatabaseTableStats | undefined): string {
   if (!table?.minDate || !table.maxDate) return '—';
-  return table.minDate === table.maxDate ? table.minDate : `${table.minDate} — ${table.maxDate}`;
+  const minDate = formatOracleDateDisplay(table.minDate);
+  const maxDate = formatOracleDateDisplay(table.maxDate);
+  return table.minDate === table.maxDate ? minDate : `${minDate} — ${maxDate}`;
 }
 
 function getMonthlyCoverage(table: DatabaseTableStats | undefined): Array<{ month: string; availableDays: number }> {
@@ -218,13 +222,13 @@ export default function DatabaseStatisticsTab() {
                           {monthlyCoverage.map(month => (
                             <span
                               key={month.month}
-                              title={`${month.month}: ${month.availableDays} distinct date(s)`}
+                              title={`${formatOracleMonthDisplay(month.month)}: ${month.availableDays} distinct date(s)`}
                               className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${month.availableDays
                                 ? 'bg-slate-800 text-slate-300'
                                 : 'bg-rose-500/10 text-rose-300'
                               }`}
                             >
-                              {month.month}: {month.availableDays}
+                              {formatOracleMonthDisplay(month.month)}: {month.availableDays}
                             </span>
                           ))}
                         </div>
@@ -242,7 +246,7 @@ export default function DatabaseStatisticsTab() {
       </section>
 
       <p className="text-[10px] text-slate-500">
-        Sync Stats re-queries OCI and updates this summary only; it does not download, import, or modify market data.
+        Dates are displayed as DD-MON-YY for readability; OCI storage and date queries are unchanged. Sync Stats re-queries OCI and updates this summary only; it does not download, import, or modify market data.
       </p>
     </div>
   );

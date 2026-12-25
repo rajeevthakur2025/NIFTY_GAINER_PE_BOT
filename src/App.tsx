@@ -1,4 +1,5 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { apiFetch as fetch } from './utils/apiClient';
 import {
   BarChart3,
   Activity,
@@ -34,7 +35,9 @@ import {
   Grid,
   TrendingUp,
   Database,
-  Code
+  Code,
+  Beaker,
+  Search
 } from 'lucide-react';
 import janHistoricalData from '../backtest_jan_full.json';
 import HistoricMatrixTab from './components/HistoricMatrixTab';
@@ -43,12 +46,21 @@ import BreakoutScannerTab from './components/BreakoutScannerTab';
 import MarketDatabaseTab from './components/MarketDatabaseTab';
 import DatabaseStatisticsTab from './components/DatabaseStatisticsTab';
 import MStockDataDownloaderTab from './components/MStockDataDownloaderTab';
+import InstrumentMasterTab from './components/InstrumentMasterTab';
 import OptionChainTab from './components/OptionChainTab';
+import MarketMoversTab from './components/MarketMoversTab';
+import POCFnoTab from './components/POCFnoTab';
 import ApiTesterTab from './components/ApiTesterTab';
 import TradeVerificationTab from './components/TradeVerificationTab';
 import StockShortBacktestTab from './components/StockShortBacktestTab';
 import EntryTimeWindowFields from './components/EntryTimeWindowFields';
 import { logAppAction } from './utils/appLogger';
+import {
+  APP_LAST_ACTIVE_TAB_STORAGE_KEY,
+  getAppNavigationDiagnostics,
+  readStoredAppTab,
+  writeStoredAppTab
+} from './utils/appLifecycleDiagnostics';
 import {
   DEFAULT_OPENING_DROP_THRESHOLD_PCT,
   MAX_OPENING_DROP_THRESHOLD_PCT,
@@ -193,6 +205,14 @@ interface BacktestResult {
   };
 }
 
+type AppTab = 'runner' | 'breakout' | 'stockShort' | 'matrix' | 'replay' | 'verification' | 'tradeVerification' | 'fnoScanner' | 'pocFno' | 'marketMovers' | 'live' | 'database' | 'databaseStats' | 'downloader' | 'instrumentMaster' | 'optionChain' | 'apiTester' | 'config' | 'guide';
+
+const APP_TABS: readonly AppTab[] = [
+  'runner', 'breakout', 'stockShort', 'matrix', 'replay', 'verification', 'tradeVerification',
+  'fnoScanner', 'pocFno', 'marketMovers', 'live', 'database', 'databaseStats', 'downloader', 'instrumentMaster',
+  'optionChain', 'apiTester', 'config', 'guide'
+];
+
 const stockLotSizes: Record<string, number> = {
   "TECHM": 600,
   "EICHERMOT": 175,
@@ -239,19 +259,266 @@ const historicalGains: Record<string, number> = {
 };
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'runner' | 'breakout' | 'stockShort' | 'matrix' | 'replay' | 'verification' | 'tradeVerification' | 'live' | 'database' | 'databaseStats' | 'downloader' | 'optionChain' | 'apiTester' | 'config' | 'guide'>('runner');
+  const [tabRestore] = useState(() => readStoredAppTab(APP_TABS, 'runner'));
+  const [activeTab, setActiveTabState] = useState<AppTab>(tabRestore.tab);
   const [hasUnresolvedPositions, setHasUnresolvedPositions] = useState(() => localStorage.getItem('mstock_unresolved_positions') === 'true');
+  const [hasPocUnresolvedPositions, setHasPocUnresolvedPositions] = useState(false);
+  const previousActiveTabRef = useRef<string | null>(null);
+  const pageInstanceIdRef = useRef(`${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const lastInteractionRef = useRef<{ kind: string; target: string; at: number; trusted: boolean } | null>(null);
+  const setActiveTab = (nextTab: AppTab) => {
+    const previousTab = previousActiveTabRef.current ?? activeTab;
+    if (previousTab !== nextTab) {
+      logAppAction('UI_ACTION', 'APP_TAB_CHANGE_REQUESTED', {
+        previousTab,
+        requestedTab: nextTab,
+        trigger: lastInteractionRef.current?.target || 'unknown',
+        pageInstanceId: pageInstanceIdRef.current
+      });
+    }
+    setActiveTabState(nextTab);
+  };
+  const hasAnyUnresolvedPositions = hasUnresolvedPositions || hasPocUnresolvedPositions;
 
   useEffect(() => {
-    localStorage.setItem('mstock_unresolved_positions', String(hasUnresolvedPositions));
-    if (!hasUnresolvedPositions) return;
+    const previousActiveTab = tabRestore.savedTab;
+    const navigationEntry = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    const navigationDiagnostics = getAppNavigationDiagnostics(navigationEntry);
+    const { navigationType } = navigationDiagnostics;
+
+    logAppAction('UI_ACTION', 'APP_MOUNTED', {
+      activeTab,
+      previousActiveTab,
+      tabRestoreStatus: tabRestore.status,
+      buildMode: import.meta.env.MODE,
+      isDevBuild: import.meta.env.DEV,
+      viteHotReloadAvailable: Boolean(import.meta.hot),
+      pageInstanceId: pageInstanceIdRef.current,
+      ...navigationDiagnostics,
+      visibilityState: document.visibilityState
+    });
+    if (tabRestore.status === 'RESTORED') {
+      logAppAction('UI_ACTION', 'APP_TAB_RESTORED', {
+        previousActiveTab,
+        activeTab,
+        pageInstanceId: pageInstanceIdRef.current,
+        ...navigationDiagnostics
+      });
+    } else if (tabRestore.status === 'INVALID_SAVED_TAB' || tabRestore.status === 'STORAGE_UNAVAILABLE') {
+      logAppAction('UI_ACTION', 'APP_TAB_RESTORE_FALLBACK', {
+        previousActiveTab,
+        activeTab,
+        tabRestoreStatus: tabRestore.status,
+        pageInstanceId: pageInstanceIdRef.current,
+        ...navigationDiagnostics
+      }, 'WARN');
+    }
+
+    previousActiveTabRef.current = activeTab;
+
+    const getLastInteractionDetails = () => {
+      const interaction = lastInteractionRef.current;
+      return interaction ? {
+        lastInteractionKind: interaction.kind,
+        lastInteractionTarget: interaction.target,
+        lastInteractionAt: new Date(interaction.at).toISOString(),
+        lastInteractionAgeMs: Math.max(0, Date.now() - interaction.at),
+        lastInteractionTrusted: interaction.trusted
+      } : {
+        lastInteractionKind: null,
+        lastInteractionTarget: null,
+        lastInteractionAt: null,
+        lastInteractionAgeMs: null,
+        lastInteractionTrusted: null
+      };
+    };
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      logAppAction('UI_ACTION', 'APP_BEFORE_UNLOAD', {
+        activeTab: previousActiveTabRef.current,
+        pageInstanceId: pageInstanceIdRef.current,
+        isTrusted: event.isTrusted,
+        path: window.location.pathname,
+        ...getLastInteractionDetails()
+      });
+    };
+    const handlePageHide = (event: PageTransitionEvent) => {
+      logAppAction('UI_ACTION', 'APP_PAGE_HIDDEN', {
+        activeTab: previousActiveTabRef.current,
+        persisted: event.persisted,
+        pageInstanceId: pageInstanceIdRef.current,
+        ...getLastInteractionDetails()
+      });
+    };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      logAppAction('UI_ACTION', 'APP_PAGE_SHOWN', {
+        activeTab: previousActiveTabRef.current,
+        persisted: event.persisted,
+        pageInstanceId: pageInstanceIdRef.current,
+        navigationType: getAppNavigationDiagnostics(
+          performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
+        ).navigationType
+      });
+    };
+    const handleVisibilityChange = () => {
+      logAppAction('UI_ACTION', 'APP_VISIBILITY_CHANGED', {
+        activeTab: previousActiveTabRef.current,
+        visibilityState: document.visibilityState,
+        pageInstanceId: pageInstanceIdRef.current
+      });
+    };
+    const handleDocumentClick = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const navButton = target?.closest('nav[aria-label="Main navigation"] button');
+      const navLabel = navButton?.textContent?.replace(/\s+/g, ' ').trim().slice(0, 80);
+      lastInteractionRef.current = {
+        kind: 'click',
+        target: navButton ? `main-nav:${navLabel || 'unknown'}` : target?.closest('button') ? 'button' : 'other-element',
+        at: Date.now(),
+        trusted: event.isTrusted
+      };
+      if (navButton) {
+        logAppAction('UI_ACTION', 'APP_TAB_NAVIGATION_CLICKED', {
+          activeTab: previousActiveTabRef.current,
+          clickedNavigationLabel: navLabel || 'unknown',
+          pageInstanceId: pageInstanceIdRef.current,
+          isTrusted: event.isTrusted
+        });
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const isReloadShortcut = event.key === 'F5' || (
+        event.key.toLowerCase() === 'r' && (event.ctrlKey || event.metaKey)
+      );
+      if (!isReloadShortcut) return;
+      lastInteractionRef.current = {
+        kind: 'reload-shortcut',
+        target: event.key,
+        at: Date.now(),
+        trusted: event.isTrusted
+      };
+      logAppAction('UI_ACTION', 'APP_RELOAD_SHORTCUT_PRESSED', {
+        activeTab: previousActiveTabRef.current,
+        key: event.key,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        pageInstanceId: pageInstanceIdRef.current,
+        isTrusted: event.isTrusted
+      });
+    };
+    const handleWindowError = (event: ErrorEvent) => {
+      let sourcePath: string | null = null;
+      if (event.filename) {
+        try {
+          sourcePath = new URL(event.filename, window.location.href).pathname.split('/').slice(-2).join('/');
+        } catch {
+          sourcePath = null;
+        }
+      }
+      logAppAction('UI_ACTION', 'APP_UNCAUGHT_ERROR', {
+        activeTab: previousActiveTabRef.current,
+        message: String(event.message || 'Unknown browser error').slice(0, 240),
+        sourcePath,
+        line: event.lineno || null,
+        column: event.colno || null,
+        pageInstanceId: pageInstanceIdRef.current
+      }, 'ERROR');
+    };
+    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      const message = reason instanceof Error
+        ? reason.message
+        : typeof reason === 'string'
+          ? reason
+          : Object.prototype.toString.call(reason);
+      logAppAction('UI_ACTION', 'APP_UNHANDLED_REJECTION', {
+        activeTab: previousActiveTabRef.current,
+        message: message.slice(0, 240),
+        pageInstanceId: pageInstanceIdRef.current
+      }, 'ERROR');
+    };
+    const hot = import.meta.hot as unknown as {
+      on: (event: string, callback: (payload?: unknown) => void) => void;
+      off: (event: string, callback: (payload?: unknown) => void) => void;
+    } | undefined;
+    const handleViteFullReload = () => {
+      logAppAction('UI_ACTION', 'APP_VITE_FULL_RELOAD_REQUESTED', {
+        activeTab: previousActiveTabRef.current,
+        pageInstanceId: pageInstanceIdRef.current,
+        navigationType
+      }, 'WARN');
+    };
+    const handleViteWebSocketDisconnect = () => {
+      logAppAction('UI_ACTION', 'APP_VITE_WEBSOCKET_DISCONNECTED', {
+        activeTab: previousActiveTabRef.current,
+        pageInstanceId: pageInstanceIdRef.current
+      }, 'WARN');
+    };
+    const handleViteWebSocketConnect = () => {
+      logAppAction('UI_ACTION', 'APP_VITE_WEBSOCKET_CONNECTED', {
+        activeTab: previousActiveTabRef.current,
+        pageInstanceId: pageInstanceIdRef.current
+      });
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('error', handleWindowError);
+    window.addEventListener('unhandledrejection', handleUnhandledRejection);
+    window.addEventListener('keydown', handleKeyDown, true);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('click', handleDocumentClick, true);
+    hot?.on('vite:beforeFullReload', handleViteFullReload);
+    hot?.on('vite:ws:disconnect', handleViteWebSocketDisconnect);
+    hot?.on('vite:ws:connect', handleViteWebSocketConnect);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('error', handleWindowError);
+      window.removeEventListener('unhandledrejection', handleUnhandledRejection);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('click', handleDocumentClick, true);
+      hot?.off('vite:beforeFullReload', handleViteFullReload);
+      hot?.off('vite:ws:disconnect', handleViteWebSocketDisconnect);
+      hot?.off('vite:ws:connect', handleViteWebSocketConnect);
+    };
+  }, []);
+
+  useEffect(() => {
+    const previousActiveTab = previousActiveTabRef.current;
+    if (previousActiveTab && previousActiveTab !== activeTab) {
+      logAppAction('UI_ACTION', 'APP_TAB_CHANGED', {
+        previousActiveTab,
+        activeTab,
+        pageInstanceId: pageInstanceIdRef.current,
+        lastNavigationClick: lastInteractionRef.current?.target.startsWith('main-nav:')
+          ? lastInteractionRef.current.target.slice('main-nav:'.length)
+          : null
+      });
+    }
+    previousActiveTabRef.current = activeTab;
+    if (!writeStoredAppTab(activeTab)) {
+      logAppAction('UI_ACTION', 'APP_LAST_ACTIVE_TAB_SAVE_FAILED', {
+        activeTab,
+        storageKey: APP_LAST_ACTIVE_TAB_STORAGE_KEY,
+        pageInstanceId: pageInstanceIdRef.current
+      }, 'WARN');
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    localStorage.setItem('mstock_unresolved_positions', String(hasAnyUnresolvedPositions));
+    if (!hasAnyUnresolvedPositions) return;
     const warnBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = '';
     };
     window.addEventListener('beforeunload', warnBeforeUnload);
     return () => window.removeEventListener('beforeunload', warnBeforeUnload);
-  }, [hasUnresolvedPositions]);
+  }, [hasAnyUnresolvedPositions]);
   
   // Date Range State
   const [startDate, setStartDate] = useState('2026-12-01');
@@ -1111,6 +1378,42 @@ export default function App() {
             <span>Trade Verification</span>
           </button>
           <button
+            onClick={() => setActiveTab('fnoScanner')}
+            aria-current={activeTab === 'fnoScanner' ? 'page' : undefined}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'fnoScanner'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <TrendingDown className="w-4 h-4 text-rose-400" />
+            <span>F&amp;O Scanner</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('pocFno')}
+            aria-current={activeTab === 'pocFno' ? 'page' : undefined}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'pocFno'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <Beaker className="w-4 h-4 text-cyan-400" />
+            <span>POC_F&amp;O</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('marketMovers')}
+            aria-current={activeTab === 'marketMovers' ? 'page' : undefined}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'marketMovers'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <TrendingUp className="w-4 h-4 text-emerald-400" />
+            <span>Market Movers</span>
+          </button>
+          <button
             onClick={() => setActiveTab('live')}
             aria-current={activeTab === 'live' ? 'page' : undefined}
             className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
@@ -1157,6 +1460,18 @@ export default function App() {
           >
             <Download className="w-4 h-4 text-cyan-400" />
             <span>Data Downloader</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('instrumentMaster')}
+            aria-current={activeTab === 'instrumentMaster' ? 'page' : undefined}
+            className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              activeTab === 'instrumentMaster'
+                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+            }`}
+          >
+            <Search className="w-4 h-4 text-cyan-400" />
+            <span>Instrument Master</span>
           </button>
           <button
             onClick={() => setActiveTab('optionChain')}
@@ -2343,8 +2658,9 @@ export default function App() {
           )}
 
           {/* Live Monitor Tab */}
-          <div className={activeTab === 'live' ? 'max-w-6xl mx-auto' : 'hidden'}>
+          <div className={activeTab === 'live' || activeTab === 'fnoScanner' ? 'max-w-6xl mx-auto' : 'hidden'}>
             <LivePaperMonitorTab
+              presentation={activeTab === 'fnoScanner' ? 'fno-scanner' : 'legacy'}
               sessionToken={liveSessionToken}
               onSessionTokenChange={(token, maskedClient) => {
                 setLiveSessionToken(token);
@@ -2356,6 +2672,17 @@ export default function App() {
               selectedRanks={selectedRanks}
               stockLotSizes={effectiveLotSizes}
             />
+          </div>
+
+          {activeTab === 'marketMovers' && (
+            <MarketMoversTab
+              sessionToken={liveSessionToken}
+              onOpenFnoScanner={() => setActiveTab('fnoScanner')}
+            />
+          )}
+
+          <div className={activeTab === 'pocFno' ? 'max-w-6xl mx-auto' : 'hidden'}>
+            <POCFnoTab sessionToken={liveSessionToken} onUnresolvedPositionsChange={setHasPocUnresolvedPositions} />
           </div>
 
           {/* Configuration Tab */}
@@ -2868,6 +3195,7 @@ export default function App() {
                 <a href="#guide-live" className="rounded-lg bg-slate-800 px-3 py-1.5 text-slate-300 hover:text-white">Live Monitor</a>
                 <a href="#guide-logs" className="rounded-lg bg-slate-800 px-3 py-1.5 text-slate-300 hover:text-white">App logs</a>
                 <a href="#guide-breakout" className="rounded-lg bg-slate-800 px-3 py-1.5 text-slate-300 hover:text-white">Breakout Scanner</a>
+                <a href="#guide-fno" className="rounded-lg bg-slate-800 px-3 py-1.5 text-slate-300 hover:text-white">F&amp;O loser → ATM PE</a>
               </nav>
 
               <div className="bg-slate-900/80 p-6 rounded-3xl border border-slate-800 space-y-6 text-sm text-slate-300">
@@ -2897,9 +3225,9 @@ export default function App() {
                 </div>
 
                 <div className="space-y-3">
-                  <h3 id="guide-exits" className="font-bold text-white text-base border-b border-slate-800 pb-2">3. Profit Target, Hold Limit, and Hard Exit</h3>
+                  <h3 id="guide-exits" className="font-bold text-white text-base border-b border-slate-800 pb-2">3. NIFTY Profit Target, Hold Limit, and Hard Exit</h3>
                   <p>
-                    Set one Start/End window in IST for each backtest or Live Monitor session. New entries stop at End, and any open position is hard-exited then; the +10% PE premium target or the configured <strong>5 to 45 minute hold after entry</strong> may exit sooner.
+                    For the NIFTY 50 PE strategy, set one Start/End window in IST for each backtest or Live Monitor session. New entries stop at End, and any open position is hard-exited then; the +10% PE premium target or the configured <strong>5 to 45 minute hold after entry</strong> may exit sooner. The F&amp;O loser strategy uses its own scan-start/scan-end controls below and has no separate hold timer.
                   </p>
                   <ul className="list-disc pl-5 space-y-1.5 text-xs text-slate-400">
                     <li><strong>Window boundaries:</strong> Entries are allowed at Start and before End; End is the hard exit time.</li>
@@ -2952,6 +3280,24 @@ export default function App() {
                     <li><strong>Causal Historical Backtesting &amp; Paper Blotter:</strong> Evaluates candle-by-candle with zero look-ahead bias, Indian intraday statutory charges (STT, Stamp Duty, Exchange, SEBI, GST, DP), Morning/Midday/Afternoon buckets, 70/30 In-Sample vs Out-of-Sample validation, and live read-only Paper Trading with MFE/MAE tracking.</li>
                   </ul>
                 </div>
+
+                <div className="space-y-3">
+                  <h3 id="guide-fno" className="font-bold text-white text-base border-b border-slate-800 pb-2">9. F&amp;O Scan-Start Loser → ATM PE (F&amp;O Scanner)</h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    This is a separate strategy from the NIFTY Top Gainer workflow. In <strong>F&amp;O Scanner</strong>, choose the 09:15–09:30 or 09:15–09:45 preset, or select a custom start and end. At scan start, the app requests MStock’s NSE All-stocks losers list and matches returned symbols to active F&amp;O instruments. The most negative matching provider result is fixed as #1 for that session:
+                  </p>
+                  <div className="bg-slate-950 p-4 rounded-xl font-mono text-xs text-rose-300 border border-slate-800">
+                    Candidate rank = lowest MStock provider per_change among returned active F&amp;O matches
+                  </div>
+                  <ul className="list-disc pl-5 space-y-1.5 text-xs text-slate-400">
+                    <li><strong>Ranking coverage:</strong> MStock does not guarantee its All-stocks response includes every eligible F&amp;O stock. The screen reports provider-result and F&amp;O-match counts; the selected loser is the worst among returned matches and may not be the true worst across the full F&amp;O universe. The live ranking uses the provider percentage change, not a local previous-close lookup.</li>
+                    <li><strong>Scan timing:</strong> Presets capture during the configured start minute; the custom window waits for the selected start. Rankings are not continuously updated, and a missed start minute is not replaced with a later snapshot. Scan end blocks new entries and is the paper hard exit; live remains capped at 15:30 IST.</li>
+                    <li><strong>Entry trigger:</strong> The #1 loser is watched from scan start until a completed one-minute stock candle closes strictly below its 09:15 opening price; a temporary intrabar dip does not trigger an entry. The strategy then selects the current nearest-expiry ATM PE.</li>
+                    <li><strong>Paper and live controls:</strong> Preset windows use the selected automatic paper/live modes. Custom-window entries require an explicit confirmation for each paper trade or real order. Real orders are off by default and still require an authenticated session, the server trading gate, supported execution, a valid provider snapshot and break signal, and fresh validated option quote/depth.</li>
+                    <li><strong>Exits and risk:</strong> Exit at a 15% increase in PE premium, the configurable premium stop-loss (default 20% below entry), or the configured Scan end / hard exit. Scan end also blocks new entries; there is no separate maximum-hold timer. The stop is monitored from fresh candles and is not a guaranteed exchange stop order.</li>
+                    <li><strong>Historical stock-direction test:</strong> This separate historical test reuses the configured scan times but ranks the archived full F&amp;O universe from the completed candle before scan start. It checks whether the selected loser closes below its 09:15 open and closes lower again 15 minutes after that signal. It uses NSE stock candles only and does not estimate PE premium or P&amp;L; live ATM-PE trades use the provider-based ranking, configured target, stop-loss, scan-end exit, and safeguards.</li>
+                  </ul>
+                </div>
               </div>
             </div>
           )}
@@ -2993,6 +3339,8 @@ export default function App() {
               sessionToken={liveSessionToken}
             />
           )}
+
+          {activeTab === 'instrumentMaster' && <InstrumentMasterTab sessionToken={liveSessionToken} />}
 
           {activeTab === 'optionChain' && <OptionChainTab sessionToken={liveSessionToken} />}
 

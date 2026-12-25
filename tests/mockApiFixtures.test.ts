@@ -44,4 +44,18 @@ describe('shared mock API fixtures', () => {
       '2026-12-16': { date: '2026-12-15', close: 111 }
     });
   });
+
+  it('provides fixtures for both F&O POC ranking modes', async () => {
+    const providerResponse = await mockFetch('/api/mstock/fno-poc/mstock-provided');
+    const providerData = await readJsonApiResponse<Record<string, any>>(providerResponse, 'F&O POC MStock Provided');
+    assert.equal(providerData.mode, 'MStock Provided');
+    assert.equal(providerData.gainers.ranked[0].changePct, 3.3);
+
+    const localResponse = await mockFetch('/api/mstock/fno-poc/db-ltp');
+    const localData = await readJsonApiResponse<Record<string, any>>(localResponse, 'F&O POC DB OHLC + MStock LTP');
+    assert.equal(localData.mode, 'DB OHLC + MStock LTP');
+    assert.equal(localData.previousCloseDate, '2026-12-15');
+    assert.equal(localData.losers.ranked[0].changePct, -5);
+    assert.match(localData.unavailable[0].reason, /no older close was used/);
+  });
 });

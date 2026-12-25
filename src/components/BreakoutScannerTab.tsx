@@ -28,7 +28,13 @@ import {
   Download,
   HardDrive
 } from 'lucide-react';
-import { PaperBreakoutTrade, LiveBreakoutScanItem } from '../breakout/types';
+import { apiFetch as fetch } from '../utils/apiClient';
+import type {
+  PaperBreakoutTrade,
+  LiveBreakoutScanItem,
+  BreakoutLiveScanSnapshot,
+  BreakoutLiveScanSummary
+} from '../breakout/types';
 import { isFreshMStockCandle } from '../breakout/liveQuote';
 
 interface BreakoutScannerTabProps {
@@ -42,6 +48,11 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
   const [candidates, setCandidates] = useState<LiveBreakoutScanItem[]>([]);
   const [scanDataNotice, setScanDataNotice] = useState<string | null>(null);
   const [isLiveMStockData, setIsLiveMStockData] = useState(false);
+  const [savedScanHistory, setSavedScanHistory] = useState<BreakoutLiveScanSummary[]>([]);
+  const [selectedSavedScanId, setSelectedSavedScanId] = useState('');
+  const [savedScanSnapshot, setSavedScanSnapshot] = useState<BreakoutLiveScanSnapshot | null>(null);
+  const [savedScanLoading, setSavedScanLoading] = useState(false);
+  const [savedScanError, setSavedScanError] = useState<string | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCandidate, setSelectedCandidate] = useState<LiveBreakoutScanItem | null>(null);
@@ -126,6 +137,54 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
   const authHeaders = (): Record<string, string> =>
     sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {};
 
+  const loadSavedScanSnapshot = async (id: string) => {
+    if (!id) return;
+    setSavedScanLoading(true);
+    setSavedScanError(null);
+    try {
+      const response = await fetch(`/api/breakout/live-scan/history/${encodeURIComponent(id)}`);
+      const data = await response.json();
+      if (!response.ok || !data?.ok || !data.snapshot) {
+        throw new Error(data?.error || `Saved scan request failed (HTTP ${response.status}).`);
+      }
+      setSavedScanSnapshot(data.snapshot);
+      setSelectedSavedScanId(id);
+    } catch (error) {
+      setSavedScanError(error instanceof Error ? error.message : 'Saved live scan could not be loaded.');
+    } finally {
+      setSavedScanLoading(false);
+    }
+  };
+
+  const loadSavedScanHistory = async () => {
+    try {
+      const response = await fetch('/api/breakout/live-scan/history');
+      const data = await response.json();
+      if (!response.ok || !data?.ok || !Array.isArray(data.snapshots)) {
+        throw new Error(data?.error || `Saved scan history request failed (HTTP ${response.status}).`);
+      }
+      const snapshots = data.snapshots as BreakoutLiveScanSummary[];
+      setSavedScanHistory(snapshots);
+      if (snapshots[0]) {
+        setSelectedSavedScanId(snapshots[0].id);
+        await loadSavedScanSnapshot(snapshots[0].id);
+      }
+    } catch (error) {
+      setSavedScanError(error instanceof Error ? error.message : 'Saved live scan history is unavailable.');
+    }
+  };
+
+  const exportSavedScanSnapshot = () => {
+    if (!savedScanSnapshot) return;
+    const blob = new Blob([JSON.stringify(savedScanSnapshot, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `breakout_live_scan_${savedScanSnapshot.marketDate}_${savedScanSnapshot.timestamp.replace(/:/g, '-')}.json`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
+
   const fetchStatus = () => {
     setLoadingStatus(true);
     setDataStatus(null);
@@ -189,6 +248,13 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
           setPaperTradesLoaded(true);
         }
         setLiveScanTimestamp(d.timestamp || new Date().toLocaleTimeString());
+        if (d.scanSnapshot) {
+          setSavedScanHistory(current => [
+            d.scanSnapshot,
+            ...current.filter(snapshot => snapshot.id !== d.scanSnapshot.id)
+          ]);
+        }
+        if (d.scanArchiveError) setSavedScanError(d.scanArchiveError);
       })
       .catch(error => {
         setCandidates([]);
@@ -209,6 +275,7 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
   // Auto-scan timer
   useEffect(() => {
     fetchStatus();
+    loadSavedScanHistory();
     executeLiveScan();
   }, []);
 
@@ -984,6 +1051,117 @@ export default function BreakoutScannerTab({ sessionToken }: BreakoutScannerTabP
             </div>
           )}
         </div>
+      </div>
+
+      <div className="bg-slate-900/60 border border-slate-800 rounded-2xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-lg font-bold text-white">Saved Live Scan History</h3>
+            <p className="text-xs text-slate-400 mt-1">
+              Verified MStock scan results and their one-minute candles are stored on this app server for up to 30 days, subject to a 2,000-scan limit.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Saved live scan"
+              value={selectedSavedScanId}
+              onChange={event => setSelectedSavedScanId(event.target.value)}
+              className="max-w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white"
+            >
+              <option value="">Choose a saved scan</option>
+              {savedScanHistory.map(snapshot => (
+                <option key={snapshot.id} value={snapshot.id}>
+                  {snapshot.marketDate} {snapshot.timestamp} IST · {snapshot.candidateCount} symbols
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => void loadSavedScanSnapshot(selectedSavedScanId)}
+              disabled={!selectedSavedScanId || savedScanLoading}
+              className="rounded-lg bg-cyan-700 px-3 py-2 text-xs font-semibold text-white hover:bg-cyan-600 disabled:opacity-50"
+            >
+              {savedScanLoading ? 'Loading…' : 'Load scan'}
+            </button>
+            <button
+              type="button"
+              onClick={loadSavedScanHistory}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+            >
+              Refresh history
+            </button>
+            <button
+              type="button"
+              onClick={exportSavedScanSnapshot}
+              disabled={!savedScanSnapshot}
+              className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
+            >
+              Download candles JSON
+            </button>
+          </div>
+        </div>
+
+        {savedScanError && (
+          <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+            {savedScanError}
+          </div>
+        )}
+
+        {savedScanHistory.length === 0 && !savedScanError && (
+          <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
+            No live scan snapshots have been archived yet. A snapshot is saved after a successful MStock scan.
+          </p>
+        )}
+
+        {savedScanSnapshot && (
+          <div className="space-y-3">
+            <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs text-amber-100">
+              Historical read-only snapshot · {savedScanSnapshot.marketDate} {savedScanSnapshot.timestamp} IST · saved {new Date(savedScanSnapshot.savedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST.
+              These prices are for review only and cannot be used for paper entries or live decisions.
+              <div className="mt-1 text-[10px] text-slate-400">{savedScanSnapshot.dataNotice}</div>
+            </div>
+            <div className="overflow-x-auto rounded-xl border border-slate-800">
+              <table className="w-full text-left text-xs text-slate-300">
+                <thead className="bg-slate-950 font-semibold uppercase tracking-wider text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2.5">Symbol</th>
+                    <th className="px-3 py-2.5">Close / VWAP</th>
+                    <th className="px-3 py-2.5">Open · High · Low</th>
+                    <th className="px-3 py-2.5">Category</th>
+                    <th className="px-3 py-2.5">Signal candle</th>
+                    <th className="px-3 py-2.5 text-right">Score</th>
+                    <th className="px-3 py-2.5 text-right">Saved bars</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800">
+                  {savedScanSnapshot.candidates.map(candidate => {
+                    const symbolSnapshot = savedScanSnapshot.symbols.find(item => item.symbol === candidate.symbol);
+                    const candleCount = savedScanSnapshot.candlesBySymbol[candidate.symbol]?.length || 0;
+                    return (
+                      <tr key={candidate.symbol}>
+                        <td className="px-3 py-2.5 font-semibold text-white">{candidate.symbol}</td>
+                        <td className="px-3 py-2.5 font-mono">₹{candidate.currentPrice.toFixed(2)} / ₹{candidate.vwap.toFixed(2)}</td>
+                        <td className="px-3 py-2.5 font-mono">₹{candidate.open.toFixed(2)} · ₹{candidate.high.toFixed(2)} · ₹{candidate.low.toFixed(2)}</td>
+                        <td className="px-3 py-2.5">{candidate.category.replace(/_/g, ' ')}</td>
+                        <td className="px-3 py-2.5 font-mono">{candidate.lastCandleTime}</td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold">{candidate.score}</td>
+                        <td className="px-3 py-2.5 text-right font-mono">
+                          {candleCount}{symbolSnapshot?.hasFullPrefix ? '' : ' · partial'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {savedScanSnapshot.candidates.length === 0 && (
+                    <tr><td colSpan={7} className="px-3 py-6 text-center text-slate-500">This saved scan has no verified candidates.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <p className="text-[10px] text-slate-500">
+              The JSON export includes each symbol’s validated one-minute OHLCV candles up to that scan, plus the quote and indicator results. Missing symbols or incomplete candle prefixes remain marked as incomplete; data is not backfilled in the archive.
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Historical Backtest Runner for Breakout Strategy (Phase 6) */}

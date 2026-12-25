@@ -1,4 +1,4 @@
-import { readJsonApiResponse } from './apiResponse';
+import { apiJson } from './apiClient';
 
 export const MAX_TRADE_VERIFICATION_SNAPSHOTS = 20;
 
@@ -25,8 +25,7 @@ export function sortTradeVerificationSnapshots<T extends { savedAt: string }>(sn
 }
 
 async function readSnapshotJson<T>(url: string, action: string): Promise<T> {
-  const response = await fetch(url);
-  const data = await readJsonApiResponse<{ ok: boolean; error?: string } & T>(response, action);
+  const { response, data } = await apiJson<{ ok: boolean; error?: string } & T>(url, action);
   if (!response.ok || !data?.ok) {
     throw new Error(data?.error || `${action} failed (HTTP ${response.status}).`);
   }

@@ -36,6 +36,10 @@ describe('MStock Type B API payload contracts & codebase invariants', () => {
       const quote = buildMStockTypeBQuoteRequest('OHLC', ex, ['12345']);
       assert.equal(quote.path, '/openapi/typeb/instruments/quote');
       assert.deepEqual(quote.parameters.exchangeTokens, { [ex]: ['12345'] });
+
+      const ltpQuote = buildMStockTypeBQuoteRequest('LTP', ex, ['12345', '67890']);
+      assert.equal(ltpQuote.parameters.mode, 'LTP');
+      assert.deepEqual(ltpQuote.parameters.exchangeTokens, { [ex]: ['12345', '67890'] });
     }
   });
 

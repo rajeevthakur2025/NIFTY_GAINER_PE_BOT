@@ -74,6 +74,7 @@ from .models import (
     FundSummary,
     Profile,
     APIResponse,
+    GainerLoser,
 )
 
 # --- Logging ---
@@ -769,6 +770,109 @@ class MStockClient(LoggerMixin):
             return []
 
         return self.get_quotes(exchange_tokens, mode="FULL")
+
+    # =========================================================================
+    # GAINERS / LOSERS METHODS
+    # =========================================================================
+
+    def get_gainers_losers(
+        self,
+        exchange: int = 1,
+        security_id_code: int = 0,
+        segment: int = 1,
+        type_flag: str = "G",
+    ) -> List[GainerLoser]:
+        """
+        Get top gainers or losers from mStock.
+
+        Args:
+            exchange: Exchange code (1=NSE, 4=BSE). Default: 1 (NSE).
+            security_id_code: Index code (0=ALL, 8=NIFTY 50, 13=NIFTY 200, etc.). Default: 0 (ALL).
+            segment: Market segment (1=NSE, 2=BSE). Default: 1 (NSE).
+            type_flag: "G" for Gainers, "L" for Losers. Default: "G".
+
+        Returns:
+            List of GainerLoser objects sorted by percentage change.
+
+        Example:
+            # Get NSE NIFTY 50 top gainers
+            gainers = client.get_gainers_losers(exchange=1, security_id_code=8, segment=1, type_flag="G")
+
+            # Get BSE ALL top losers
+            losers = client.get_gainers_losers(exchange=4, security_id_code=0, segment=2, type_flag="L")
+        """
+        payload = {
+            "Exchange": exchange,
+            "SecurityIdCode": security_id_code,
+            "segment": segment,
+            "TypeFlag": type_flag,
+        }
+
+        # This is a Type A endpoint but uses Type B auth headers
+        response = self.post("/losergainer", json=payload)
+
+        gainers_losers = []
+        if response.data and isinstance(response.data, dict):
+            data = response.data.get("data", [])
+            if isinstance(data, list):
+                for item in data:
+                    gainers_losers.append(GainerLoser.from_api_response(item))
+
+        return gainers_losers
+
+    def get_top_gainers(
+        self,
+        exchange: int = 1,
+        security_id_code: int = 0,
+        segment: int = 1,
+        limit: int = 20,
+    ) -> List[GainerLoser]:
+        """
+        Get top gainers (convenience method).
+
+        Args:
+            exchange: Exchange code (1=NSE, 4=BSE). Default: 1 (NSE).
+            security_id_code: Index code (0=ALL, 8=NIFTY 50, 13=NIFTY 200, etc.). Default: 0 (ALL).
+            segment: Market segment (1=NSE, 2=BSE). Default: 1 (NSE).
+            limit: Maximum number of results to return. Default: 20.
+
+        Returns:
+            List of top GainerLoser objects (gainers only, sorted by % change desc).
+        """
+        gainers = self.get_gainers_losers(
+            exchange=exchange,
+            security_id_code=security_id_code,
+            segment=segment,
+            type_flag="G",
+        )
+        return gainers[:limit]
+
+    def get_top_losers(
+        self,
+        exchange: int = 1,
+        security_id_code: int = 0,
+        segment: int = 1,
+        limit: int = 20,
+    ) -> List[GainerLoser]:
+        """
+        Get top losers (convenience method).
+
+        Args:
+            exchange: Exchange code (1=NSE, 4=BSE). Default: 1 (NSE).
+            security_id_code: Index code (0=ALL, 8=NIFTY 50, 13=NIFTY 200, etc.). Default: 0 (ALL).
+            segment: Market segment (1=NSE, 2=BSE). Default: 1 (NSE).
+            limit: Maximum number of results to return. Default: 20.
+
+        Returns:
+            List of top GainerLoser objects (losers only, sorted by % change asc).
+        """
+        losers = self.get_gainers_losers(
+            exchange=exchange,
+            security_id_code=security_id_code,
+            segment=segment,
+            type_flag="L",
+        )
+        return losers[:limit]
 
     # =========================================================================
     # ORDER METHODS

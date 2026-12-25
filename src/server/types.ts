@@ -42,7 +42,7 @@ interface LivePeTrade {
   sessionId: string | null;
   tradeDate: string;
   underlyingSymbol: string;
-  strategyType?: 'NIFTY_OPENING_DROP' | 'FNO_OPENING_BREAK';
+  strategyType?: 'NIFTY_OPENING_DROP' | 'FNO_OPENING_BREAK' | 'POC_FNO_OPEN_BREAK';
   rank: number;
   peSymbol: string;
   peToken: string;

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, CheckCheck, ChevronDown, ChevronRight, Download, RefreshCw, Shield } from 'lucide-react';
 import { getIstDateString } from '../breakout/liveQuote';
 import { readJsonApiResponse } from '../utils/apiResponse';
+import { apiFetch as fetch } from '../utils/apiClient';
 import {
   listTradeVerificationSnapshots,
   loadTradeVerificationSnapshot,

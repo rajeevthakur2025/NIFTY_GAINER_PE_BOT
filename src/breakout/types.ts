@@ -107,3 +107,31 @@ export interface LiveBreakoutScanItem {
   bidAskImbalance: number | null;
 }
 
+export interface BreakoutLiveScanArchiveSymbol {
+  symbol: string;
+  token: string;
+  lastCandleTimestamp: number;
+  hasFullPrefix: boolean;
+  ohlcQuote: { open: number; high: number; low: number } | null;
+  receivedAt: string;
+}
+
+export interface BreakoutLiveScanSummary {
+  id: string;
+  marketDate: string;
+  timestamp: string;
+  savedAt: string;
+  isLiveMStockData: boolean;
+  candidateCount: number;
+  candleSymbolCount: number;
+}
+
+export interface BreakoutLiveScanSnapshot extends BreakoutLiveScanSummary {
+  dataNotice: string;
+  dataReceivedAt: string | null;
+  totalScanned: number;
+  candidates: LiveBreakoutScanItem[];
+  symbols: BreakoutLiveScanArchiveSymbol[];
+  candlesBySymbol: Record<string, Array<BreakoutCandleBar & { timestamp: number }>>;
+}
+

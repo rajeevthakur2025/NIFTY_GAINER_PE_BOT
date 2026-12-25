@@ -31,6 +31,18 @@ export type MStockDataDownloadInterval = 'ONE_MINUTE' | 'FIVE_MINUTE' | 'ONE_DAY
 export type MStockDataDownloadQuoteMode = 'LTP' | 'OHLC';
 export type MStockIndexInstrumentKey = 'NIFTY50' | 'BANKNIFTY';
 
+export const MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS = 25;
+
+export function toggleMStockInstrumentSelection<T extends { token: string; exchange: string }>(
+  selected: T[],
+  instrument: T
+): T[] {
+  const index = selected.findIndex(item => item.exchange === instrument.exchange && item.token === instrument.token);
+  if (index >= 0) return selected.filter((_, selectedIndex) => selectedIndex !== index);
+  if (selected.length >= MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS) return selected;
+  return [...selected, instrument];
+}
+
 export const MSTOCK_INDEX_INSTRUMENTS: Record<MStockIndexInstrumentKey, { label: string; aliases: readonly string[] }> = {
   NIFTY50: { label: 'NIFTY 50', aliases: ['NIFTY50'] },
   BANKNIFTY: { label: 'NIFTY BANK', aliases: ['NIFTYBANK', 'BANKNIFTY'] }

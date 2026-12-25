@@ -402,6 +402,41 @@ class ExpiryDate:
 
 
 @dataclass
+class GainerLoser:
+    """Top gainer or loser data from the gainers/losers API."""
+    exchange: str
+    segment: str
+    security_id: int
+    ltp: float
+    per_change: float
+    change: float
+    volume: int
+    symbol_name: str
+    symbol: str
+    isin: str
+    instrument: str
+    series: str
+
+    @classmethod
+    def from_api_response(cls, data: dict) -> "GainerLoser":
+        """Create GainerLoser from API response."""
+        return cls(
+            exchange=data.get("exchange", ""),
+            segment=data.get("segment", ""),
+            security_id=int(data.get("security_id", 0)),
+            ltp=float(data.get("ltp", 0)),
+            per_change=float(data.get("per_change", 0)),
+            change=float(data.get("change", 0)),
+            volume=int(data.get("volume", 0)),
+            symbol_name=data.get("symbol_name", ""),
+            symbol=data.get("symbol", ""),
+            isin=data.get("isin", ""),
+            instrument=data.get("instrument", ""),
+            series=data.get("series", ""),
+        )
+
+
+@dataclass
 class APIResponse:
     """Standardized API response wrapper."""
     status: bool

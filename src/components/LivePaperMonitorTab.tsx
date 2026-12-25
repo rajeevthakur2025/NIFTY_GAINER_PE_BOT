@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import { apiFetch as fetch } from '../utils/apiClient';
 import {
   Activity,
   Shield,
@@ -14,12 +15,26 @@ import {
 } from 'lucide-react';
 import EntryTimeWindowFields from './EntryTimeWindowFields';
 import FnoOpeningBreakStrategy from './FnoOpeningBreakStrategy';
+import FnoScannerTab from './FnoScannerTab';
 import { getIstDateString, isFreshMStockCandle, isFreshMStockCandleSeries } from '../breakout/liveQuote';
+import {
+  useNiftyLiveMonitor,
+  type LiveCandleBar,
+  type LivePeContract,
+  type LivePeTrade,
+  type LiveRankedStock,
+  type NiftyHistoryAuditRecord,
+  type NiftyHistoryAuditResponse,
+  type PaperTradeRecord
+} from '../hooks/useNiftyLiveMonitor';
+import { useFnoOpeningBreakMonitor } from '../hooks/useFnoOpeningBreakMonitor';
 import { logAppAction } from '../utils/appLogger';
 import { getOpeningDropPct, isQualifyingOpeningDrop, isValidOpeningDropThresholdPct } from '../utils/livePaperEntry';
+import { getNiftyScanProgressStatus } from '../utils/niftyLiveMonitorState';
 import { LIVE_PE_PROFIT_TARGET_PCT } from '../utils/livePeExit';
 import { evaluateLiveTradeDiagnostic, type LiveTradeScanDiagnostic } from '../utils/liveTradeExplainer';
 import type { Nifty50HistoryAuditRow } from '../utils/nifty50HistoryAudit';
+import type { NiftyLiveScanSnapshot, NiftyLiveScanSummary } from '../utils/niftyLiveScanArchive';
 import {
   DEFAULT_ENTRY_END,
   DEFAULT_ENTRY_START,
@@ -27,117 +42,6 @@ import {
   isValidEntryTimeWindow,
   isWithinEntryTimeWindow
 } from '../utils/entryTimeWindow';
-
-interface LiveRankedStock {
-  rank: number;
-  symbol: string;
-  instrumentToken: string;
-  marketDate: string;
-  lastCandleTime: string;
-  lastCandleTimestamp: number;
-  prevCloseDate: string;
-  dataSource: 'MSTOCK_INTRADAY';
-  open: number;
-  high: number;
-  low: number;
-  prevClose: number;
-  ltp: number;
-  gapPct: number;
-  intradayChangePct: number;
-}
-
-interface NiftyHistoryAuditRecord extends Nifty50HistoryAuditRow {
-  rankAtOpen: number | null;
-  rankByDay: number | null;
-}
-
-interface NiftyHistoryAuditResponse {
-  marketDate: string;
-  dataSource: 'MSTOCK_TYPEB_HISTORICAL';
-  requestedAt: string;
-  totalSymbols: number;
-  verifiedCount: number;
-  partialCount: number;
-  unavailableCount: number;
-  dataNotice: string;
-  rows: NiftyHistoryAuditRecord[];
-}
-
-interface LiveCandleBar {
-  time: string;
-  timestamp?: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-}
-
-interface LivePeContract {
-  symbol: string;
-  token: string;
-  strike: number;
-  expiry: string;
-  lotSize: number;
-  ltp: number | null;
-  marketDate: string;
-  lastCandleTime: string | null;
-}
-
-interface LivePeTrade {
-  id: string;
-  tradeDate: string;
-  underlyingSymbol: string;
-  strategyType?: 'NIFTY_OPENING_DROP' | 'FNO_OPENING_BREAK';
-  rank: number;
-  peSymbol: string;
-  lotSize: number;
-  quantity: number;
-  openingDropPct: number;
-  waitMinutes: number;
-  targetProfitPct: number;
-  entryStartTime?: string;
-  entryEndTime?: string;
-  entryAtMs: number;
-  entryFilledAtMs?: number | null;
-  exitAtMs: number;
-  hardExitAtMs?: number;
-  entryOrderId: string | null;
-  entryOrderTag: string;
-  entryFilledQty: number;
-  entryAveragePrice: number | null;
-  currentPrice: number | null;
-  currentPriceAsOfMs?: number | null;
-  exitOrderId: string | null;
-  exitOrderTag: string;
-  exitFilledQty: number;
-  exitAveragePrice: number | null;
-  status: string;
-  exitReason: string | null;
-  error: string | null;
-}
-
-interface PaperTradeRecord {
-  id: string;
-  date: string;
-  rank: number;
-  underlyingSymbol: string;
-  peSymbol: string;
-  lotSize: number;
-  entryTime: string;
-  entryPrice: number;
-  currentPrice: number;
-  priceAsOfMs?: number;
-  exitTime: string | null;
-  exitPrice: number | null;
-  waitMinutes: number;
-  entryAtMs?: number;
-  hardExitAtMs?: number;
-  targetProfitPct?: number;
-  status: 'OPEN_PAPER' | 'CLOSED_PAPER';
-  reason: string;
-  pnl: number;
-}
 
 interface LivePaperMonitorTabProps {
   sessionToken: string | null;
@@ -147,6 +51,7 @@ interface LivePaperMonitorTabProps {
   openingDropThresholdPct: number;
   selectedRanks: number[];
   stockLotSizes: Record<string, number>;
+  presentation?: 'legacy' | 'fno-scanner';
 }
 
 export default function LivePaperMonitorTab({
@@ -156,166 +61,133 @@ export default function LivePaperMonitorTab({
   waitMinutes,
   openingDropThresholdPct,
   selectedRanks,
-  stockLotSizes
+  stockLotSizes,
+  presentation = 'legacy'
 }: LivePaperMonitorTabProps) {
-  const [envStatus, setEnvStatus] = useState<{
-    liveTradingEnabled: boolean;
-    liveOrderSupported: boolean;
-  } | null>(null);
-
-  const [maskedClient, setMaskedClient] = useState('');
-
-  // Live Market Scanner & Candles State
-  const [isPolling, setIsPolling] = useState(false);
-  const [pollLoading, setPollLoading] = useState(false);
-  const [autoPaperTrade, setAutoPaperTrade] = useState(true);
-  const [autoLiveTrade, setAutoLiveTrade] = useState(false);
-  const [liveEntryStartTime, setLiveEntryStartTime] = useState(() => localStorage.getItem('mstock_live_entry_start') || DEFAULT_ENTRY_START);
-  const [liveEntryEndTime, setLiveEntryEndTime] = useState(() => localStorage.getItem('mstock_live_entry_end') || DEFAULT_ENTRY_END);
-  const [livePeTrades, setLivePeTrades] = useState<LivePeTrade[]>([]);
-  const [livePeTradesLoaded, setLivePeTradesLoaded] = useState(false);
-  const [liveTradeError, setLiveTradeError] = useState<string | null>(null);
-  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
-  const [feedError, setFeedError] = useState<string | null>(null);
-  const [scanMarketDate, setScanMarketDate] = useState<string | null>(null);
-  const [scanDataNotice, setScanDataNotice] = useState<string | null>(null);
-  const [freshnessNow, setFreshnessNow] = useState(Date.now());
-  const [rankedStocks, setRankedStocks] = useState<LiveRankedStock[]>([]);
-  const [scanDiagnostics, setScanDiagnostics] = useState<LiveTradeScanDiagnostic[]>([]);
-  const [historyAuditDate, setHistoryAuditDate] = useState(() => getIstDateString());
-  const [historyAuditLoading, setHistoryAuditLoading] = useState(false);
-  const [historyAuditError, setHistoryAuditError] = useState<string | null>(null);
-  const [historyAudit, setHistoryAudit] = useState<NiftyHistoryAuditResponse | null>(null);
-  const [inspectedSymbol, setInspectedSymbol] = useState<string>('');
-  const [spotCandles, setSpotCandles] = useState<LiveCandleBar[]>([]);
-  const [selectedOpeningCandle, setSelectedOpeningCandle] = useState<LiveCandleBar | null>(null);
-  const [selectedOpeningCandleSource, setSelectedOpeningCandleSource] = useState<LiveTradeScanDiagnostic['openingCandleSource']>(null);
-  const [peContract, setPeContract] = useState<LivePeContract | null>(null);
-  const [peCandles, setPeCandles] = useState<LiveCandleBar[]>([]);
-  const [breakdownStatus, setBreakdownStatus] = useState<string>('Waiting for live 09:15–09:16 candle check');
+  const nifty = useNiftyLiveMonitor({
+    sessionToken,
+    onSessionTokenChange,
+    waitMinutes,
+    openingDropThresholdPct,
+    selectedRanks,
+    stockLotSizes
+  });
+  const {
+    envStatus,
+    setEnvStatus,
+    maskedClient,
+    setMaskedClient,
+    isPolling,
+    setIsPolling,
+    pollLoading,
+    setPollLoading,
+    autoPaperTrade,
+    setAutoPaperTrade,
+    autoLiveTrade,
+    setAutoLiveTrade,
+    liveEntryStartTime,
+    setLiveEntryStartTime,
+    liveEntryEndTime,
+    setLiveEntryEndTime,
+    livePeTrades,
+    setLivePeTrades,
+    livePeTradesLoaded,
+    setLivePeTradesLoaded,
+    liveTradeError,
+    setLiveTradeError,
+    lastUpdated,
+    setLastUpdated,
+    feedError,
+    setFeedError,
+    scanMarketDate,
+    setScanMarketDate,
+    scanDataNotice,
+    setScanDataNotice,
+    freshnessNow,
+    rankedStocks,
+    setRankedStocks,
+    scanDiagnostics,
+    setScanDiagnostics,
+    savedNiftyScans,
+    setSavedNiftyScans,
+    selectedSavedNiftyScanId,
+    setSelectedSavedNiftyScanId,
+    savedNiftySnapshot,
+    setSavedNiftySnapshot,
+    savedNiftyLoading,
+    setSavedNiftyLoading,
+    savedNiftyError,
+    setSavedNiftyError,
+    historyAuditDate,
+    setHistoryAuditDate,
+    historyAuditLoading,
+    setHistoryAuditLoading,
+    historyAuditError,
+    setHistoryAuditError,
+    historyAudit,
+    setHistoryAudit,
+    inspectedSymbol,
+    setInspectedSymbol,
+    spotCandles,
+    setSpotCandles,
+    selectedOpeningCandle,
+    setSelectedOpeningCandle,
+    selectedOpeningCandleSource,
+    setSelectedOpeningCandleSource,
+    peContract,
+    setPeContract,
+    peCandles,
+    setPeCandles,
+    breakdownStatus,
+    setBreakdownStatus,
+    paperTrades,
+    setPaperTrades,
+    hasUnresolvedLiveTrades,
+    niftyLivePeTrades,
+    unresolvedLivePositionFallback,
+    hasNiftyUnresolvedPositions,
+    hasOpenPaperTrades,
+    isLiveEntryWindowValid,
+    isOpeningDropThresholdValid,
+    isFreshPaperPrice,
+    isFreshLiveTradePrice,
+    isFreshSelectedPeCandle,
+    checkServerStatus,
+    fetchLivePeTrades,
+    loadSavedNiftySnapshot,
+    refreshSavedNiftyScans,
+    downloadSavedNiftySnapshot,
+    fetchLiveMarketSnapshot: runNiftySnapshot,
+    fetchNiftyHistoryAudit: runNiftyHistoryAudit,
+    exportNiftyHistoryAuditCsv: downloadNiftyAuditCsv,
+    handleManualPaperEnter: enterNiftyPaperTrade,
+    handleClosePaperTrade: closeNiftyPaperTrade,
+    exportPaperTradesCsv: downloadNiftyPaperTradesCsv
+  } = nifty;
   const [hasFnoUnresolvedPositions, setHasFnoUnresolvedPositions] = useState(() =>
     localStorage.getItem('mstock_fno_unresolved_positions') === 'true'
   );
-
-  // Simulated Paper Trade Blotter
-  const [paperTrades, setPaperTrades] = useState<PaperTradeRecord[]>(() => {
-    const saved = localStorage.getItem('mstock_live_paper_trades');
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch {
-        return [];
-      }
-    }
-    return [];
+  const fnoMonitor = useFnoOpeningBreakMonitor({
+    sessionToken,
+    liveTradingEnabled: Boolean(envStatus?.liveTradingEnabled),
+    liveOrderSupported: Boolean(envStatus?.liveOrderSupported),
+    onUnresolvedPositionsChange: value => {
+      localStorage.setItem('mstock_fno_unresolved_positions', String(value));
+      setHasFnoUnresolvedPositions(value);
+    },
+    onLiveTradesRefresh: fetchLivePeTrades
   });
-
-  useEffect(() => {
-    localStorage.setItem('mstock_live_paper_trades', JSON.stringify(paperTrades));
-  }, [paperTrades]);
-
-  const hasUnresolvedLiveTrades = livePeTrades.some(trade => !['CLOSED', 'ENTRY_REJECTED', 'ENTRY_CANCELLED'].includes(trade.status));
-  const niftyLivePeTrades = livePeTrades.filter(trade => trade.strategyType !== 'FNO_OPENING_BREAK');
-  const hasPersistedUnresolvedPosition = localStorage.getItem('mstock_unresolved_positions') === 'true';
-  const unresolvedLivePositionFallback = !livePeTradesLoaded && hasPersistedUnresolvedPosition;
-  const hasOpenPaperTrades = paperTrades.some(trade => trade.status === 'OPEN_PAPER');
-  const hasUnresolvedPositions = hasUnresolvedLiveTrades || unresolvedLivePositionFallback || hasOpenPaperTrades || hasFnoUnresolvedPositions;
-  const isLiveEntryWindowValid = isValidEntryTimeWindow(liveEntryStartTime, liveEntryEndTime);
-  const isOpeningDropThresholdValid = isValidOpeningDropThresholdPct(openingDropThresholdPct);
-  const isFreshPaperPrice = (trade: PaperTradeRecord) => {
-    return isFreshMStockCandle(trade.date, trade.priceAsOfMs, freshnessNow);
-  };
-  const isFreshLiveTradePrice = (trade: LivePeTrade) => {
-    return isFreshMStockCandle(trade.tradeDate, trade.currentPriceAsOfMs, freshnessNow);
-  };
-  const latestSelectedPeCandle = peCandles[peCandles.length - 1];
-  const isFreshSelectedPeCandle = Boolean(
-    latestSelectedPeCandle &&
-    isFreshMStockCandle(latestSelectedPeCandle.time.slice(0, 10), latestSelectedPeCandle.timestamp, freshnessNow)
-  );
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setFreshnessNow(Date.now()), 5_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    if (!rankedStocks.length) return;
-    const latestSpot = spotCandles[spotCandles.length - 1];
-    const latestPe = peCandles[peCandles.length - 1];
-    const rankDataStale = rankedStocks.some(stock => !isFreshMStockCandle(stock.marketDate, stock.lastCandleTimestamp, freshnessNow));
-    const selectedDataStale = Boolean(
-      (latestSpot && !isFreshMStockCandleSeries(spotCandles, freshnessNow)) ||
-      (latestPe && !isFreshMStockCandleSeries(peCandles, freshnessNow))
-    );
-    if (rankDataStale || selectedDataStale) {
-      setRankedStocks([]);
-      setSpotCandles([]);
-      setSelectedOpeningCandle(null);
-      setSelectedOpeningCandleSource(null);
-      setPeCandles([]);
-      setPeContract(null);
-      setScanMarketDate(null);
-      setScanDataNotice('Displayed MStock candles have expired or are no longer from today; market values were cleared. Refresh to load verified current-session data.');
-      setFeedError('Market data exceeded the 120-second freshness limit.');
-    }
-  }, [freshnessNow, rankedStocks, spotCandles, peCandles]);
+  const hasUnresolvedPositions = hasNiftyUnresolvedPositions || hasFnoUnresolvedPositions;
+  const hasUnresolvedNiftyLiveTrades = niftyLivePeTrades.some(trade => !['CLOSED', 'ENTRY_REJECTED', 'ENTRY_CANCELLED'].includes(trade.status));
 
   useEffect(() => {
     onUnresolvedPositionsChange(hasUnresolvedPositions);
   }, [hasUnresolvedPositions, onUnresolvedPositionsChange]);
 
-  const pollTimerRef = useRef<number | null>(null);
-  const pollInFlightRef = useRef<boolean>(false);
-  const inspectedSymbolRef = useRef<string>('');
-  inspectedSymbolRef.current = inspectedSymbol;
+  const pollInFlightRef = useRef(false);
+  const inspectedSymbolRef = useRef('');
   const liveEntryAttemptsRef = useRef<Set<string>>(new Set());
-
-  const checkServerStatus = async () => {
-    try {
-      const headers: Record<string, string> = {};
-      if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-      const resp = await fetch('/api/mstock/status', { headers });
-      const data = await resp.json();
-      if (data?.ok) {
-        setEnvStatus({
-          liveTradingEnabled: Boolean(data.liveTradingEnabled),
-          liveOrderSupported: Boolean(data.liveOrderSupported)
-        });
-        if (data.sessionClientCodeMasked) setMaskedClient(data.sessionClientCodeMasked);
-      }
-    } catch {
-      // Server status check failed silently
-    }
-  };
-
-  const fetchLivePeTrades = async () => {
-    if (!sessionToken) return;
-    try {
-      const resp = await fetch('/api/mstock/live-pe-trades', {
-        headers: { Authorization: `Bearer ${sessionToken}` }
-      });
-      const data = await resp.json();
-      if (resp.ok && data?.ok) {
-        setLivePeTrades(Array.isArray(data.trades) ? data.trades : []);
-        setLivePeTradesLoaded(true);
-      }
-    } catch (err: any) {
-      setLiveTradeError(err?.message || 'Could not refresh live broker trade status.');
-    }
-  };
-
-  useEffect(() => {
-    checkServerStatus();
-  }, [sessionToken]);
-
-  useEffect(() => {
-    if (sessionToken) fetchLivePeTrades();
-    else {
-      setLivePeTrades([]);
-      setLivePeTradesLoaded(false);
-    }
-  }, [sessionToken]);
+  inspectedSymbolRef.current = inspectedSymbol;
 
   const handleDisconnect = async () => {
     let confirmedHandoff = false;
@@ -389,6 +261,14 @@ export default function LivePaperMonitorTab({
         }
         return;
       }
+
+      if (scanJson.scanSnapshot) {
+        setSavedNiftyScans(current => [
+          scanJson.scanSnapshot,
+          ...current.filter(snapshot => snapshot.id !== scanJson.scanSnapshot.id)
+        ]);
+      }
+      if (scanJson.scanArchiveError) setSavedNiftyError(scanJson.scanArchiveError);
 
       const expectedMarketDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
       const ranked: LiveRankedStock[] = Array.isArray(scanJson.ranked) ? scanJson.ranked : [];
@@ -765,26 +645,6 @@ export default function LivePaperMonitorTab({
     }
   };
 
-  const latestFetchRef = useRef(fetchLiveMarketSnapshot);
-  latestFetchRef.current = fetchLiveMarketSnapshot;
-
-  useEffect(() => {
-    if (isPolling && sessionToken) {
-      latestFetchRef.current();
-      pollTimerRef.current = window.setInterval(() => {
-        latestFetchRef.current();
-      }, 30_000);
-    } else if (pollTimerRef.current) {
-      clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-    return () => {
-      if (pollTimerRef.current) {
-        clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-    };
-  }, [isPolling, sessionToken]);
 
   const fetchNiftyHistoryAudit = async () => {
     if (!sessionToken || !historyAuditDate) return;
@@ -1075,18 +935,72 @@ export default function LivePaperMonitorTab({
     { label: 'Selected PE contract has a verified lot size', passed: Boolean(peContract && Number.isInteger(peContract.lotSize) && peContract.lotSize > 0) },
     { label: 'Selected PE candle is fresh for today', passed: isFreshSelectedPeCandle }
   ] : [];
+  const unavailableNiftyCount = scanDiagnostics.filter(item => item.status === 'unavailable').length;
+  const scanHasNiftyResults = Boolean(scanMarketDate && scanDiagnostics.length > 0);
+  const niftyScanStatus = getNiftyScanProgressStatus({
+    connected: Boolean(sessionToken),
+    loading: pollLoading,
+    polling: isPolling,
+    hasResults: scanHasNiftyResults,
+    comparedCount: scanDiagnostics.length,
+    expectedCount: 50,
+    unavailableCount: unavailableNiftyCount
+  });
+  const niftyScanProgress = niftyScanStatus === 'DISCONNECTED'
+    ? 'Connect MStock to compare the 50 NIFTY stocks against their previous closes.'
+    : niftyScanStatus === 'LOADING'
+    ? `MStock scan request is running. It returns the comparison together when complete; per-stock outcomes will appear below (${scanDiagnostics.length || 0}/50 results currently available).`
+    : niftyScanStatus === 'COMPLETE' || niftyScanStatus === 'INCOMPLETE'
+    ? `Compared ${scanDiagnostics.length} of 50 NIFTY symbols: ${rankedStocks.length} have fresh rankable data and ${unavailableNiftyCount} are unavailable. Last response ${lastUpdated || 'time unavailable'} IST.`
+    : niftyScanStatus === 'MONITORING'
+    ? 'Live polling is on; waiting for the first complete MStock scan response.'
+    : 'No current-session comparison is loaded. Start live polling or fetch a snapshot to compare the 50 stocks.';
+  const niftySelectionProgress = selectedExplainerRow
+    ? `Currently inspecting ${selectedExplainerRow.diagnostic.symbol}${selectedExplainerRow.diagnostic.rank ? ` · rank #${selectedExplainerRow.diagnostic.rank}` : ''}; ${selectedExplainerEvaluation?.rankSelected ? 'this matches a configured target rank' : `configured target ranks are ${selectedRanks.map(rank => `#${rank}`).join(', ') || 'none'}`}. Opening gap ${selectedExplainerRow.diagnostic.gapPct === null ? 'unavailable' : `${selectedExplainerRow.diagnostic.gapPct >= 0 ? '+' : ''}${selectedExplainerRow.diagnostic.gapPct.toFixed(2)}%`}.`
+    : `No inspected stock is available for target ranks ${selectedRanks.map(rank => `#${rank}`).join(', ') || 'none'} yet.`;
+  const niftyTriggerProgress = !selectedExplainerEvaluation
+    ? 'Waiting for a fresh ranked stock and its date-matched 09:15 candle.'
+    : selectedExplainerEvaluation.openingDropPct === null
+    ? 'The 09:15 opening-drop rule cannot be verified yet; the exact date-matched candle is missing or stale.'
+    : selectedExplainerEvaluation.openingDropPassed
+    ? `09:15 open-to-low drop passed: ${selectedExplainerEvaluation.openingDropPct.toFixed(2)}% (minimum ${openingDropThresholdPct.toFixed(2)}%).`
+    : `09:15 candle checked: drop ${selectedExplainerEvaluation.openingDropPct.toFixed(2)}% is below the ${openingDropThresholdPct.toFixed(2)}% threshold; this stock has no opening-drop signal.`;
+  const passedPaperGateCount = livePaperGateChecks.filter(check => check.passed).length;
+  const firstBlockedPaperGate = livePaperGateChecks.find(check => !check.passed);
+  const niftyPeProgress = !peContract
+    ? 'ATM PE contract not yet verified for the currently inspected stock.'
+    : `${peContract.symbol} selected${isFreshSelectedPeCandle ? ' with a fresh current-session candle' : ', but its current-session candle is missing or stale'}${peContract.ltp !== null ? ` · latest premium ₹${peContract.ltp.toFixed(2)}` : ''}.`;
+  const niftyEntryProgress = livePaperGateChecks.length === 0
+    ? 'Entry gates are waiting for a verifiable selected-stock result.'
+    : `${passedPaperGateCount}/${livePaperGateChecks.length} paper-entry gates pass${firstBlockedPaperGate ? `; waiting/blocked: ${firstBlockedPaperGate.label}` : '; all displayed paper gates pass'}.`;
+  const niftyWorkflowSteps = [
+    { title: '1 · Compare NIFTY 50', detail: niftyScanProgress, state: scanHasNiftyResults ? (unavailableNiftyCount ? 'BLOCKED' : 'DONE') : pollLoading ? 'ACTIVE' : 'WAITING' },
+    { title: '2 · Select configured rank', detail: niftySelectionProgress, state: selectedExplainerEvaluation?.rankSelected ? 'DONE' : selectedExplainerRow ? 'BLOCKED' : 'WAITING' },
+    { title: '3 · Check 09:15 drop', detail: niftyTriggerProgress, state: selectedExplainerEvaluation?.openingDropPassed ? 'DONE' : selectedExplainerEvaluation?.openingDropPct !== null && selectedExplainerEvaluation?.openingDropPct !== undefined ? 'BLOCKED' : 'WAITING' },
+    { title: '4 · Verify PE and entry gates', detail: `${niftyPeProgress} ${niftyEntryProgress}`, state: isFreshSelectedPeCandle && passedPaperGateCount === livePaperGateChecks.length && livePaperGateChecks.length > 0 ? 'DONE' : peContract || livePaperGateChecks.length > 0 ? 'ACTIVE' : 'WAITING' }
+  ];
+
+  if (presentation === 'fno-scanner') {
+    return (
+      <FnoScannerTab
+        sessionToken={sessionToken}
+        hasUnresolvedPositions={hasUnresolvedPositions}
+        monitor={fnoMonitor}
+      />
+    );
+  }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       {/* Header & Live Trading Status Banner */}
-      <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+      <div className="bg-slate-900/80 p-3 rounded-2xl border border-slate-800 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold text-white flex items-center gap-2">
             <Activity className="w-5 h-5 text-emerald-400" />
             Live Monitor
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            View Nifty 50 opening-gap ranks and paired PE candles. Paper trades are simulated; live orders require server opt-in and a separate arming control.
+            Two independent PE strategies with separate rankings, triggers, monitoring controls, and trade logs.
           </p>
         </div>
 
@@ -1108,26 +1022,40 @@ export default function LivePaperMonitorTab({
         </div>
       </div>
 
-      <div role="note" className="rounded-xl border border-slate-700 bg-slate-900/60 px-4 py-3 text-xs text-slate-300">
-        <strong className="text-cyan-300">Market-data source:</strong> MStock Type B current-session one-minute candles; previous close comes from the dated daily-candle history. The latest candle must be today’s IST session and at most 120 seconds old. Provider timestamps are not independently certified by the exchange; expired values are cleared.
+      <div role="note" className="rounded-xl border border-slate-700 bg-slate-900/60 px-3 py-2 text-[11px] text-slate-300">
+        <strong className="text-cyan-300">Data:</strong> MStock Type B current-session 1-minute candles; previous close from dated daily history. Require today’s IST candle ≤120 seconds old. Provider timestamps are not exchange-certified; expired values are cleared.
       </div>
+
+      <section aria-label="Shared Live Monitor status" className="grid gap-1 rounded-xl border border-slate-700 bg-slate-900/70 p-2 text-[11px] sm:grid-cols-3">
+        <div><span className="text-slate-500">MStock session</span><strong className={`ml-2 ${sessionToken ? 'text-emerald-300' : 'text-amber-300'}`}>{sessionToken ? `Connected${maskedClient ? ` · ${maskedClient}` : ''}` : 'Not connected'}</strong></div>
+        <div><span className="text-slate-500">NIFTY data</span><strong className={`ml-2 ${scanMarketDate === getIstDateString() && rankedStocks.length ? 'text-emerald-300' : pollLoading ? 'text-amber-300' : 'text-slate-300'}`}>{pollLoading ? 'Refreshing' : scanMarketDate === getIstDateString() && rankedStocks.length ? `Current · ${lastUpdated || 'verified'}` : 'No fresh scan loaded'}</strong></div>
+        <div role={hasUnresolvedPositions ? 'alert' : undefined}><span className="text-slate-500">Position coordination</span><strong className={`ml-2 ${hasUnresolvedPositions ? 'text-amber-200' : 'text-slate-300'}`}>{hasUnresolvedPositions ? 'Unresolved position — monitor / handoff required' : 'No unresolved positions'}</strong></div>
+      </section>
 
       {sessionToken && (
         <FnoOpeningBreakStrategy
           sessionToken={sessionToken}
           liveTradingEnabled={Boolean(envStatus?.liveTradingEnabled)}
           liveOrderSupported={Boolean(envStatus?.liveOrderSupported)}
-          onUnresolvedPositionsChange={value => {
-            localStorage.setItem('mstock_fno_unresolved_positions', String(value));
-            setHasFnoUnresolvedPositions(value);
-          }}
-          onLiveTradesRefresh={fetchLivePeTrades}
+          monitor={fnoMonitor}
         />
       )}
 
+      <section aria-labelledby="nifty50-live-strategy-title" className="space-y-3 rounded-2xl border border-emerald-500/25 bg-emerald-950/10 p-3">
+        <header className="flex flex-col gap-2 border-b border-emerald-500/15 pb-3 sm:flex-row sm:items-start sm:justify-between">
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-emerald-300">Strategy 1 · NIFTY universe</p>
+            <h3 id="nifty50-live-strategy-title" className="mt-1 text-base font-bold text-white">NIFTY 50 Opening-Gap Gainer → PE</h3>
+            <p className="mt-1 max-w-3xl text-[11px] leading-snug text-slate-400">
+              Separate from F&amp;O: rank NIFTY by opening gap, check the selected rank’s 09:15 drop, then verify its ATM PE and entry gates.
+            </p>
+          </div>
+          <span className="w-fit rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-[10px] font-semibold text-emerald-200">NIFTY 50 · own monitor and trade log</span>
+        </header>
+
       {/* Single-Place Auth Redirect Banner (when not yet authenticated) */}
       {!sessionToken && (
-        <div className="bg-slate-900/80 p-6 rounded-2xl border border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div className="bg-slate-900/80 p-3 rounded-2xl border border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h3 className="text-base font-bold text-white flex items-center gap-2">
               <Key className="w-4 h-4 text-cyan-400" />
@@ -1163,16 +1091,16 @@ export default function LivePaperMonitorTab({
       )}
 
       {hasUnresolvedPositions && (
-        <div role="status" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100">
+        <div role="status" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-100">
           An open paper/live position or unresolved broker order exists. Closing the browser pauses paper monitoring; live exits continue only while the server stays running and the MStock session remains authenticated. Disconnecting may interrupt automatic exits. A browser-close warning is enabled.
         </div>
       )}
 
       {/* Active Live Session Dashboard */}
       {sessionToken && (
-        <div className="space-y-6">
+        <div className="space-y-3">
           {/* Live Control Bar */}
-          <div className="bg-slate-900/80 p-5 rounded-2xl border border-slate-800 flex flex-wrap items-center justify-between gap-4">
+          <div className="bg-slate-900/80 p-3 rounded-2xl border border-slate-800 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
               <button
                 onClick={() => setIsPolling(!isPolling)}
@@ -1188,7 +1116,7 @@ export default function LivePaperMonitorTab({
               </button>
 
               <button
-                onClick={() => fetchLiveMarketSnapshot(inspectedSymbolRef.current || undefined)}
+                onClick={() => runNiftySnapshot(inspectedSymbol || undefined)}
                 disabled={pollLoading}
                 className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
               >
@@ -1238,6 +1166,31 @@ export default function LivePaperMonitorTab({
             </div>
           </div>
 
+          <section aria-label="NIFTY 50 strategy progress" className="rounded-2xl border border-emerald-500/25 bg-emerald-950/10 p-3">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-bold text-white">NIFTY 50 strategy progress</h4>
+                <p className="mt-1 text-[10px] text-slate-400">PE checks apply to the currently inspected stock only.</p>
+              </div>
+              <span className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${isPolling ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-300'}`}>
+                {isPolling ? 'POLLING ACTIVE' : 'POLLING PAUSED'}
+              </span>
+            </div>
+            <ol className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
+              {niftyWorkflowSteps.map(step => (
+                <li key={step.title} className={`rounded-lg border p-2 ${step.state === 'BLOCKED' ? 'border-rose-500/30 bg-rose-500/5' : step.state === 'DONE' ? 'border-emerald-500/30 bg-emerald-500/5' : step.state === 'ACTIVE' ? 'border-amber-500/30 bg-amber-500/5' : 'border-slate-800 bg-slate-950/70'}`}>
+                  <strong className={`block text-[11px] ${step.state === 'BLOCKED' ? 'text-rose-200' : step.state === 'DONE' ? 'text-emerald-200' : step.state === 'ACTIVE' ? 'text-amber-200' : 'text-slate-300'}`}>
+                    {step.state} · {step.title}
+                  </strong>
+                  <p className="mt-1 text-[10px] leading-snug text-slate-300">{step.detail}</p>
+                </li>
+              ))}
+            </ol>
+            <p className="mt-2 rounded-lg border border-slate-800 bg-slate-950/60 p-2 text-[10px] leading-snug text-slate-300">
+              <strong className="text-emerald-200">Current signal check:</strong> {breakdownStatus}
+            </p>
+          </section>
+
           {feedError && (
             <div role="alert" className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-xl text-xs text-amber-200 flex items-start gap-2.5">
               <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 flex-shrink-0" />
@@ -1253,7 +1206,7 @@ export default function LivePaperMonitorTab({
             </div>
           )}
 
-          <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-xl text-xs text-amber-100">
+          <div className="bg-amber-500/10 border border-amber-500/30 p-3 rounded-xl text-[11px] text-amber-100">
             <strong>Live-order status:</strong> Live entries use MStock Type B WebSocket Snap Quote depth for the selected PE contract. The matching NFO quote must have a current-IST-date exchange timestamp no more than 5 seconds old, valid two-sided depth, and a midpoint spread ≤0.50%. MStock supplies the timestamp; the app cannot independently certify it against the exchange, and a market order may still slip after the snapshot. Existing positions continue to be reconciled; target exits use fresh current-date PE candles and time/window exits remain active. There is no stop-loss; keep the server running and verify fills and positions in MStock.
             {envStatus?.liveTradingEnabled === false && <span className="block mt-1">The server environment gate is off (the default), so no new real entries can be submitted. Enabling it does not bypass the Type B session, explicit Live Monitor opt-in, signal, depth, or spread checks.</span>}
             {envStatus?.liveTradingEnabled && !envStatus.liveOrderSupported && <span className="block mt-1">The environment gate is on, but a currently authenticated Type B session and server WebSocket support are required before the live-order control can be armed.</span>}
@@ -1280,13 +1233,13 @@ export default function LivePaperMonitorTab({
           )}
 
           {/* Real Broker Order Blotter */}
-          <div className="bg-slate-900/80 rounded-2xl border border-amber-500/20 overflow-hidden">
-            <div className="p-4 border-b border-slate-800">
-              <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                <Shield className="w-4 h-4 text-amber-400" />
-                Nifty 50 Live PE Orders ({niftyLivePeTrades.length})
-              </h3>
-              <p className="text-xs text-slate-400 mt-1">Broker-reported order status and average fills. Rejected/uncertain exits require checking the MStock order book and open positions.</p>
+          <details open={hasUnresolvedNiftyLiveTrades} className="rounded-2xl border border-amber-500/20 bg-slate-900/80">
+            <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-amber-100">
+              <Shield className="mr-1.5 inline h-3.5 w-3.5 text-amber-400" />NIFTY live PE orders · {niftyLivePeTrades.length} total · {hasUnresolvedNiftyLiveTrades ? 'active' : 'no active orders'}
+            </summary>
+            <div className="overflow-hidden border-t border-slate-800">
+            <div className="p-3 border-b border-slate-800">
+              <p className="text-[11px] text-slate-400">Broker-reported status and fills. Check MStock’s order book and positions for rejected or uncertain exits.</p>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
@@ -1330,11 +1283,14 @@ export default function LivePaperMonitorTab({
                 </tbody>
               </table>
             </div>
-          </div>
+            </div>
+          </details>
 
           {/* Real Broker Order Blotter ends */}
 
-          <section aria-labelledby="nifty50-history-audit-title" className="bg-slate-900/80 rounded-2xl border border-slate-800 overflow-hidden">
+          <details className="rounded-2xl border border-slate-800 bg-slate-900/50 p-3">
+            <summary className="cursor-pointer text-sm font-semibold text-slate-200">Historical NIFTY 50 verification · date-matched opening and full-day comparison</summary>
+            <section aria-labelledby="nifty50-history-audit-title" className="mt-3 overflow-hidden rounded-xl border border-slate-800 bg-slate-900/80">
             <div className="p-4 border-b border-slate-800 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
               <div>
                 <h3 id="nifty50-history-audit-title" className="text-sm font-bold text-white">Historical Nifty 50 Opening-Gain Verification</h3>
@@ -1361,7 +1317,7 @@ export default function LivePaperMonitorTab({
                 </label>
                 <button
                   type="button"
-                  onClick={fetchNiftyHistoryAudit}
+                  onClick={runNiftyHistoryAudit}
                   disabled={!sessionToken || !historyAuditDate || historyAuditLoading}
                   className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold disabled:opacity-50"
                 >
@@ -1370,7 +1326,7 @@ export default function LivePaperMonitorTab({
                 {historyAudit && (
                   <button
                     type="button"
-                    onClick={exportNiftyHistoryAuditCsv}
+                    onClick={downloadNiftyAuditCsv}
                     className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5"
                   >
                     <Download className="w-3.5 h-3.5" /> Download CSV
@@ -1460,7 +1416,8 @@ export default function LivePaperMonitorTab({
             {!historyAudit && !historyAuditLoading && !historyAuditError && (
               <p className="p-5 text-center text-xs text-slate-500">Choose a market date and load the MStock candles to compare all 50 symbols. No historical values are shown until a fresh request completes.</p>
             )}
-          </section>
+            </section>
+          </details>
 
           {/* Breakdown Engine Signal Status */}
           <div className="bg-slate-900/80 p-4 rounded-xl border border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -1474,7 +1431,7 @@ export default function LivePaperMonitorTab({
                   ATM PE: {peContract.symbol} (last 1-min close: {isFreshSelectedPeCandle && peContract.ltp !== null ? `₹${peContract.ltp.toFixed(2)}` : 'Unavailable'}) · {peContract.marketDate} {peContract.lastCandleTime || 'no PE candle'} IST
                 </span>
                 <button
-                  onClick={handleManualPaperEnter}
+                  onClick={enterNiftyPaperTrade}
                   disabled={!isLiveEntryWindowValid || !isFreshSelectedPeCandle}
                   title={`Requires a fresh current-date PE candle and the ${liveEntryStartTime}–${liveEntryEndTime} IST window.`}
                   className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-sans font-semibold transition disabled:opacity-50"
@@ -1491,12 +1448,12 @@ export default function LivePaperMonitorTab({
             <div className="bg-slate-900/80 rounded-2xl border border-slate-800 overflow-hidden">
               <div className="p-4 border-b border-slate-800 flex items-center justify-between">
                 <div>
-                  <h3 className="text-sm font-bold text-white">Live Nifty 50 Opening Gap Scanner</h3>
-                  <p className="text-xs text-slate-400">Ranked by ((Open - PrevClose) / PrevClose) × 100</p>
+                  <h3 className="text-sm font-bold text-white">NIFTY 50 ranked stock comparison</h3>
+                  <p className="text-xs text-slate-400">All fresh, rankable symbols · ((Open − PrevClose) / PrevClose) × 100</p>
                 </div>
-                <span className="text-xs font-mono text-slate-400">{rankedStocks.length} stocks</span>
+                <span className="text-xs font-mono text-slate-400">{rankedStocks.length} ranked</span>
               </div>
-              <div className="overflow-x-auto max-h-80">
+              <div className="overflow-x-auto max-h-64">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-950/70 text-slate-400 border-b border-slate-800 sticky top-0">
@@ -1520,13 +1477,13 @@ export default function LivePaperMonitorTab({
                         </td>
                       </tr>
                     ) : (
-                      rankedStocks.slice(0, 15).map(s => {
+                      rankedStocks.map(s => {
                         const isTargetRank = selectedRanks.includes(s.rank);
                         const isInspected = s.symbol === inspectedSymbol;
                         return (
                           <tr
                             key={s.symbol}
-                            onClick={() => fetchLiveMarketSnapshot(s.symbol)}
+                            onClick={() => runNiftySnapshot(s.symbol)}
                             className={`cursor-pointer transition ${
                               isInspected
                                 ? 'bg-cyan-500/15'
@@ -1565,7 +1522,7 @@ export default function LivePaperMonitorTab({
                 </div>
                 <span className="text-xs font-mono text-slate-400">{spotCandles.length} bars</span>
               </div>
-              <div className="overflow-x-auto max-h-80">
+              <div className="overflow-x-auto max-h-64">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-950/70 text-slate-400 border-b border-slate-800 sticky top-0">
@@ -1605,7 +1562,116 @@ export default function LivePaperMonitorTab({
             </div>
           </div>
 
-          <section aria-labelledby="live-trade-explainer-title" className="bg-slate-900/80 rounded-2xl border border-cyan-500/20 overflow-hidden">
+          <details className="rounded-2xl border border-slate-800 bg-slate-900/50 p-3">
+            <summary className="cursor-pointer text-sm font-semibold text-slate-200">Saved NIFTY scan history · {savedNiftyScans.length} archived snapshots</summary>
+            <section aria-labelledby="saved-nifty-scans-title" className="mt-3 overflow-hidden rounded-xl border border-slate-800 bg-slate-900/80">
+            <div className="flex flex-col gap-3 border-b border-slate-800 p-4 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <h3 id="saved-nifty-scans-title" className="text-sm font-bold text-white">Saved NIFTY 50 Live Scans</h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  Scan ranks, per-stock diagnostics, and the candles fetched with that scan are saved on this server. Up to 30 days or 1,000 scans are retained.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Saved NIFTY 50 live scan"
+                  value={selectedSavedNiftyScanId}
+                  onChange={event => setSelectedSavedNiftyScanId(event.target.value)}
+                  className="max-w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="">Choose a saved scan</option>
+                  {savedNiftyScans.map(snapshot => (
+                    <option key={snapshot.id} value={snapshot.id}>
+                      {snapshot.marketDate} · {new Date(snapshot.dataReceivedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST · {snapshot.rankedCount} ranked
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void loadSavedNiftySnapshot(selectedSavedNiftyScanId)}
+                  disabled={!selectedSavedNiftyScanId || savedNiftyLoading}
+                  className="rounded-lg bg-cyan-700 px-3 py-2 text-xs font-semibold text-white hover:bg-cyan-600 disabled:opacity-50"
+                >
+                  {savedNiftyLoading ? 'Loading…' : 'Load scan'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void refreshSavedNiftyScans()}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+                >
+                  Refresh history
+                </button>
+                <button
+                  type="button"
+                  onClick={downloadSavedNiftySnapshot}
+                  disabled={!savedNiftySnapshot}
+                  className="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" /> Export full scan JSON
+                </button>
+              </div>
+            </div>
+
+            {savedNiftyError && (
+              <div role="alert" className="m-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                {savedNiftyError}
+              </div>
+            )}
+            {savedNiftyScans.length === 0 && !savedNiftyError && (
+              <p className="p-4 text-xs text-slate-400">No live scan snapshots have been archived yet. The next successful MStock NIFTY 50 scan will be saved automatically.</p>
+            )}
+            {savedNiftySnapshot && (
+              <div className="space-y-3 p-4">
+                <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs text-amber-100">
+                  Historical, read-only snapshot · {savedNiftySnapshot.marketDate} · received {new Date(savedNiftySnapshot.dataReceivedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST · saved {new Date(savedNiftySnapshot.savedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST.
+                  These historical values cannot be used for paper entries or live orders.
+                  <div className="mt-1 text-[10px] text-slate-400">{savedNiftySnapshot.dataNotice}</div>
+                </div>
+                <div className="max-h-80 overflow-auto rounded-xl border border-slate-800">
+                  <table className="w-full text-left text-xs">
+                    <thead className="sticky top-0 bg-slate-950 text-slate-400">
+                      <tr>
+                        <th className="p-2.5">Rank</th>
+                        <th className="p-2.5">Symbol</th>
+                        <th className="p-2.5 text-right">PrevClose</th>
+                        <th className="p-2.5 text-right">Open</th>
+                        <th className="p-2.5 text-right">LTP</th>
+                        <th className="p-2.5 text-right">Gap %</th>
+                        <th className="p-2.5">09:15 candle</th>
+                        <th className="p-2.5 text-right">Bars saved</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60 font-mono tabular-nums text-slate-300">
+                      {savedNiftySnapshot.ranked.map(stock => {
+                        const diagnostic = savedNiftySnapshot.diagnostics.find(item => item.symbol === stock.symbol);
+                        return (
+                          <tr key={stock.symbol}>
+                            <td className="p-2.5 text-cyan-300">#{stock.rank}</td>
+                            <td className="p-2.5 font-sans font-semibold text-white">{stock.symbol}</td>
+                            <td className="p-2.5 text-right">₹{stock.prevClose.toFixed(2)}<span className="block text-[9px] text-slate-500">{stock.prevCloseDate}</span></td>
+                            <td className="p-2.5 text-right">₹{stock.open.toFixed(2)}</td>
+                            <td className="p-2.5 text-right">₹{stock.ltp.toFixed(2)}<span className="block text-[9px] text-slate-500">{stock.lastCandleTime} IST</span></td>
+                            <td className={`p-2.5 text-right font-bold ${stock.gapPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{stock.gapPct >= 0 ? '+' : ''}{stock.gapPct.toFixed(2)}%</td>
+                            <td className="p-2.5">{diagnostic?.openingCandle ? `O ₹${diagnostic.openingCandle.open.toFixed(2)} · L ₹${diagnostic.openingCandle.low.toFixed(2)}` : 'Unavailable'}</td>
+                            <td className="p-2.5 text-right">{diagnostic?.candles.length || 0}</td>
+                          </tr>
+                        );
+                      })}
+                      {savedNiftySnapshot.ranked.length === 0 && (
+                        <tr><td colSpan={8} className="p-5 text-center font-sans text-slate-500">This scan had no rankable symbols; diagnostic reasons are included in the exported JSON.</td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="text-[10px] text-slate-500">The JSON export contains all 50 diagnostic records, their unavailable reasons, and the candle arrays fetched for each stock. It is an audit copy only; the live scanner continues to require fresh current-session data.</p>
+              </div>
+            )}
+            </section>
+          </details>
+
+          <details className="rounded-2xl border border-cyan-500/20 bg-slate-900/50 p-3">
+            <summary className="cursor-pointer text-sm font-semibold text-slate-200">Detailed NIFTY trade diagnostics · {explainerRows.length}/50 symbols · inspected {explainerSelectedSymbol || 'none'}</summary>
+            <section aria-labelledby="live-trade-explainer-title" className="mt-3 overflow-hidden rounded-xl border border-cyan-500/20 bg-slate-900/80">
             <div className="p-4 border-b border-slate-800">
               <h3 id="live-trade-explainer-title" className="text-sm font-bold text-white">Live Trade Explainer · all Nifty 50 symbols</h3>
               <p className="mt-1 text-xs text-slate-400">
@@ -1721,7 +1787,7 @@ export default function LivePaperMonitorTab({
                     return (
                       <tr
                         key={diagnostic.symbol}
-                        onClick={() => diagnostic.instrumentToken && fetchLiveMarketSnapshot(diagnostic.symbol)}
+                        onClick={() => diagnostic.instrumentToken && runNiftySnapshot(diagnostic.symbol)}
                         className={`${diagnostic.instrumentToken ? 'cursor-pointer hover:bg-slate-800/50' : ''} ${isSelected ? 'bg-cyan-500/10' : ''}`}
                         title={diagnostic.instrumentToken ? 'Click to inspect this stock and fetch its PE contract/candles.' : reasons}
                       >
@@ -1802,10 +1868,15 @@ export default function LivePaperMonitorTab({
                 </tbody>
               </table>
             </div>
-          </section>
+            </section>
+          </details>
 
           {/* Paper Trade Blotter */}
-          <div className="bg-slate-900/80 rounded-2xl border border-slate-800 overflow-hidden">
+          <details open={hasOpenPaperTrades} className="rounded-2xl border border-slate-800 bg-slate-900/80">
+            <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-emerald-200">
+              <Shield className="mr-1.5 inline h-3.5 w-3.5 text-emerald-400" />Paper trade log · {paperTrades.length} total · {hasOpenPaperTrades ? 'position open' : 'simulated only'}
+            </summary>
+          <div className="overflow-hidden border-t border-slate-800">
             <div className="p-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -1826,7 +1897,7 @@ export default function LivePaperMonitorTab({
                       Clear Log
                     </button>
                     <button
-                      onClick={exportPaperTradesCsv}
+                      onClick={downloadNiftyPaperTradesCsv}
                       className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition"
                     >
                       <Download className="w-3.5 h-3.5" />
@@ -1893,7 +1964,7 @@ export default function LivePaperMonitorTab({
                         <td className="p-3 text-center font-sans">
                           {pt.status === 'OPEN_PAPER' ? (
                             <button
-                              onClick={() => handleClosePaperTrade(pt.id)}
+                              onClick={() => closeNiftyPaperTrade(pt.id)}
                               disabled={!freshMark}
                               className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-[11px] font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
                             >
@@ -1913,8 +1984,10 @@ export default function LivePaperMonitorTab({
               </table>
             </div>
           </div>
+          </details>
         </div>
       )}
+      </section>
     </div>
   );
 }

@@ -1,8 +1,8 @@
 import type { BhavcopyAvailableMember } from './bhavcopyImport';
 
 export type BhavcopyJobState = 'queued' | 'running' | 'completed' | 'failed';
-export type BhavcopyJobPhase = 'queued' | 'preflight' | 'validation' | 'loading' | 'completed' | 'failed';
-export type BhavcopyMemberStage = 'queued' | 'validating' | 'validated' | 'loading' | 'completed' | 'failed';
+export type BhavcopyJobPhase = 'queued' | 'extracting' | 'preflight' | 'validation' | 'loading' | 'completed' | 'failed';
+export type BhavcopyMemberStage = 'queued' | 'extracting' | 'extracted' | 'validating' | 'validated' | 'loading' | 'completed' | 'failed';
 export type BhavcopyMemberStatus = 'queued' | 'running' | 'completed' | 'failed' | 'blocked';
 
 export interface BhavcopyJobMember extends BhavcopyAvailableMember {
@@ -12,6 +12,7 @@ export interface BhavcopyJobMember extends BhavcopyAvailableMember {
   rowsWritten?: number;
   skippedRows?: number;
   failedRows?: number;
+  stagedFile?: string;
   error?: string;
 }
 
@@ -44,6 +45,7 @@ export interface BhavcopyProgressEvent {
   rowsWritten?: number;
   skippedRows?: number;
   failedRows?: number;
+  stagedFile?: string;
   error?: string;
 }
 
@@ -57,7 +59,9 @@ export function getBhavcopyMemberProgressLabel(
   }
   if (member.status === 'failed' || member.stage === 'failed') return 'Failed';
   if (member.stage === 'queued') return 'Queued';
-  if (member.stage === 'validating') return 'Validating / reading from ZIP';
+  if (member.stage === 'extracting') return 'Extracting CSV from ZIP';
+  if (member.stage === 'extracted') return 'Extracted · ready to validate';
+  if (member.stage === 'validating') return 'Validating extracted CSV';
   if (member.stage === 'validated') return apply && phase === 'loading' ? 'Validated · waiting for OCI load' : 'Preflight passed';
   if (member.stage === 'loading') return 'Loading to OCI';
   return apply ? 'Completed' : 'Validation complete · no OCI writes';
@@ -79,7 +83,7 @@ function readCount(value: unknown): number | undefined {
 
 export function applyBhavcopyProgressEvent(job: BhavcopyJob, event: BhavcopyProgressEvent, now = Date.now()): void {
   if (event.event === 'phase') {
-    if (['preflight', 'validation', 'loading'].includes(event.phase || '')) {
+    if (['extracting', 'preflight', 'validation', 'loading'].includes(event.phase || '')) {
       job.phase = event.phase as BhavcopyJobPhase;
       job.state = 'running';
       job.startedAt ||= new Date(now).toISOString();
@@ -88,7 +92,7 @@ export function applyBhavcopyProgressEvent(job: BhavcopyJob, event: BhavcopyProg
     const target = job.members.find(item => item.archive === event.archive && item.member === event.member);
     if (target) {
       const stage = event.stage;
-      if (stage === 'validating' || stage === 'loading') {
+      if (stage === 'extracting' || stage === 'extracted' || stage === 'validating' || stage === 'loading') {
         target.stage = stage;
         target.status = 'running';
       } else if (stage === 'validated') {
@@ -106,6 +110,7 @@ export function applyBhavcopyProgressEvent(job: BhavcopyJob, event: BhavcopyProg
       target.skippedRows = readCount(event.skippedRows) ?? target.skippedRows;
       target.failedRows = readCount(event.failedRows) ?? target.failedRows;
       if (typeof event.error === 'string') target.error = event.error.slice(0, 2_000);
+      if (typeof event.stagedFile === 'string') target.stagedFile = event.stagedFile.slice(0, 2_000);
       job.state = 'running';
       job.startedAt ||= new Date(now).toISOString();
     }

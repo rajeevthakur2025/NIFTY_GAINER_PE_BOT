@@ -863,6 +863,58 @@ export class OracleLakehouseDb {
     return { created, alreadyExists, errors };
   }
 
+  async getNseEquityBhavcopyCloses(tradeDate: string, symbols: string[]): Promise<Array<{ symbol: string; close: number }>> {
+    const parsedDate = new Date(`${tradeDate}T00:00:00.000Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate) || !Number.isFinite(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== tradeDate) {
+      throw new Error('Invalid Bhavcopy trade date.');
+    }
+
+    const normalizedSymbols = Array.from(new Set(
+      symbols.map(symbol => String(symbol || '').trim().toUpperCase()).filter(Boolean)
+    ));
+    if (normalizedSymbols.length === 0) return [];
+
+    const binds: Record<string, any> = { tradeDate };
+    const symbolParams = normalizedSymbols.map((symbol, index) => {
+      const key = `symbol${index}`;
+      binds[key] = symbol;
+      return `:${key}`;
+    });
+
+    return this.withConnection(async (conn, oracledb) => {
+      const dateTypeResult = await conn.execute(
+        `SELECT data_type FROM user_tab_columns WHERE table_name = 'RAW_NSE_BSE_BHAVCOPY' AND column_name = 'TRADE_DATE'`,
+        [],
+        { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      );
+      const tradeDateType = String(
+        dateTypeResult?.rows?.[0]?.DATA_TYPE ?? dateTypeResult?.rows?.[0]?.data_type ?? ''
+      ).toUpperCase();
+      const tradeDatePredicate = ['CHAR', 'VARCHAR2', 'NCHAR', 'NVARCHAR2'].includes(tradeDateType)
+        ? 'SUBSTR(trade_date, 1, 10) = :tradeDate'
+        : "trade_date >= TO_DATE(:tradeDate, 'YYYY-MM-DD') AND trade_date < TO_DATE(:tradeDate, 'YYYY-MM-DD') + 1";
+      const result = await conn.execute(
+        `SELECT UPPER(TRIM(symbol)) AS SYMBOL, MIN(close_price) AS CLOSE_PRICE
+         FROM RAW_NSE_BSE_BHAVCOPY
+         WHERE ${tradeDatePredicate}
+           AND UPPER(TRIM(exchange_code)) = 'NSE'
+           AND UPPER(TRIM(source_dataset)) = 'NSE_EQ'
+           AND UPPER(TRIM(series)) = 'EQ'
+           AND UPPER(TRIM(symbol)) IN (${symbolParams.join(', ')})
+           AND close_price > 0
+         GROUP BY UPPER(TRIM(symbol))
+         HAVING COUNT(DISTINCT close_price) = 1`,
+        binds,
+        { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      );
+      return (result?.rows || []).flatMap((row: any) => {
+        const symbol = String(row.SYMBOL ?? row.symbol ?? '').trim().toUpperCase();
+        const close = Number(row.CLOSE_PRICE ?? row.close_price);
+        return symbol && Number.isFinite(close) && close > 0 ? [{ symbol, close }] : [];
+      });
+    });
+  }
+
   async getRawTableStatus(): Promise<{
     configured: boolean;
     connected: boolean;
@@ -900,12 +952,12 @@ export class OracleLakehouseDb {
       RAW_INGESTION_RUNS: 'trade_date'
     };
     const monthExpressions: Record<OciRawTableName, string> = {
-      RAW_MSTOCK_CANDLES: "TO_CHAR(TRUNC(trade_date, 'MM'), 'YYYY-MM')",
-      RAW_MSTOCK_OHLC: "TO_CHAR(TRUNC(trade_date, 'MM'), 'YYYY-MM')",
-      RAW_MSTOCK_SCRIP_MASTER: "TO_CHAR(TRUNC(snapshot_date, 'MM'), 'YYYY-MM')",
+      RAW_MSTOCK_CANDLES: 'SUBSTR(trade_date, 1, 7)',
+      RAW_MSTOCK_OHLC: 'SUBSTR(trade_date, 1, 7)',
+      RAW_MSTOCK_SCRIP_MASTER: 'SUBSTR(snapshot_date, 1, 7)',
       RAW_MSTOCK_QUOTES: 'SUBSTR(quote_ts_ist, 1, 7)',
       RAW_NSE_BSE_BHAVCOPY: "TO_CHAR(TRUNC(trade_date, 'MM'), 'YYYY-MM')",
-      RAW_INGESTION_RUNS: "TO_CHAR(TRUNC(trade_date, 'MM'), 'YYYY-MM')"
+      RAW_INGESTION_RUNS: 'SUBSTR(trade_date, 1, 7)'
     };
     for (const tbl of OCI_RAW_TABLES) {
       tables[tbl] = { exists: false, rows: 0, availableDays: 0, minDate: null, maxDate: null, monthlyCoverage: [] };
@@ -918,19 +970,36 @@ export class OracleLakehouseDb {
       const existingSet = new Set<string>(
         (existingRes?.rows || []).map((r: any) => String(r.TABLE_NAME || r.table_name || '').toUpperCase())
       );
+      let bhavcopyTradeDateIsText = false;
+      if (existingSet.has('RAW_NSE_BSE_BHAVCOPY')) {
+        const tradeDateTypeRes = await conn.execute(
+          `SELECT data_type FROM user_tab_columns WHERE table_name = 'RAW_NSE_BSE_BHAVCOPY' AND column_name = 'TRADE_DATE'`,
+          [],
+          { outFormat: this.oracledbMod.OUT_FORMAT_OBJECT }
+        );
+        const tradeDateType = String(
+          tradeDateTypeRes?.rows?.[0]?.DATA_TYPE ?? tradeDateTypeRes?.rows?.[0]?.data_type ?? ''
+        ).toUpperCase();
+        bhavcopyTradeDateIsText = ['CHAR', 'VARCHAR2', 'NCHAR', 'NVARCHAR2'].includes(tradeDateType);
+      }
 
       for (const tbl of OCI_RAW_TABLES) {
         if (existingSet.has(tbl)) {
           tables[tbl].exists = true;
-          const dateExpression = dateExpressions[tbl];
+          const dateExpression = tbl === 'RAW_NSE_BSE_BHAVCOPY' && bhavcopyTradeDateIsText
+            ? 'SUBSTR(trade_date, 1, 10)'
+            : dateExpressions[tbl];
+          const monthExpression = tbl === 'RAW_NSE_BSE_BHAVCOPY' && bhavcopyTradeDateIsText
+            ? 'SUBSTR(trade_date, 1, 7)'
+            : monthExpressions[tbl];
           const statsRes = await conn.execute(
-            `SELECT ${monthExpressions[tbl]} AS MONTH_KEY,
+            `SELECT ${monthExpression} AS MONTH_KEY,
                     COUNT(*) AS ROW_COUNT,
                     COUNT(DISTINCT ${dateExpression}) AS AVAILABLE_DAYS,
                     MIN(${dateExpression}) AS MIN_D,
                     MAX(${dateExpression}) AS MAX_D
              FROM ${tbl}
-             GROUP BY ${monthExpressions[tbl]}
+             GROUP BY ${monthExpression}
              ORDER BY MONTH_KEY`
           );
           const monthlyRows = statsRes?.rows || [];

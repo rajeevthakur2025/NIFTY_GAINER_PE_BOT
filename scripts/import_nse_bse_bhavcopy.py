@@ -11,8 +11,11 @@ import csv
 import hashlib
 import io
 import json
+import os
 import re
+import shutil
 import sys
+import tempfile
 import uuid
 import zipfile
 from datetime import date, datetime, time, timezone
@@ -308,14 +311,15 @@ def map_source_row(
 
 
 def iter_member_rows(
-    archive: zipfile.ZipFile,
+    source: zipfile.ZipFile | Path,
     member: str,
     source_file: str,
     batch_id: str,
     ingested_at_utc: str,
 ) -> Iterator[tuple[int, dict[str, Any] | None]]:
     member_date, dataset = parse_member_name(member)
-    with archive.open(member, "r") as binary_stream:
+    binary_stream = source.open(member, "r") if isinstance(source, zipfile.ZipFile) else source.open("rb")
+    with binary_stream:
         text_stream = io.TextIOWrapper(binary_stream, encoding="utf-8-sig", newline="")
         reader = csv.reader(text_stream, strict=True)
         try:
@@ -477,7 +481,7 @@ def _new_run_id(dataset: str, member_date: date) -> str:
 
 
 def process_member(
-    archive: zipfile.ZipFile,
+    source: zipfile.ZipFile | Path,
     source_file: str,
     member: str,
     writer: OracleBhavcopyWriter | None,
@@ -511,7 +515,7 @@ def process_member(
         batch.clear()
 
     try:
-        for _, row in iter_member_rows(archive, member, source_file, run_id, ingested_at):
+        for _, row in iter_member_rows(source, member, source_file, run_id, ingested_at):
             if row is None:
                 skipped_rows += 1
                 continue
@@ -612,6 +616,56 @@ def emit_progress(event: str, **details: Any) -> None:
     print(json.dumps({"type": "bhavcopy_progress", "event": event, **details}, separators=(",", ":")), flush=True)
 
 
+def extract_selected_members(
+    members: Sequence[tuple[Path, str]],
+    staging_root: Path,
+    reuse_existing: bool = False,
+) -> tuple[list[tuple[Path, str, Path]], list[str]]:
+    extracted: list[tuple[Path, str, Path]] = []
+    failures: list[str] = []
+    staging_root.mkdir(parents=True, exist_ok=True)
+
+    for archive_path, member in members:
+        staged_path = staging_root / archive_path.name / member
+        staged_file = str(staged_path)
+        emit_progress(
+            "member", archive=archive_path.name, member=member,
+            stage="extracting",
+        )
+        try:
+            if reuse_existing:
+                if not staged_path.is_file():
+                    raise FileNotFoundError(f"Extracted staged CSV is missing: {staged_path}")
+            else:
+                staged_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary_path: Path | None = None
+                try:
+                    with zipfile.ZipFile(archive_path) as archive:
+                        with archive.open(member, "r") as source_stream:
+                            with tempfile.NamedTemporaryFile(
+                                mode="wb", dir=staged_path.parent, prefix=f".{member}.", suffix=".tmp", delete=False
+                            ) as target_stream:
+                                temporary_path = Path(target_stream.name)
+                                shutil.copyfileobj(source_stream, target_stream)
+                    os.replace(temporary_path, staged_path)
+                finally:
+                    if temporary_path is not None and temporary_path.exists():
+                        temporary_path.unlink()
+            extracted.append((archive_path, member, staged_path))
+            emit_progress(
+                "member", archive=archive_path.name, member=member,
+                stage="extracted", stagedFile=staged_file,
+            )
+        except Exception as exc:
+            error = str(exc)
+            failures.append(f"{archive_path.name}:{member}: {error}")
+            emit_progress(
+                "member", archive=archive_path.name, member=member,
+                stage="failed", error=error,
+            )
+    return extracted, failures
+
+
 def list_archive_members(data_dir: Path, archive_names: set[str] | None = None) -> dict[str, Any]:
     members: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
@@ -660,13 +714,21 @@ def run_list_members(args: argparse.Namespace) -> int:
     return 0
 
 
-def validate_selected_members(members: Sequence[tuple[Path, str]], batch_size: int) -> list[str]:
+def validate_selected_members(members: Sequence[tuple[Path, str] | tuple[Path, str, Path]], batch_size: int) -> list[str]:
     failures: list[str] = []
-    for archive_path, member in members:
-        emit_progress("member", archive=archive_path.name, member=member, stage="validating")
+    for selected in members:
+        archive_path, member = selected[:2]
+        staged_path = selected[2] if len(selected) == 3 else None
+        emit_progress(
+            "member", archive=archive_path.name, member=member,
+            stage="validating", **({"stagedFile": str(staged_path)} if staged_path else {})
+        )
         try:
-            with zipfile.ZipFile(archive_path) as archive:
-                outcome = process_member(archive, archive_path.name, member, None, batch_size)
+            if staged_path:
+                outcome = process_member(staged_path, archive_path.name, member, None, batch_size)
+            else:
+                with zipfile.ZipFile(archive_path) as archive:
+                    outcome = process_member(archive, archive_path.name, member, None, batch_size)
             if outcome["status"] != "SUCCESS":
                 details = json.loads(outcome["details_json"])
                 error = "; ".join(details["errors"]) or "Source member validation failed."
@@ -675,30 +737,43 @@ def validate_selected_members(members: Sequence[tuple[Path, str]], batch_size: i
                     "member", archive=archive_path.name, member=member, stage="failed",
                     rowsParsed=outcome["parsed_rows"], skippedRows=details["skipped_rows"],
                     failedRows=outcome["failed_rows"], error=error,
+                    **({"stagedFile": str(staged_path)} if staged_path else {}),
                 )
             else:
                 details = json.loads(outcome["details_json"])
                 emit_progress(
                     "member", archive=archive_path.name, member=member, stage="validated",
                     rowsParsed=outcome["parsed_rows"], skippedRows=details["skipped_rows"],
+                    **({"stagedFile": str(staged_path)} if staged_path else {}),
                 )
         except Exception as exc:
             failures.append(f"{archive_path.name}:{member}: {exc}")
-            emit_progress("member", archive=archive_path.name, member=member, stage="failed", error=str(exc))
+            emit_progress(
+                "member", archive=archive_path.name, member=member, stage="failed", error=str(exc),
+                **({"stagedFile": str(staged_path)} if staged_path else {}),
+            )
     return failures
 
 
 def process_members_for_loading(
-    members: Sequence[tuple[Path, str]],
+    members: Sequence[tuple[Path, str] | tuple[Path, str, Path]],
     writer: OracleBhavcopyWriter,
     batch_size: int,
 ) -> list[dict[str, Any]]:
     outcomes: list[dict[str, Any]] = []
-    for archive_path, member in members:
-        emit_progress("member", archive=archive_path.name, member=member, stage="loading")
+    for selected in members:
+        archive_path, member = selected[:2]
+        staged_path = selected[2] if len(selected) == 3 else None
+        emit_progress(
+            "member", archive=archive_path.name, member=member, stage="loading",
+            **({"stagedFile": str(staged_path)} if staged_path else {}),
+        )
         try:
-            with zipfile.ZipFile(archive_path) as archive:
-                outcome = process_member(archive, archive_path.name, member, writer, batch_size)
+            if staged_path:
+                outcome = process_member(staged_path, archive_path.name, member, writer, batch_size)
+            else:
+                with zipfile.ZipFile(archive_path) as archive:
+                    outcome = process_member(archive, archive_path.name, member, writer, batch_size)
             outcomes.append(outcome)
             details = json.loads(outcome["details_json"])
             if outcome["status"] == "SUCCESS":
@@ -706,16 +781,23 @@ def process_members_for_loading(
                     "member", archive=archive_path.name, member=member, stage="completed",
                     rowsParsed=outcome["parsed_rows"], rowsWritten=outcome["rows_written"],
                     skippedRows=details["skipped_rows"],
+                    **({"stagedFile": str(staged_path)} if staged_path else {}),
                 )
+                if staged_path:
+                    staged_path.unlink(missing_ok=True)
             else:
                 error = "; ".join(details["errors"]) or f"Member persistence ended with status {outcome['status']}."
                 emit_progress(
                     "member", archive=archive_path.name, member=member, stage="failed",
                     rowsParsed=outcome["parsed_rows"], rowsWritten=outcome["rows_written"],
                     skippedRows=details["skipped_rows"], failedRows=outcome["failed_rows"], error=error,
+                    **({"stagedFile": str(staged_path)} if staged_path else {}),
                 )
         except Exception as exc:
-            emit_progress("member", archive=archive_path.name, member=member, stage="failed", error=str(exc))
+            emit_progress(
+                "member", archive=archive_path.name, member=member, stage="failed", error=str(exc),
+                **({"stagedFile": str(staged_path)} if staged_path else {}),
+            )
             outcomes.append({"status": "FAILED", "error": str(exc), "parsed_rows": 0, "rows_written": 0})
     return outcomes
 
@@ -773,6 +855,16 @@ def _parse_iso_date(value: str | None, option: str) -> date | None:
         raise ValueError(f"{option} must be YYYY-MM-DD") from exc
 
 
+def get_weekend_member_dates(members: Sequence[tuple[Path, str]]) -> list[str]:
+    weekend_dates = {
+        member_date.isoformat()
+        for _, member in members
+        for member_date, _ in [parse_member_name(member)]
+        if member_date.weekday() >= 5
+    }
+    return sorted(weekend_dates)
+
+
 def run_import(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir).expanduser().resolve()
     if not data_dir.is_dir():
@@ -799,11 +891,30 @@ def run_import(args: argparse.Namespace) -> int:
     if not members:
         raise ValueError("No dated NSE, NSEFO, or BSE CSV members matched the selected archives/date range")
 
+    weekend_dates = get_weekend_member_dates(members)
+    if args.apply and weekend_dates and not getattr(args, "confirm_weekend_members", False):
+        raise ValueError(
+            "Refusing to load weekend-dated Bhavcopy files without explicit confirmation: "
+            f"{', '.join(weekend_dates)}. Confirm these are official special-session files and pass --confirm-weekend-members."
+        )
+
+    emit_progress("phase", phase="extracting")
+    extracted_members, extraction_failures = extract_selected_members(
+        members,
+        data_dir / ".bhavcopy-extracted",
+        reuse_existing=getattr(args, "reuse_extracted", False),
+    )
+    if extraction_failures:
+        for failure in extraction_failures:
+            print(f"EXTRACTION FAILED {failure}", file=sys.stderr)
+        print("Validation and OCI writes were not started because selected source members could not be extracted.", file=sys.stderr)
+        return 1
+
     writer: OracleBhavcopyWriter | None = None
     db = None
     if args.apply:
         emit_progress("phase", phase="preflight")
-        preflight_failures = validate_selected_members(members, args.batch_size)
+        preflight_failures = validate_selected_members(extracted_members, args.batch_size)
         if preflight_failures:
             for failure in preflight_failures:
                 print(f"PREFLIGHT FAILED {failure}", file=sys.stderr)
@@ -822,8 +933,8 @@ def run_import(args: argparse.Namespace) -> int:
                     cursor.close()
             writer = OracleBhavcopyWriter(db)
             emit_progress("phase", phase="loading")
-            outcomes = process_members_for_loading(members, writer, args.batch_size)
-            for (archive_path, member), outcome in zip(members, outcomes):
+            outcomes = process_members_for_loading(extracted_members, writer, args.batch_size)
+            for (archive_path, member, _), outcome in zip(extracted_members, outcomes):
                 print(
                     f"{outcome['status']:7} {archive_path.name}:{member} "
                     f"parsed={outcome['parsed_rows']} verified={outcome['rows_written']}"
@@ -838,16 +949,15 @@ def run_import(args: argparse.Namespace) -> int:
     total_skipped_rows = 0
     archive_totals: dict[str, dict[str, int]] = {}
     failed_members: list[str] = []
-    for archive_path, member in members:
-        emit_progress("member", archive=archive_path.name, member=member, stage="validating")
+    for archive_path, member, staged_path in extracted_members:
+        emit_progress("member", archive=archive_path.name, member=member, stage="validating", stagedFile=str(staged_path))
         summary = archive_totals.setdefault(archive_path.name, {
             "members": 0, "NSE": 0, "NSEFO": 0, "BSE": 0,
             "partial_rows": 0, "failed_members": 0, "skipped": 0
         })
         summary["members"] += 1
         try:
-            with zipfile.ZipFile(archive_path) as archive:
-                outcome = process_member(archive, archive_path.name, member, None, args.batch_size)
+            outcome = process_member(staged_path, archive_path.name, member, None, args.batch_size)
             _, dataset = parse_member_name(member)
             details = json.loads(outcome["details_json"])
             skipped_rows = details["skipped_rows"]
@@ -864,19 +974,19 @@ def run_import(args: argparse.Namespace) -> int:
                 emit_progress(
                     "member", archive=archive_path.name, member=member, stage="failed",
                     rowsParsed=outcome["parsed_rows"], skippedRows=skipped_rows,
-                    failedRows=outcome["failed_rows"], error=error,
+                    failedRows=outcome["failed_rows"], error=error, stagedFile=str(staged_path),
                 )
             else:
                 totals[dataset] += outcome["parsed_rows"]
                 summary[dataset] += outcome["parsed_rows"]
                 emit_progress(
                     "member", archive=archive_path.name, member=member, stage="completed",
-                    rowsParsed=outcome["parsed_rows"], skippedRows=skipped_rows,
+                    rowsParsed=outcome["parsed_rows"], skippedRows=skipped_rows, stagedFile=str(staged_path),
                 )
         except Exception as exc:
             failed_members.append(f"{archive_path.name}:{member}: {exc}")
             print(f"FAILED  {archive_path.name}:{member}: {exc}", file=sys.stderr)
-            emit_progress("member", archive=archive_path.name, member=member, stage="failed", error=str(exc))
+            emit_progress("member", archive=archive_path.name, member=member, stage="failed", error=str(exc), stagedFile=str(staged_path))
 
     for archive_name, summary in archive_totals.items():
         print(
@@ -902,6 +1012,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--archive", action="append", help="ZIP basename to include (repeatable); defaults to all ZIPs")
     parser.add_argument("--list-members", action="store_true", help="List recognized dated CSV members as JSON without extracting files")
     parser.add_argument("--members-stdin", action="store_true", help="Read exact archive/member selection JSON from stdin")
+    parser.add_argument("--reuse-extracted", action="store_true", help="Reuse extracted staged CSVs instead of replacing them from ZIP files")
+    parser.add_argument("--confirm-weekend-members", action="store_true", help="Allow --apply to load Saturday/Sunday-dated files after confirming they are official special-session data")
     parser.add_argument("--from-date", help="First included member date, YYYY-MM-DD")
     parser.add_argument("--to-date", help="Last included member date, YYYY-MM-DD")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="OCI commit batch size")

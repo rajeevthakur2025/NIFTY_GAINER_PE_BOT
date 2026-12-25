@@ -39,7 +39,7 @@ const sampleRawRow = {
   INGESTED_AT_UTC: '2026-01-01T00:00:00.000Z'
 };
 
-function createOracleTestDb() {
+function createOracleTestDb(bhavcopyTradeDateType = 'DATE') {
   const calls: Array<{ sql: string; binds: any; options: any }> = [];
   const driver = { OUT_FORMAT_OBJECT: 'OBJECT' };
   const connection = {
@@ -52,7 +52,29 @@ function createOracleTestDb() {
       if (sql.includes('SELECT table_name FROM user_tables')) {
         return { rows: OCI_RAW_TABLES.map(TABLE_NAME => ({ TABLE_NAME })) };
       }
+      if (sql.includes('FROM RAW_NSE_BSE_BHAVCOPY') && sql.includes('HAVING COUNT(DISTINCT close_price) = 1')) {
+        return { rows: [
+          { SYMBOL: 'TCS', CLOSE_PRICE: 4123.45 },
+          { SYMBOL: 'INFY', CLOSE_PRICE: 1678.9 }
+        ] };
+      }
       if (sql.includes('GROUP BY')) {
+        if (
+          sql.includes('FROM RAW_NSE_BSE_BHAVCOPY') &&
+          sql.includes("TRUNC(trade_date, 'MM')") &&
+          bhavcopyTradeDateType === 'VARCHAR2'
+        ) {
+          throw new Error('ORA-01722: invalid number; invalid string value: 2026-12-16');
+        }
+        if (
+          sql.includes("TRUNC(trade_date, 'MM')") &&
+          /FROM RAW_MSTOCK_(CANDLES|OHLC)|FROM RAW_INGESTION_RUNS/.test(sql)
+        ) {
+          throw new Error('ORA-01722: invalid number; invalid string value: 2026-12-16');
+        }
+        if (sql.includes("TRUNC(snapshot_date, 'MM')")) {
+          throw new Error('ORA-01722: invalid number; invalid string value: 2026-12-16');
+        }
         return { rows: [
           { MONTH_KEY: '2026-01', ROW_COUNT: 3, AVAILABLE_DAYS: 5, MIN_D: '2026-01-01', MAX_D: '2026-01-31' },
           { MONTH_KEY: '2026-04', ROW_COUNT: 7, AVAILABLE_DAYS: 2, MIN_D: '2026-04-01', MAX_D: '2026-04-02' }
@@ -62,6 +84,9 @@ function createOracleTestDb() {
         return { rows: [{ ROW_COUNT: 3, AVAILABLE_DAYS: 5, MIN_D: '2026-01-01', MAX_D: '2026-01-31' }] };
       }
       if (sql.includes('SELECT COUNT(*) AS CNT')) return { rows: [{ CNT: 3 }] };
+      if (sql.includes("SELECT data_type FROM user_tab_columns WHERE table_name = 'RAW_NSE_BSE_BHAVCOPY' AND column_name = 'TRADE_DATE'")) {
+        return { rows: [{ DATA_TYPE: bhavcopyTradeDateType }] };
+      }
       if (sql.includes('SELECT column_name, data_type, nullable')) {
         return {
           rows: Object.entries(OCI_RAW_NSE_BSE_BHAVCOPY_COLUMN_TYPES).map(([COLUMN_NAME, DATA_TYPE]) => ({
@@ -156,6 +181,69 @@ describe('Oracle TLS and mTLS configuration', () => {
 });
 
 describe('Oracle Lakehouse database operations', () => {
+  it('reads exact-date NSE equity closes from Bhavcopy using bound symbols and filters', async () => {
+    const { db, calls } = createOracleTestDb();
+    const rows = await db.getNseEquityBhavcopyCloses('2026-12-21', ['TCS', 'INFY', ' tcs ']);
+
+    assert.deepEqual(rows, [
+      { symbol: 'TCS', close: 4123.45 },
+      { symbol: 'INFY', close: 1678.9 }
+    ]);
+    const query = calls.find(call => call.sql.includes('HAVING COUNT(DISTINCT close_price) = 1'));
+    assert.ok(query);
+    assert.match(query.sql, /UPPER\(TRIM\(exchange_code\)\)\s*=\s*'NSE'/i);
+    assert.match(query.sql, /UPPER\(TRIM\(source_dataset\)\)\s*=\s*'NSE_EQ'/i);
+    assert.match(query.sql, /UPPER\(TRIM\(series\)\)\s*=\s*'EQ'/i);
+    assert.match(query.sql, /trade_date\s*>=\s*TO_DATE\(:tradeDate, 'YYYY-MM-DD'\)/i);
+    assert.deepEqual(query.binds, { tradeDate: '2026-12-21', symbol0: 'TCS', symbol1: 'INFY' });
+  });
+
+  it('uses an ISO-text-safe Bhavcopy date predicate when TRADE_DATE is VARCHAR2', async () => {
+    const { db, calls } = createOracleTestDb('VARCHAR2');
+    await db.getNseEquityBhavcopyCloses('2026-12-21', ['TCS']);
+
+    const query = calls.find(call => call.sql.includes('HAVING COUNT(DISTINCT close_price) = 1'));
+    assert.ok(query);
+    assert.match(query.sql, /SUBSTR\(trade_date,\s*1,\s*10\)\s*=\s*:tradeDate/i);
+    assert.doesNotMatch(query.sql, /TO_DATE\(/i);
+  });
+
+  it('rejects invalid Bhavcopy close lookup dates before querying Oracle', async () => {
+    const { db, calls } = createOracleTestDb();
+    await assert.rejects(() => db.getNseEquityBhavcopyCloses('2026-02-30', ['TCS']), /Invalid Bhavcopy trade date/);
+    assert.equal(calls.length, 0);
+  });
+
+  it('groups ISO string dates by month without numeric TRUNC conversion', async () => {
+    const { db, calls } = createOracleTestDb();
+    await db.getRawTableStatus();
+
+    const stringDateTables = [
+      ['RAW_MSTOCK_CANDLES', 'trade_date'],
+      ['RAW_MSTOCK_OHLC', 'trade_date'],
+      ['RAW_MSTOCK_SCRIP_MASTER', 'snapshot_date'],
+      ['RAW_INGESTION_RUNS', 'trade_date']
+    ];
+    for (const [table, column] of stringDateTables) {
+      const query = calls.find(call => call.sql.includes(`FROM ${table}`) && call.sql.includes('AS MONTH_KEY'));
+      assert.ok(query, `expected a monthly coverage query for ${table}`);
+      assert.match(query.sql, new RegExp(`SUBSTR\\(${column},\\s*1,\\s*7\\)`));
+      assert.doesNotMatch(query.sql, new RegExp(`TRUNC\\(${column}`));
+    }
+  });
+
+  it('uses string-safe coverage expressions when Bhavcopy TRADE_DATE is VARCHAR2', async () => {
+    const { db, calls } = createOracleTestDb('VARCHAR2');
+    const status = await db.getRawTableStatus();
+    assert.equal(status.connected, true);
+
+    const query = calls.find(call => call.sql.includes('FROM RAW_NSE_BSE_BHAVCOPY') && call.sql.includes('AS MONTH_KEY'));
+    assert.ok(query, 'expected a Bhavcopy monthly coverage query');
+    assert.match(query.sql, /SUBSTR\(trade_date,\s*1,\s*7\) AS MONTH_KEY/);
+    assert.match(query.sql, /COUNT\(DISTINCT SUBSTR\(trade_date,\s*1,\s*10\)\)/);
+    assert.doesNotMatch(query.sql, /TRUNC\(trade_date/);
+  });
+
   it('builds queries, maps results, and handles empty and populated writes through a fake connection', async () => {
     const { db, calls } = createOracleTestDb();
     const date = new Date('2026-01-01T00:00:00.000Z');

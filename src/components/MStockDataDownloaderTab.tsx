@@ -4,12 +4,16 @@ import { getIstDateString, getMStockCandleIstDate } from '../breakout/liveQuote'
 import {
   getMStockBulkPersistenceTable,
   normalizeMStockBulkPersistenceResponse,
+  MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS,
   MSTOCK_DOWNLOADER_INTERVALS,
   MSTOCK_INDEX_BASKETS,
-  MSTOCK_INDEX_INSTRUMENTS
+  MSTOCK_INDEX_INSTRUMENTS,
+  toggleMStockInstrumentSelection
 } from '../utils/mstockDataDownloader';
 import { readJsonApiResponse } from '../utils/apiResponse';
+import { apiFetch as fetch } from '../utils/apiClient';
 import {
+  getWeekendBhavcopyDates,
   MAX_BHAVCOPY_MEMBERS_PER_IMPORT,
   type BhavcopyMemberSelection
 } from '../utils/bhavcopyImport';
@@ -39,6 +43,14 @@ interface MStockInstrument {
   exchange: MStockDataDownloadExchange;
 }
 
+interface MStockInstrumentSearchFilter {
+  underlyingSymbol: string;
+  spotPrice: number;
+  expiryDate: string | null;
+  minStrike: number;
+  maxStrike: number;
+}
+
 interface MStockDownloadResult {
   ok: boolean;
   operation?: MStockDataDownloadOperation;
@@ -58,6 +70,12 @@ interface MStockDownloadResult {
   response?: any;
   providerResponse?: any;
   error?: string;
+}
+
+interface MStockMultiDownloadItem {
+  instrument: MStockInstrument;
+  result: MStockDownloadResult;
+  persistence?: { ok: boolean; rowsWritten?: number; targetTable?: string; batchId?: string; error?: string };
 }
 
 interface MStockDataDownloaderTabProps {
@@ -119,6 +137,7 @@ interface BhavcopyJobMember extends BhavcopyArchiveMember {
   rowsWritten?: number;
   skippedRows?: number;
   failedRows?: number;
+  stagedFile?: string;
   error?: string;
 }
 
@@ -235,7 +254,12 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
   const [instrumentQuery, setInstrumentQuery] = useState('');
   const [instruments, setInstruments] = useState<MStockInstrument[]>([]);
   const [selectedInstrument, setSelectedInstrument] = useState<MStockInstrument | null>(null);
+  const [selectedInstruments, setSelectedInstruments] = useState<MStockInstrument[]>([]);
   const [instrumentMasterDate, setInstrumentMasterDate] = useState<string | null>(null);
+  const [instrumentPage, setInstrumentPage] = useState(1);
+  const [instrumentTotalPages, setInstrumentTotalPages] = useState(0);
+  const [instrumentTotalResults, setInstrumentTotalResults] = useState(0);
+  const [instrumentOptionFilter, setInstrumentOptionFilter] = useState<MStockInstrumentSearchFilter | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [interval, setInterval] = useState('ONE_MINUTE');
@@ -244,6 +268,8 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
   const [quoteMode, setQuoteMode] = useState<MStockDataDownloadQuoteMode>('OHLC');
   const [requestLoading, setRequestLoading] = useState(false);
   const [result, setResult] = useState<MStockDownloadResult | null>(null);
+  const [multiDownloadResults, setMultiDownloadResults] = useState<MStockMultiDownloadItem[]>([]);
+  const [multiDownloadProgress, setMultiDownloadProgress] = useState<{ completed: number; total: number; currentSymbol: string } | null>(null);
   const [indexInstrumentKey, setIndexInstrumentKey] = useState<MStockIndexInstrumentKey>('NIFTY50');
   const [indexLoading, setIndexLoading] = useState(false);
 
@@ -310,9 +336,20 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
     }
   };
 
-  const runBhavcopyAction = async (apply: boolean) => {
-    if (selectedBhavcopyMembers.length === 0 || bhavcopyActionLoading) return;
-    if (apply && !window.confirm(`Persist ${selectedBhavcopyMembers.length} selected CSV member(s) into OCI table RAW_NSE_BSE_BHAVCOPY? The importer will validate every selected member before starting writes.`)) return;
+  const runBhavcopyAction = async (
+    apply: boolean,
+    members = selectedBhavcopyMembers,
+    reuseExtracted = false
+  ) => {
+    if (members.length === 0 || bhavcopyActionLoading) return;
+    const weekendDates = getWeekendBhavcopyDates(members);
+    let confirmWeekendMembers = false;
+    if (apply && weekendDates.length > 0) {
+      const dates = weekendDates.join(', ');
+      if (!window.confirm(`Weekend-dated Bhavcopy files detected: ${dates}. These dates are normally non-trading days. Continue only if they are official special-session files and you intend to load them into OCI.`)) return;
+      confirmWeekendMembers = true;
+    }
+    if (apply && !window.confirm(`Persist ${members.length} CSV member(s) into OCI table RAW_NSE_BSE_BHAVCOPY? The importer will validate every selected member before starting writes.${reuseExtracted ? ' It will use the extracted staged CSV files.' : ''}`)) return;
     setBhavcopyActionLoading(true);
     setBhavcopyActionApply(apply);
     setBhavcopyResult(null);
@@ -322,7 +359,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
         headers: {
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ members: selectedBhavcopyMembers, apply })
+        body: JSON.stringify({ members, apply, reuseExtracted, confirmWeekendMembers })
       });
       const data = await readJsonApiResponse<{ ok?: boolean; jobId?: string; error?: string }>(response, apply ? 'Bhavcopy OCI import' : 'Bhavcopy validation');
       if (!response.ok || !data?.ok || typeof data.jobId !== 'string') {
@@ -336,8 +373,8 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
       setBhavcopyResult({
         ok: false,
         apply,
-        archives: [...new Set(selectedBhavcopyMembers.map(member => member.archive))],
-        members: selectedBhavcopyMembers,
+        archives: [...new Set(members.map(member => member.archive))],
+        members,
         error: error?.message || 'Bhavcopy validation/import could not be completed.'
       });
       setBhavcopyActionLoading(false);
@@ -447,27 +484,35 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
     }
   };
 
+  const persistSingleResult = async (targetResult: MStockDownloadResult) => {
+    if (!sessionToken || !targetResult.ok || !targetResult.instrument) {
+      throw new Error('A successful instrument response and active MStock session are required for persistence.');
+    }
+    const resp = await fetch('/api/mstock/data-downloader/persist-single', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`
+      },
+      body: JSON.stringify({
+        operation: targetResult.operation || operation,
+        instrument: targetResult.instrument,
+        interval: String(targetResult.request?.parameters?.interval || interval),
+        response: targetResult.response,
+        source: targetResult.source || 'MSTOCK_SINGLE_DOWNLOADER'
+      })
+    });
+    const data = await readJsonApiResponse<any>(resp, 'OCI Raw Tables Persistence');
+    if (!resp.ok || !data?.ok) throw new Error(data?.error || `OCI persistence failed (HTTP ${resp.status}).`);
+    return data;
+  };
+
   const persistSingleToOci = async (targetResult: MStockDownloadResult | null = result) => {
     if (!sessionToken || !targetResult?.ok || !targetResult.instrument) return;
     setPersistLoading(true);
     setPersistResult(null);
     try {
-      const resp = await fetch('/api/mstock/data-downloader/persist-single', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessionToken}`
-        },
-        body: JSON.stringify({
-          operation: targetResult.operation || operation,
-          instrument: targetResult.instrument,
-          interval: String(targetResult.request?.parameters?.interval || interval),
-          response: targetResult.response,
-          source: targetResult.source || 'MSTOCK_SINGLE_DOWNLOADER'
-        })
-      });
-      const data = await readJsonApiResponse<any>(resp, 'OCI Raw Tables Persistence');
-      setPersistResult(data);
+      setPersistResult(await persistSingleResult(targetResult));
     } catch (err: any) {
       setPersistResult({ ok: false, error: err?.message || 'Single-instrument OCI persistence failed.' });
     } finally {
@@ -475,15 +520,23 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
     }
   };
 
-  const searchInstruments = async () => {
+  const searchInstruments = async (requestedPage = 1, keepSelection = false) => {
     if (!sessionToken || instrumentQuery.trim().length < 2) return;
     setSearchLoading(true);
     setSearchError(null);
-    setInstruments([]);
-    setSelectedInstrument(null);
-    setResult(null);
+    setInstrumentPage(requestedPage);
+    if (!keepSelection) {
+      setInstruments([]);
+      setSelectedInstrument(null);
+      setSelectedInstruments([]);
+      setResult(null);
+      setMultiDownloadResults([]);
+      setInstrumentTotalResults(0);
+      setInstrumentTotalPages(0);
+      setInstrumentOptionFilter(null);
+    }
     try {
-      const params = new URLSearchParams({ exchange, query: instrumentQuery.trim() });
+      const params = new URLSearchParams({ exchange, query: instrumentQuery.trim(), page: String(requestedPage) });
       const response = await fetch(`/api/mstock/data-downloader/instruments?${params.toString()}`, {
         headers: { Authorization: `Bearer ${sessionToken}` }
       });
@@ -492,10 +545,18 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
         error?: string;
         instruments?: MStockInstrument[];
         instrumentMasterDate?: string | null;
+        totalResults?: number;
+        page?: number;
+        totalPages?: number;
+        optionFilter?: MStockInstrumentSearchFilter | null;
       }>(response, 'Instrument search');
       if (!response.ok || !data?.ok) throw new Error(data?.error || `Instrument search failed (HTTP ${response.status}).`);
       setInstruments(Array.isArray(data.instruments) ? data.instruments : []);
       setInstrumentMasterDate(data.instrumentMasterDate || null);
+      setInstrumentPage(Number(data.page) || requestedPage);
+      setInstrumentTotalResults(Number(data.totalResults) || 0);
+      setInstrumentTotalPages(Number(data.totalPages) || 0);
+      setInstrumentOptionFilter(data.optionFilter || null);
     } catch (error: any) {
       setSearchError(error?.message || 'Could not search the MStock instrument master.');
     } finally {
@@ -537,6 +598,88 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
     } finally {
       setRequestLoading(false);
     }
+  };
+
+  const sendMultipleHistoricalRequests = async () => {
+    if (!sessionToken || exchange !== 'NFO' || operation !== 'historical' || selectedInstruments.length === 0) return;
+    const instrumentsToRequest = [...selectedInstruments];
+    setRequestLoading(true);
+    setResult(null);
+    setMultiDownloadResults([]);
+    setMultiDownloadProgress({ completed: 0, total: instrumentsToRequest.length, currentSymbol: instrumentsToRequest[0].symbol });
+    setPersistResult(null);
+    for (let index = 0; index < instrumentsToRequest.length; index += 1) {
+      const instrument = instrumentsToRequest[index];
+      setMultiDownloadProgress({ completed: index, total: instrumentsToRequest.length, currentSymbol: instrument.symbol });
+      let item: MStockMultiDownloadItem;
+      try {
+        const response = await fetch('/api/mstock/data-downloader/request', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${sessionToken}`
+          },
+          body: JSON.stringify({
+            operation,
+            exchange: instrument.exchange,
+            instrumentToken: instrument.token,
+            interval,
+            fromDate,
+            toDate,
+            symbol: instrument.symbol,
+            name: instrument.name
+          })
+        });
+        const data = await readJsonApiResponse<MStockDownloadResult>(response, `Historical candles for ${instrument.symbol}`);
+        item = {
+          instrument,
+          result: {
+            ...data,
+            instrument: data.instrument || instrument,
+            ...(response.ok ? {} : { ok: false, error: data.error || `Request failed (HTTP ${response.status}).` })
+          }
+        };
+      } catch (error: any) {
+        item = {
+          instrument,
+          result: { ok: false, instrument, error: error?.message || 'The MStock data request could not be completed.' }
+        };
+      }
+
+      if (autoPersistOci && item.result.ok) {
+        try {
+          item.persistence = await persistSingleResult(item.result);
+        } catch (error: any) {
+          item.persistence = { ok: false, error: error?.message || 'OCI persistence failed.' };
+        }
+      }
+      setMultiDownloadResults(current => [...current, item]);
+      setMultiDownloadProgress({ completed: index + 1, total: instrumentsToRequest.length, currentSymbol: instrument.symbol });
+    }
+    setRequestLoading(false);
+  };
+
+  const persistMultipleToOci = async () => {
+    if (!sessionToken || persistLoading) return;
+    setPersistLoading(true);
+    for (const item of multiDownloadResults) {
+      if (!item.result.ok || item.persistence?.ok) continue;
+      try {
+        const persistence = await persistSingleResult(item.result);
+        setMultiDownloadResults(current => current.map(currentItem =>
+          currentItem.instrument.exchange === item.instrument.exchange && currentItem.instrument.token === item.instrument.token
+            ? { ...currentItem, persistence }
+            : currentItem
+        ));
+      } catch (error: any) {
+        setMultiDownloadResults(current => current.map(currentItem =>
+          currentItem.instrument.exchange === item.instrument.exchange && currentItem.instrument.token === item.instrument.token
+            ? { ...currentItem, persistence: { ok: false, error: error?.message || 'OCI persistence failed.' } }
+            : currentItem
+        ));
+      }
+    }
+    setPersistLoading(false);
   };
 
   const sendIndexRequest = async () => {
@@ -610,6 +753,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
   };
 
   const providerRows = getProviderRows(result);
+  const supportsMultiContractSelection = exchange === 'NFO' && operation === 'historical';
   const candleSessionDates = providerRows.kind === 'candles'
     ? Array.from(new Set(providerRows.rows.map(row => getMStockCandleIstDate(Array.isArray(row) ? row[0] : null)).filter((date): date is string => Boolean(date))))
     : [];
@@ -642,6 +786,37 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
     const csv = rows.map(row => row.map(csvCell).join(',')).join('\r\n');
     const symbol = selectedInstrument?.symbol || 'mstock';
     downloadText(`${symbol}_${operation}_${new Date().toISOString().slice(0, 10)}.csv`, csv, 'text/csv;charset=utf-8');
+  };
+
+  const exportMultipleContractsJson = () => {
+    if (multiDownloadResults.length === 0) return;
+    downloadText(`NFO_historical_${fromDate}_to_${toDate}.json`, JSON.stringify(multiDownloadResults, null, 2), 'application/json');
+  };
+
+  const exportMultipleContractsCsv = () => {
+    const rows: unknown[][] = [['Symbol', 'Token', 'Expiry', 'Strike', 'Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume', 'Open Interest']];
+    for (const item of multiDownloadResults) {
+      const candleRows = getProviderRows(item.result).rows;
+      for (const candle of candleRows) {
+        const values = Array.isArray(candle) ? candle : [];
+        rows.push([
+          item.instrument.symbol,
+          item.instrument.token,
+          item.instrument.expiry,
+          item.instrument.strike,
+          values[0] ?? '',
+          values[1] ?? '',
+          values[2] ?? '',
+          values[3] ?? '',
+          values[4] ?? '',
+          values[5] ?? '',
+          values[6] ?? ''
+        ]);
+      }
+    }
+    if (rows.length <= 1) return;
+    const csv = rows.map(row => row.map(csvCell).join(',')).join('\r\n');
+    downloadText(`NFO_historical_${fromDate}_to_${toDate}.csv`, csv, 'text/csv;charset=utf-8');
   };
 
   const exportBulkJson = () => {
@@ -755,7 +930,13 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
               {sessionToken && (
                 <button
                   type="button"
-                  onClick={() => { setDownloadMode('bulk'); setPersistResult(null); }}
+                  onClick={() => {
+                    setDownloadMode('bulk');
+                    setPersistResult(null);
+                    setSelectedInstruments([]);
+                    setMultiDownloadResults([]);
+                    setMultiDownloadProgress(null);
+                  }}
                   className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'bulk' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
                 >
                   <Layers className="h-3.5 w-3.5" /> Index Constituents
@@ -771,6 +952,9 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                     setExchange('NSE');
                     setSelectedInstrument(null);
                     setResult(null);
+                    setSelectedInstruments([]);
+                    setMultiDownloadResults([]);
+                    setMultiDownloadProgress(null);
                     setPersistResult(null);
                   }}
                   className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'index' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
@@ -784,6 +968,9 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                   setDownloadMode('bhavcopy');
                   setPersistResult(null);
                   setBhavcopyResult(null);
+                  setSelectedInstruments([]);
+                  setMultiDownloadResults([]);
+                  setMultiDownloadProgress(null);
                   void refreshBhavcopyArchives();
                 }}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors ${downloadMode === 'bhavcopy' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
@@ -899,7 +1086,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
 
                 <div className="space-y-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3">
                   <p className="text-xs text-emerald-100">Selected members: <strong>{selectedBhavcopyMembers.length}</strong> / {MAX_BHAVCOPY_MEMBERS_PER_IMPORT} max · destination: <code>RAW_NSE_BSE_BHAVCOPY</code></p>
-                  <p className="text-[10px] leading-relaxed text-slate-400">CSV rows are streamed directly from each ZIP member; nothing is extracted to disk. Validate first to inspect selected members without OCI writes. Persist runs the same full preflight before writing; one malformed member stops writes for the selected run.</p>
+                  <p className="text-[10px] leading-relaxed text-slate-400">Selected CSVs are extracted to <code>data/NSE_BSE_BHAVCOPY/.bhavcopy-extracted</code> before validation and loading. If a member fails, edit its staged CSV at the path shown in progress, then retry incomplete members. A malformed member blocks all writes until corrected.</p>
                   <div className="grid gap-2 sm:grid-cols-2">
                     <button type="button" onClick={() => void runBhavcopyAction(false)} disabled={bhavcopyActionLoading || selectedBhavcopyMembers.length === 0 || selectedBhavcopyMembers.length > MAX_BHAVCOPY_MEMBERS_PER_IMPORT} className="inline-flex items-center justify-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-600/20 px-3 py-2.5 text-xs font-bold text-cyan-100 hover:bg-cyan-600/30 disabled:cursor-not-allowed disabled:opacity-50">
                       <CheckCircle2 className="h-4 w-4" /> {bhavcopyActionLoading && bhavcopyActionApply === false ? 'Validating…' : 'Validate selected'}
@@ -1114,6 +1301,9 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                   setOperation(next);
                   setInterval('ONE_MINUTE');
                   setResult(null);
+                  setMultiDownloadResults([]);
+                  setMultiDownloadProgress(null);
+                  if (next !== 'historical') setSelectedInstruments([]);
                 }}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
               >
@@ -1132,7 +1322,14 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                     setExchange(event.target.value as MStockDataDownloadExchange);
                     setInstruments([]);
                     setSelectedInstrument(null);
+                    setSelectedInstruments([]);
                     setResult(null);
+                    setMultiDownloadResults([]);
+                    setMultiDownloadProgress(null);
+                    setInstrumentPage(1);
+                    setInstrumentTotalResults(0);
+                    setInstrumentTotalPages(0);
+                    setInstrumentOptionFilter(null);
                   }}
                   className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
                 >
@@ -1141,17 +1338,24 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                 </select>
               </label>
               <label className="grid min-w-0 gap-1.5 text-xs font-medium text-slate-300">
-                Stock or contract symbol
+                Stock, contract, or strike search
                 <input
                   value={instrumentQuery}
                   onChange={event => {
                     setInstrumentQuery(event.target.value);
                     setInstruments([]);
                     setSelectedInstrument(null);
+                    setSelectedInstruments([]);
                     setResult(null);
+                    setMultiDownloadResults([]);
+                    setMultiDownloadProgress(null);
+                    setInstrumentPage(1);
+                    setInstrumentTotalResults(0);
+                    setInstrumentTotalPages(0);
+                    setInstrumentOptionFilter(null);
                   }}
                   onKeyDown={event => { if (event.key === 'Enter') void searchInstruments(); }}
-                  placeholder={exchange === 'NSE' ? 'e.g. HDFCBANK' : 'e.g. exact NFO contract'}
+                  placeholder={exchange === 'NSE' ? 'e.g. HDFCBANK' : 'e.g. TCS 2500 or TCS*DEC*2500'}
                   maxLength={40}
                   className="min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white placeholder:text-slate-600"
                 />
@@ -1159,24 +1363,74 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
             </div>
             <button
               type="button"
-              onClick={searchInstruments}
+              onClick={() => void searchInstruments()}
               disabled={instrumentQuery.trim().length < 2 || searchLoading}
               className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Search className="h-3.5 w-3.5" /> {searchLoading ? 'Searching MStock instruments…' : 'Search instrument master'}
             </button>
+            {exchange === 'NFO' && <p className="text-[10px] text-slate-500">Search by stock and exact strike (for example, TCS 2500 or TCS*DEC*2500); expiry text can appear before or after the strike. Results stay limited to the nearest expiry and spot-based strike range. {supportsMultiContractSelection ? `Select up to ${MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS} contracts across result pages for one sequential historical download.` : ''}</p>}
             {instrumentMasterDate && <p className="text-[10px] text-slate-500">Instrument master date: {instrumentMasterDate} · provider metadata</p>}
             {searchError && <p role="alert" className="rounded-lg border border-rose-500/25 bg-rose-500/10 p-2.5 text-xs text-rose-200">{searchError}</p>}
+            {instrumentOptionFilter && (
+              <p className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-2.5 text-[10px] leading-relaxed text-cyan-100">
+                {instrumentOptionFilter.underlyingSymbol} stock options · current spot ₹{instrumentOptionFilter.spotPrice.toFixed(2)} · nearest expiry {instrumentOptionFilter.expiryDate || 'not available'} · strike range ₹{instrumentOptionFilter.minStrike.toFixed(2)}–₹{instrumentOptionFilter.maxStrike.toFixed(2)}
+              </p>
+            )}
+            {instrumentTotalResults > 0 && (
+              <p className="text-[10px] text-slate-400">
+                Showing {(instrumentPage - 1) * 25 + 1}–{Math.min(instrumentPage * 25, instrumentTotalResults)} of {instrumentTotalResults} matching instrument(s).
+              </p>
+            )}
+
+            {supportsMultiContractSelection && selectedInstruments.length > 0 && (
+              <div className="space-y-2 rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-2.5">
+                <p className="text-[10px] font-semibold text-cyan-100">Selected contracts: {selectedInstruments.length}/{MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS}</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedInstruments.map(instrument => (
+                    <button
+                      key={`${instrument.exchange}-${instrument.token}`}
+                      type="button"
+                      onClick={() => {
+                        setSelectedInstruments(current => toggleMStockInstrumentSelection(current, instrument));
+                        setMultiDownloadResults([]);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-cyan-500/20 bg-slate-950 px-2 py-1 font-mono text-[10px] text-cyan-100 hover:border-rose-500/40"
+                      aria-label={`Remove ${instrument.symbol} from selection`}
+                    >
+                      {instrument.symbol}<X className="h-3 w-3" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {instruments.length > 0 && (
               <div className="max-h-52 space-y-1 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/60 p-1.5" aria-label="Instrument search results">
                 {instruments.map(instrument => {
-                  const isSelected = selectedInstrument?.token === instrument.token && selectedInstrument.exchange === instrument.exchange;
+                  const isSelected = supportsMultiContractSelection
+                    ? selectedInstruments.some(selected => selected.token === instrument.token && selected.exchange === instrument.exchange)
+                    : selectedInstrument?.token === instrument.token && selectedInstrument.exchange === instrument.exchange;
                   return (
                     <button
                       key={`${instrument.exchange}-${instrument.token}`}
                       type="button"
-                      onClick={() => { setSelectedInstrument(instrument); setResult(null); }}
+                      aria-pressed={isSelected}
+                      onClick={() => {
+                        if (supportsMultiContractSelection) {
+                          const alreadySelected = selectedInstruments.some(selected => selected.token === instrument.token && selected.exchange === instrument.exchange);
+                          if (!alreadySelected && selectedInstruments.length >= MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS) {
+                            setSearchError(`Select no more than ${MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS} contracts per historical download.`);
+                            return;
+                          }
+                          setSelectedInstruments(current => toggleMStockInstrumentSelection(current, instrument));
+                          setMultiDownloadResults([]);
+                        } else {
+                          setSelectedInstrument(instrument);
+                        }
+                        setSearchError(null);
+                        setResult(null);
+                      }}
                       className={`flex w-full items-start justify-between gap-3 rounded-md px-2.5 py-2 text-left ${isSelected ? 'bg-cyan-500/10 ring-1 ring-cyan-500/30' : 'hover:bg-slate-800'}`}
                     >
                       <span className="min-w-0">
@@ -1189,10 +1443,33 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                 })}
               </div>
             )}
-            {!searchLoading && !searchError && instrumentQuery.trim().length >= 2 && instruments.length === 0 && !selectedInstrument && (
-              <p className="text-xs text-slate-500">No matching instrument results yet. Search the MStock instrument master.</p>
+            {instrumentTotalPages > 1 && (
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                <span>Page {instrumentPage} of {instrumentTotalPages} · {instrumentTotalResults} contract(s)</span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void searchInstruments(instrumentPage - 1, true)}
+                    disabled={searchLoading || instrumentPage <= 1}
+                    className="rounded-md border border-slate-700 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+                  >Previous</button>
+                  <button
+                    type="button"
+                    onClick={() => void searchInstruments(instrumentPage + 1, true)}
+                    disabled={searchLoading || instrumentPage >= instrumentTotalPages}
+                    className="rounded-md border border-slate-700 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+                  >Next</button>
+                </div>
+              </div>
             )}
-            {selectedInstrument && (
+            {!searchLoading && !searchError && instrumentQuery.trim().length >= 2 && instruments.length === 0 && !selectedInstrument && (
+              <p className="text-xs text-slate-500">
+                {instrumentOptionFilter
+                  ? `No contracts found for ${instrumentOptionFilter.underlyingSymbol} in the current-expiry strike range.`
+                  : 'No matching instrument results yet. Search the MStock instrument master.'}
+              </p>
+            )}
+            {!supportsMultiContractSelection && selectedInstrument && (
               <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-xs text-cyan-100">
                 Selected: <strong>{selectedInstrument.symbol}</strong> · {selectedInstrument.exchange} token {selectedInstrument.token}
               </div>
@@ -1238,11 +1515,13 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
 
             <button
               type="button"
-              onClick={() => sendRequest()}
-              disabled={!selectedInstrument || requestLoading || (operation === 'historical' && (!fromDate || !toDate))}
+              onClick={() => supportsMultiContractSelection ? void sendMultipleHistoricalRequests() : void sendRequest()}
+              disabled={(!supportsMultiContractSelection && !selectedInstrument) || (supportsMultiContractSelection && selectedInstruments.length === 0) || requestLoading || (operation === 'historical' && (!fromDate || !toDate))}
               className="flex w-full items-center justify-center gap-2 rounded-lg bg-cyan-600 px-3 py-2.5 text-sm font-bold text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <Send className="h-4 w-4" /> {requestLoading ? 'Requesting MStock…' : 'Send request to MStock'}
+              <Send className="h-4 w-4" /> {requestLoading
+                ? supportsMultiContractSelection ? `Downloading ${multiDownloadProgress?.completed || 0}/${multiDownloadProgress?.total || selectedInstruments.length} contracts…` : 'Requesting MStock…'
+                : supportsMultiContractSelection ? `Download ${selectedInstruments.length} selected NFO contract${selectedInstruments.length === 1 ? '' : 's'}` : 'Send request to MStock'}
             </button>
             <p className="text-center text-[10px] text-slate-500">This downloads data only; it cannot place or modify a broker order.</p>
               </>
@@ -1254,7 +1533,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
               <>
                 <div>
                   <h3 id="downloader-response-title" className="text-sm font-bold text-white">Bhavcopy Member Progress</h3>
-                  <p className="mt-1 text-xs text-slate-400">Per-member validation and OCI results for <code>RAW_NSE_BSE_BHAVCOPY</code>.</p>
+                  <p className="mt-1 text-xs text-slate-400">Per-member extraction, validation, and OCI results for <code>RAW_NSE_BSE_BHAVCOPY</code>.</p>
                 </div>
 
                 {bhavcopyActionLoading && !bhavcopyJob && (
@@ -1271,7 +1550,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                       <div>
                         <p className="text-xs font-semibold text-cyan-100">
                           {bhavcopyJob.apply
-                            ? bhavcopyJob.phase === 'preflight' ? 'Validating all selected members before writes' : bhavcopyJob.phase === 'loading' ? 'Loading validated members to OCI' : 'OCI import job'
+                            ? bhavcopyJob.phase === 'extracting' ? 'Extracting selected ZIP members' : bhavcopyJob.phase === 'preflight' ? 'Validating all selected members before writes' : bhavcopyJob.phase === 'loading' ? 'Loading validated members to OCI' : 'OCI import job'
                             : 'Validation-only job · no OCI writes'}
                         </p>
                         <p className="mt-1 break-all font-mono text-[10px] text-slate-400">Job {bhavcopyJob.jobId} · {bhavcopyJob.state} · {bhavcopyJob.completedCount}/{bhavcopyJob.totalCount} finished or stopped · {bhavcopyJob.failedCount} failed</p>
@@ -1307,11 +1586,26 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                             </div>
                             {counts && <p className="mt-1 text-[10px] text-slate-300">{counts}</p>}
                             {member.error && <p className="mt-1 break-words text-[10px] text-rose-200">{member.error}</p>}
+                            {member.stagedFile && member.status !== 'completed' && <p className="mt-1 break-all font-mono text-[10px] text-cyan-200">Extracted CSV: {member.stagedFile}</p>}
                           </div>
                         );
                       })}
                     </div>
-                    <p className="text-[10px] leading-relaxed text-slate-400">CSV rows are read directly from ZIP streams; no member files are extracted to disk.</p>
+                    {(bhavcopyJob.state === 'failed' || bhavcopyJob.failedCount > 0) && ['completed', 'failed'].includes(bhavcopyJob.state) && (() => {
+                      const incompleteMembers = bhavcopyJob.members.filter(member => member.status !== 'completed');
+                      const canReuseExtracted = incompleteMembers.length > 0 && incompleteMembers.every(member => Boolean(member.stagedFile));
+                      return incompleteMembers.length > 0 ? (
+                        <button type="button" onClick={() => void runBhavcopyAction(bhavcopyJob.apply, incompleteMembers, canReuseExtracted)} disabled={bhavcopyActionLoading} className="inline-flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-600/15 px-3 py-2 text-xs font-semibold text-amber-100 hover:bg-amber-600/25 disabled:opacity-50">
+                          <RefreshCw className="h-3.5 w-3.5" /> Retry {incompleteMembers.length} incomplete member{incompleteMembers.length === 1 ? '' : 's'}
+                        </button>
+                      ) : null;
+                    })()}
+                    {bhavcopyJob.state === 'completed' && !bhavcopyJob.apply && bhavcopyJob.members.length > 0 && bhavcopyJob.members.every(member => Boolean(member.stagedFile)) && (
+                      <button type="button" onClick={() => void runBhavcopyAction(true, bhavcopyJob.members, true)} disabled={bhavcopyActionLoading} className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-2 text-xs font-semibold text-emerald-100 hover:bg-emerald-600/30 disabled:opacity-50">
+                        <Database className="h-3.5 w-3.5" /> Load validated extracted files to OCI
+                      </button>
+                    )}
+                    <p className="text-[10px] leading-relaxed text-slate-400">Failed and blocked members remain extracted for correction/retry. Successfully loaded files are removed from the staging folder.</p>
                   </div>
                 )}
 
@@ -1333,7 +1627,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                   <div className="flex min-h-64 flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center">
                     <Archive className="h-8 w-8 text-slate-600" />
                     <p className="mt-3 text-sm font-semibold text-slate-300">Select dated CSV members to inspect</p>
-                    <p className="mt-1 max-w-sm text-xs text-slate-500">Validate selected members first. Progress and row counts appear here while the server processes each ZIP stream.</p>
+                    <p className="mt-1 max-w-sm text-xs text-slate-500">Validate selected members first. Extraction progress, row counts, and retries appear here while the server processes the files.</p>
                   </div>
                 )}
               </>
@@ -1499,7 +1793,48 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
               </div>
             )}
 
-            {requestLoading && <div role="status" className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-cyan-100">Waiting for the MStock Type B response…</div>}
+            {requestLoading && <div role="status" className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-cyan-100">
+              {multiDownloadProgress
+                ? `Downloading ${multiDownloadProgress.completed + 1} of ${multiDownloadProgress.total}: ${multiDownloadProgress.currentSymbol}. Requests are sent sequentially to respect MStock rate limits.`
+                : 'Waiting for the MStock Type B response…'}
+            </div>}
+            {multiDownloadResults.length > 0 && (
+              <div className="space-y-3 rounded-xl border border-cyan-500/20 bg-cyan-500/5 p-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h4 className="text-sm font-bold text-cyan-100">NFO historical contract results</h4>
+                    <p className="mt-1 text-[10px] text-slate-400">
+                      {multiDownloadResults.filter(item => item.result.ok).length} of {multiDownloadResults.length} succeeded · {multiDownloadResults.reduce((total, item) => total + getProviderRows(item.result).rows.length, 0).toLocaleString()} candles
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" onClick={() => void persistMultipleToOci()} disabled={persistLoading || !multiDownloadResults.some(item => item.result.ok && !item.persistence?.ok)} className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-600/30 disabled:opacity-50">
+                      <Database className="h-3.5 w-3.5" /> {persistLoading ? 'Persisting…' : 'Persist successful contracts to OCI'}
+                    </button>
+                    <button type="button" onClick={exportMultipleContractsCsv} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"><Table className="h-3.5 w-3.5" /> CSV</button>
+                    <button type="button" onClick={exportMultipleContractsJson} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-semibold text-slate-100 hover:bg-slate-700"><Download className="h-3.5 w-3.5" /> JSON</button>
+                  </div>
+                </div>
+                <div className="max-h-[34rem] space-y-2 overflow-y-auto" aria-label="NFO historical download results">
+                  {multiDownloadResults.map(item => {
+                    const candles = getProviderRows(item.result).rows;
+                    return (
+                      <details key={`${item.instrument.exchange}-${item.instrument.token}`} className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                        <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-mono font-semibold text-white">{item.instrument.symbol} · {candles.length.toLocaleString()} candles</span>
+                          <span className={item.result.ok ? 'text-emerald-300' : 'text-rose-300'}>{item.result.ok ? 'Downloaded' : 'Failed'}</span>
+                        </summary>
+                        <p className="mt-1 font-mono text-[10px] text-slate-400">Token {item.instrument.token} · {item.instrument.exchange} · Expiry {item.instrument.expiry || '—'} · Strike {item.instrument.strike || '—'}</p>
+                        {item.result.error && <p className="mt-1 break-words text-[10px] text-rose-200">{item.result.error}</p>}
+                        {item.persistence && <p className={`mt-1 text-[10px] ${item.persistence.ok ? 'text-emerald-200' : 'text-amber-200'}`}>{item.persistence.ok ? `OCI: ${item.persistence.rowsWritten ?? 0} rows written to ${item.persistence.targetTable || 'raw candles'}` : `OCI persistence failed: ${item.persistence.error || 'Unknown error'}`}</p>}
+                        {item.result.request && <p className="mt-1 break-all font-mono text-[10px] text-slate-500">{item.result.request.method} {item.result.request.path} · HTTP {item.result.providerHttpStatus ?? '—'}</p>}
+                        {item.result.response && <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-900 p-2 font-mono text-[9px] text-slate-300">{JSON.stringify(item.result.response, null, 2)}</pre>}
+                      </details>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             {result && (
               <>
                 <div role={result.ok ? 'status' : 'alert'} className={`flex items-start gap-2 rounded-lg border p-3 text-xs ${result.ok ? 'border-emerald-500/20 bg-emerald-500/5 text-emerald-100' : 'border-rose-500/25 bg-rose-500/10 text-rose-100'}`}>
@@ -1576,7 +1911,7 @@ export default function MStockDataDownloaderTab({ sessionToken }: MStockDataDown
                 </details>
               </>
             )}
-            {!result && !requestLoading && (
+            {!result && multiDownloadResults.length === 0 && !requestLoading && (
               <div className="flex min-h-64 flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center">
                 <Download className="h-8 w-8 text-slate-600" />
                 <p className="mt-3 text-sm font-semibold text-slate-300">No request sent yet</p>

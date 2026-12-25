@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { apiFetch as fetch } from '../utils/apiClient';
 import {
   TrendingDown,
   Play,

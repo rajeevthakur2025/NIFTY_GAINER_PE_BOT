@@ -23,6 +23,18 @@ describe('readJsonApiResponse', () => {
     );
   });
 
+  it('explains when a development server returns its HTML app fallback with HTTP 200', async () => {
+    const response = new Response('<!doctype html><html><body>Vite app</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' }
+    });
+
+    await assert.rejects(
+      readJsonApiResponse(response, 'F&O POC MStock Provided'),
+      /F&O POC MStock Provided returned an HTML page instead of JSON \(HTTP 200\).*active app server may not include this API route/
+    );
+  });
+
   it('reports malformed non-HTML responses without exposing their body', async () => {
     const response = new Response('upstream failure', {
       status: 502,

@@ -11,14 +11,33 @@ import {
   normalizeMStockBulkPersistenceResponse,
   retryMStockRateLimitedRequest,
   getDownloaderIntradayMaxAgeMs,
+  MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS,
   MSTOCK_INDEX_BASKETS,
   MSTOCK_INDEX_INSTRUMENTS,
   normalizeMStockBulkCandleRow,
   validateMStockBulkIndexDownloadInput,
-  validateMStockDataDownloadInput
+  validateMStockDataDownloadInput,
+  toggleMStockInstrumentSelection
 } from '../src/utils/mstockDataDownloader.ts';
 
 const latestDate = '2026-12-15';
+
+describe('MStock multi-contract selection', () => {
+  it('toggles contracts by exchange and token and enforces the selection limit', () => {
+    const contracts = Array.from({ length: MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS + 1 }, (_, index) => ({
+      token: String(index + 1),
+      exchange: 'NFO'
+    }));
+    let selected = toggleMStockInstrumentSelection([], contracts[0]);
+    selected = toggleMStockInstrumentSelection(selected, contracts[1]);
+    assert.deepEqual(selected, contracts.slice(0, 2));
+    selected = toggleMStockInstrumentSelection(selected, { ...contracts[0] });
+    assert.deepEqual(selected, [contracts[1]]);
+
+    selected = contracts.slice(0, MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS);
+    assert.equal(toggleMStockInstrumentSelection(selected, contracts[MAX_MSTOCK_MULTI_HISTORICAL_CONTRACTS]), selected);
+  });
+});
 
 describe('MStock data downloader request validation', () => {
   it('accepts a supported intraday interval and rejects arbitrary endpoint values', () => {

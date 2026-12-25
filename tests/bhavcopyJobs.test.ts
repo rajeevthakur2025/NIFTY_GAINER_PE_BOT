@@ -95,7 +95,9 @@ describe('Bhavcopy background job registry', () => {
   });
 
   it('keeps validation-only progress distinct from OCI loading', () => {
-    assert.equal(getBhavcopyMemberProgressLabel({ stage: 'validating', status: 'running' }, false, 'validation'), 'Validating / reading from ZIP');
+    assert.equal(getBhavcopyMemberProgressLabel({ stage: 'extracting', status: 'running' }, false, 'extracting'), 'Extracting CSV from ZIP');
+    assert.equal(getBhavcopyMemberProgressLabel({ stage: 'extracted', status: 'running' }, false, 'extracting'), 'Extracted · ready to validate');
+    assert.equal(getBhavcopyMemberProgressLabel({ stage: 'validating', status: 'running' }, false, 'validation'), 'Validating extracted CSV');
     assert.equal(getBhavcopyMemberProgressLabel({ stage: 'completed', status: 'completed' }, false, 'completed'), 'Validation complete · no OCI writes');
     assert.equal(getBhavcopyMemberProgressLabel({ stage: 'loading', status: 'running' }, true, 'loading'), 'Loading to OCI');
   });

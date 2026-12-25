@@ -1,3 +1,5 @@
+import { apiFetch as fetch } from './apiClient';
+
 export type AppLogCategory =
   | 'LIVE_MONITOR'
   | 'PAPER_TRADE'

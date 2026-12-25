@@ -112,6 +112,82 @@ class ImportMappingTests(unittest.TestCase):
             with self.assertRaisesRegex(IMPORTER.BhavcopyRowError, "Invalid numeric OPEN"):
                 list(IMPORTER.iter_member_rows(archive, "20260101_NSE.csv", "jan.zip", "run", "now"))
 
+    def test_extracts_selected_member_and_retry_reuses_editable_staged_csv(self):
+        headers = ",".join(IMPORTER.DATASET_HEADERS["NSE"])
+        row = "RELIANCE,EQ,1,2,1,2,2,1,10,20,02-Jan-2026,5,ISIN"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            data_dir = Path(temporary_directory)
+            archive_path = data_dir / "202601.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("20260102_NSE.csv", f"{headers}\n{row}\n")
+
+            extracted, failures = IMPORTER.extract_selected_members(
+                [(archive_path, "20260102_NSE.csv")], data_dir / ".extracted"
+            )
+            self.assertEqual(failures, [])
+            self.assertEqual(len(extracted), 1)
+            staged_path = extracted[0][2]
+            self.assertTrue(staged_path.is_file())
+            self.assertEqual(staged_path.read_text(encoding="utf-8"), f"{headers}\n{row}\n")
+
+            corrected_row = row.replace(",1,2,1,2,2,1,10,20,", ",7,8,7,8,8,7,10,20,")
+            staged_path.write_text(f"{headers}\n{corrected_row}\n", encoding="utf-8")
+            reused, reuse_failures = IMPORTER.extract_selected_members(
+                [(archive_path, "20260102_NSE.csv")], data_dir / ".extracted", reuse_existing=True
+            )
+
+            self.assertEqual(reuse_failures, [])
+            self.assertEqual(reused[0][2], staged_path)
+            parsed = list(IMPORTER.iter_member_rows(staged_path, "20260102_NSE.csv", "202601.zip", "run", "now"))
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0][1]["open_price"], Decimal("7"))
+
+    def test_import_retry_uses_corrected_staged_csv_instead_of_bad_zip_member(self):
+        headers = ",".join(IMPORTER.DATASET_HEADERS["BSE"])
+        bad_row = "500002,ABB,A,STK,1,2,1,2,2,1,0))}*,10,20,0"
+        corrected_row = "500002,ABB,A,STK,1,2,1,2,2,1,0,10,20,0"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            data_dir = Path(temporary_directory)
+            archive_path = data_dir / "202604.zip"
+            member = "20260425_BSE.csv"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr(member, f"{headers}\n{bad_row}\n")
+            staged_path = data_dir / ".bhavcopy-extracted" / archive_path.name / member
+            staged_path.parent.mkdir(parents=True)
+            staged_path.write_text(f"{headers}\n{corrected_row}\n", encoding="utf-8")
+
+            original_stdin = sys.stdin
+            sys.stdin = io.StringIO(json.dumps([{"archive": archive_path.name, "member": member}]))
+            output = io.StringIO()
+            try:
+                with redirect_stdout(output):
+                    result = IMPORTER.run_import(SimpleNamespace(
+                        data_dir=str(data_dir), members_stdin=True, archive=None,
+                        from_date=None, to_date=None, apply=False, batch_size=1000,
+                        reuse_extracted=True,
+                    ))
+            finally:
+                sys.stdin = original_stdin
+
+        self.assertEqual(result, 0)
+        self.assertIn('"stage":"extracted"', output.getvalue())
+        self.assertIn('"rowsParsed":1', output.getvalue())
+
+    def test_retry_extraction_reports_missing_staged_csv_without_silently_replacing_it(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            data_dir = Path(temporary_directory)
+            archive_path = data_dir / "202601.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("20260102_NSE.csv", "unused")
+
+            extracted, failures = IMPORTER.extract_selected_members(
+                [(archive_path, "20260102_NSE.csv")], data_dir / ".extracted", reuse_existing=True
+            )
+
+        self.assertEqual(extracted, [])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("staged CSV is missing", failures[0])
+
     def test_archive_listing_returns_only_unambiguous_root_members_with_valid_dates(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             data_dir = Path(temporary_directory)
@@ -129,6 +205,68 @@ class ImportMappingTests(unittest.TestCase):
             "tradeDate": "2026-01-02",
             "dataset": "NSE",
         }])
+
+    def test_weekend_member_dates_include_saturday_and_sunday_only(self):
+        archive_path = Path("202604.zip")
+        members = [
+            (archive_path, "20260424_NSE.csv"),
+            (archive_path, "20260425_BSE.csv"),
+            (archive_path, "20260425_NSEFO.csv"),
+            (archive_path, "20260426_BSE.csv"),
+        ]
+        self.assertEqual(IMPORTER.get_weekend_member_dates(members), ["2026-04-25", "2026-04-26"])
+
+    def test_apply_refuses_weekend_members_before_extracting_without_confirmation(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            data_dir = Path(temporary_directory)
+            archive_path = data_dir / "202604.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("20260425_BSE.csv", "not read because confirmation is missing")
+                archive.writestr("20260426_BSE.csv", "not read because confirmation is missing")
+
+            original_stdin = sys.stdin
+            sys.stdin = io.StringIO(json.dumps([
+                {"archive": archive_path.name, "member": "20260425_BSE.csv"},
+                {"archive": archive_path.name, "member": "20260426_BSE.csv"},
+            ]))
+            try:
+                with self.assertRaisesRegex(ValueError, "2026-04-25, 2026-04-26.*--confirm-weekend-members"):
+                    IMPORTER.run_import(SimpleNamespace(
+                        data_dir=str(data_dir), members_stdin=True, archive=None,
+                        from_date=None, to_date=None, apply=True, batch_size=1000,
+                    ))
+            finally:
+                sys.stdin = original_stdin
+
+            self.assertFalse((data_dir / ".bhavcopy-extracted").exists())
+
+    def test_apply_with_weekend_confirmation_continues_to_preflight(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            data_dir = Path(temporary_directory)
+            archive_path = data_dir / "202604.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("20260425_NSE.csv", "SYMBOL,SERIES\nRELIANCE,EQ\n")
+
+            original_stdin = sys.stdin
+            sys.stdin = io.StringIO(json.dumps([
+                {"archive": archive_path.name, "member": "20260425_NSE.csv"},
+            ]))
+            output = io.StringIO()
+            errors = io.StringIO()
+            try:
+                with redirect_stdout(output), redirect_stderr(errors):
+                    result = IMPORTER.run_import(SimpleNamespace(
+                        data_dir=str(data_dir), members_stdin=True, archive=None,
+                        from_date=None, to_date=None, apply=True, batch_size=1000,
+                        confirm_weekend_members=True,
+                    ))
+            finally:
+                sys.stdin = original_stdin
+
+        self.assertEqual(result, 1)
+        self.assertIn('"phase":"preflight"', output.getvalue())
+        self.assertIn("PREFLIGHT FAILED", errors.getvalue())
+        self.assertNotIn("explicit confirmation", errors.getvalue())
 
     def test_exact_member_filter_and_dry_run_progress_use_only_selected_pair(self):
         headers = ",".join(IMPORTER.DATASET_HEADERS["NSE"])
@@ -166,7 +304,7 @@ class ImportMappingTests(unittest.TestCase):
         events = [json.loads(line) for line in output.getvalue().splitlines() if line.startswith('{')]
         member_events = [event for event in events if event.get("type") == "bhavcopy_progress" and event.get("event") == "member"]
         self.assertEqual(result, 0)
-        self.assertEqual([event["stage"] for event in member_events], ["validating", "completed"])
+        self.assertEqual([event["stage"] for event in member_events], ["extracting", "extracted", "validating", "completed"])
         self.assertEqual(member_events[-1]["rowsParsed"], 1)
         self.assertEqual(member_events[-1]["member"], "20260102_NSE.csv")
 
@@ -228,12 +366,12 @@ class ImportMappingTests(unittest.TestCase):
             archive_path = data_dir / "202601.zip"
             with zipfile.ZipFile(archive_path, "w") as archive:
                 archive.writestr("20260102_NSE.csv", f"{headers}\n{valid_row}\n")
-                archive.writestr("20260103_NSE.csv", "SYMBOL,SERIES\nRELIANCE,EQ\n")
+                archive.writestr("20260105_NSE.csv", "SYMBOL,SERIES\nRELIANCE,EQ\n")
 
             original_stdin = sys.stdin
             sys.stdin = io.StringIO(json.dumps([
                 {"archive": "202601.zip", "member": "20260102_NSE.csv"},
-                {"archive": "202601.zip", "member": "20260103_NSE.csv"},
+                {"archive": "202601.zip", "member": "20260105_NSE.csv"},
             ]))
             output = io.StringIO()
             errors = io.StringIO()

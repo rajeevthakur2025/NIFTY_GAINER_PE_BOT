@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { AlertCircle, LoaderCircle, RefreshCw, Search, TrendingUp } from 'lucide-react';
 import { readJsonApiResponse } from '../utils/apiResponse';
+import { apiFetch as fetch } from '../utils/apiClient';
 
 interface OptionChainInstrument {
   token: string;

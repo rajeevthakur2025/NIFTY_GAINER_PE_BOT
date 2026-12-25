@@ -1,171 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
 import { Activity, AlertCircle, Clock, Lock, Pause, Play, RefreshCw, Shield, TrendingDown } from 'lucide-react';
-import { getIstDateString, isFreshMStockCandle, isFreshMStockCandleSeries } from '../breakout/liveQuote';
-import { getEntryExitDeadlineMs, getIstWindowEndMs, isValidEntryTimeWindow, isWithinEntryTimeWindow } from '../utils/entryTimeWindow';
-import { hasFnoOpeningBreak } from '../utils/fnoOpeningBreakStrategy';
-import { LIVE_PE_PROFIT_TARGET_PCT, getLivePeExitReason } from '../utils/livePeExit';
-import { logAppAction } from '../utils/appLogger';
-
-interface FnoRankedStock {
-  rank: number;
-  symbol: string;
-  instrumentToken: string;
-  marketDate: string;
-  prevCloseDate: string;
-  prevClose: number;
-  open: number;
-  gapPct: number;
-}
-
-interface FnoScanResponse {
-  ok: boolean;
-  marketDate: string;
-  dataReceivedAt: string;
-  universeTotal: number;
-  completeUniverse: boolean;
-  omittedCount: number;
-  omitted: string[];
-  ranked: FnoRankedStock[];
-  dataNotice: string;
-}
-
-interface FnoCandle {
-  time: string;
-  timestamp?: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
-}
-
-interface FnoPeContract {
-  symbol: string;
-  token: string;
-  strike: number;
-  expiry: string;
-  lotSize: number;
-  marketDate: string;
-  ltp: number | null;
-}
-
-interface FnoPaperTrade {
-  id: string;
-  date: string;
-  symbol: string;
-  peSymbol: string;
-  lotSize: number;
-  entryAtMs: number;
-  entryPrice: number;
-  currentPrice: number;
-  priceAsOfMs?: number;
-  exitAtMs: number;
-  exitPrice: number | null;
-  exitAt: string | null;
-  exitReason: string | null;
-  waitMinutes: number;
-  pnl: number;
-  status: 'OPEN_PAPER' | 'CLOSED_PAPER';
-}
-
-interface FnoLiveTrade {
-  id: string;
-  tradeDate: string;
-  underlyingSymbol: string;
-  strategyType?: string;
-  peSymbol: string;
-  status: string;
-  entryAveragePrice: number | null;
-  currentPrice: number | null;
-  exitReason: string | null;
-  error: string | null;
-}
-
-interface FnoBacktestTrade {
-  date: string;
-  symbol: string;
-  rank: number;
-  gapPct: number;
-  previousClose: number;
-  previousCloseDate: string;
-  openingPrice: number;
-  signalTime: string;
-  signalSpotClose: number;
-  peSymbol: string;
-  peExpiry: string;
-  peStrike: number;
-  lotSize: number;
-  entryTime: string;
-  entryPrice: number;
-  exitTime: string;
-  exitPrice: number;
-  exitReason: 'PROFIT_TARGET' | 'TIME_LIMIT';
-  pnl: number;
-  returnPct: number;
-}
-
-interface FnoBacktestDay {
-  date: string;
-  status: 'TRADE' | 'NO_CANDIDATE' | 'NO_SIGNAL' | 'UNTESTABLE';
-  reason: string;
-  omittedSymbols?: string[];
-  symbol?: string;
-}
-
-interface FnoBacktestResponse {
-  ok: boolean;
-  startDate: string;
-  endDate: string;
-  settings: { holdMinutes: number; hardExitTime: string; targetProfitPct: number };
-  summary: {
-    sessionsRequested: number;
-    testedSessions: number;
-    untestableSessions: number;
-    trades: number;
-    wins: number;
-    losses: number;
-    winRatePct: number;
-    totalPnl: number;
-    averageReturnPct: number;
-    profitFactor: number | null;
-  };
-  trades: FnoBacktestTrade[];
-  days: FnoBacktestDay[];
-  dataNotice: string;
-}
+import { getIstDateString, isFreshMStockCandle } from '../breakout/liveQuote';
+import { FNO_LATEST_PAPER_END_TIME, FNO_MARKET_CLOSE_TIME, FNO_SCAN_WINDOW_PRESETS } from '../utils/fnoOpeningBreakStrategy';
+import { FNO_PE_DEFAULT_STOP_LOSS_PCT, FNO_PE_PROFIT_TARGET_PCT } from '../utils/livePeExit';
+import type { FnoOpeningBreakMonitorState } from '../hooks/useFnoOpeningBreakMonitor';
 
 interface FnoOpeningBreakStrategyProps {
   sessionToken: string | null;
   liveTradingEnabled: boolean;
   liveOrderSupported: boolean;
-  onUnresolvedPositionsChange: (hasUnresolvedPositions: boolean) => void;
-  onLiveTradesRefresh: () => Promise<void>;
-}
-
-const DEFAULT_HOLD_MINUTES = 15;
-const DEFAULT_HARD_EXIT_TIME = '15:30';
-const MONITORING_STORAGE_KEY = 'mstock_fno_opening_break_monitoring';
-const MONITORING_DATE_STORAGE_KEY = 'mstock_fno_opening_break_monitoring_date';
-const PAPER_TRADES_STORAGE_KEY = 'mstock_fno_opening_break_paper_trades';
-
-function readStoredPaperTrades(): FnoPaperTrade[] {
-  try {
-    const saved = localStorage.getItem(PAPER_TRADES_STORAGE_KEY);
-    const trades = saved ? JSON.parse(saved) : [];
-    return Array.isArray(trades) ? trades : [];
-  } catch {
-    return [];
-  }
-}
-
-function readStoredScan(): FnoScanResponse | null {
-  try {
-    const saved = localStorage.getItem('mstock_fno_opening_gap_scan');
-    const scan = saved ? JSON.parse(saved) : null;
-    return scan?.marketDate === getIstDateString() && Array.isArray(scan?.ranked) ? scan : null;
-  } catch {
-    return null;
-  }
+  monitor: FnoOpeningBreakMonitorState;
 }
 
 function getIstTime(): string {
@@ -186,504 +29,230 @@ function addIsoDateDays(date: string, days: number): string {
   return Number.isFinite(timestamp) ? new Date(timestamp + days * 86_400_000).toISOString().slice(0, 10) : date;
 }
 
-function formatBacktestPnl(value: number): string {
-  return `${value < 0 ? '-' : ''}₹${Math.abs(value).toFixed(2)}`;
+function nextMinute(value: string): string {
+  const [hours, minutes] = value.split(':').map(Number);
+  const total = hours * 60 + minutes + 1;
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function formatIstTimeAt(timestamp: number | undefined): string | null {
+  if (!Number.isFinite(timestamp)) return null;
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false
+  }).format(new Date(Number(timestamp)));
 }
 
 export default function FnoOpeningBreakStrategy({
   sessionToken,
   liveTradingEnabled,
   liveOrderSupported,
-  onUnresolvedPositionsChange,
-  onLiveTradesRefresh
+  monitor
 }: FnoOpeningBreakStrategyProps) {
-  const [scan, setScan] = useState<FnoScanResponse | null>(readStoredScan);
-  const [scanLoading, setScanLoading] = useState(false);
-  const [scanError, setScanError] = useState<string | null>(null);
-  const [backtestEndDate, setBacktestEndDate] = useState(() => addIsoDateDays(getIstDateString(), -1));
-  const [backtestStartDate, setBacktestStartDate] = useState(() => addIsoDateDays(getIstDateString(), -7));
-  const [backtestLoading, setBacktestLoading] = useState(false);
-  const [backtestError, setBacktestError] = useState<string | null>(null);
-  const [backtestResult, setBacktestResult] = useState<FnoBacktestResponse | null>(null);
-  const [monitoring, setMonitoring] = useState(() =>
-    localStorage.getItem(MONITORING_STORAGE_KEY) === 'true' &&
-    localStorage.getItem(MONITORING_DATE_STORAGE_KEY) === getIstDateString()
-  );
-  const [autoPaperTrade, setAutoPaperTrade] = useState(() => localStorage.getItem('mstock_fno_auto_paper') !== 'false');
-  const [autoLiveTrade, setAutoLiveTrade] = useState(false);
-  const [holdMinutes, setHoldMinutes] = useState(() => {
-    const value = Number(localStorage.getItem('mstock_fno_hold_minutes'));
-    return Number.isInteger(value) && value >= 5 && value <= 45 ? value : DEFAULT_HOLD_MINUTES;
-  });
-  const [hardExitTime, setHardExitTime] = useState(() => localStorage.getItem('mstock_fno_hard_exit') || DEFAULT_HARD_EXIT_TIME);
-  const [paperTrades, setPaperTrades] = useState<FnoPaperTrade[]>(readStoredPaperTrades);
-  const [liveTrades, setLiveTrades] = useState<FnoLiveTrade[]>([]);
-  const [currentSpot, setCurrentSpot] = useState<number | null>(null);
-  const [openingPrice, setOpeningPrice] = useState<number | null>(null);
-  const [breakConfirmed, setBreakConfirmed] = useState(false);
-  const [peContract, setPeContract] = useState<FnoPeContract | null>(null);
-  const [pePrice, setPePrice] = useState<number | null>(null);
-  const [updatedAt, setUpdatedAt] = useState<string | null>(null);
-  const [feedError, setFeedError] = useState<string | null>(null);
-  const [now, setNow] = useState(Date.now());
-  const pollInFlightRef = useRef(false);
-  const liveEntryAttemptsRef = useRef(new Set<string>());
-  const paperEntryAttemptsRef = useRef(new Set<string>());
-  const scanRequestedRef = useRef(false);
-  const topLoser = scan?.ranked?.[0] || null;
-  const isLiveEnabled = liveTradingEnabled && liveOrderSupported;
-  const hardExitAtMs = scan ? getIstWindowEndMs(scan.marketDate, hardExitTime) : Number.NaN;
-  const unresolvedPaper = paperTrades.some(trade => trade.status === 'OPEN_PAPER');
-  const unresolvedLive = liveTrades.some(trade => !['CLOSED', 'ENTRY_REJECTED', 'ENTRY_CANCELLED'].includes(trade.status));
-
-  useEffect(() => {
-    localStorage.setItem(PAPER_TRADES_STORAGE_KEY, JSON.stringify(paperTrades));
-  }, [paperTrades]);
-
-  useEffect(() => {
-    if (scan) localStorage.setItem('mstock_fno_opening_gap_scan', JSON.stringify(scan));
-  }, [scan]);
-
-  useEffect(() => {
-    localStorage.setItem(MONITORING_STORAGE_KEY, String(monitoring));
-    if (monitoring) localStorage.setItem(MONITORING_DATE_STORAGE_KEY, getIstDateString());
-  }, [monitoring]);
-
-  useEffect(() => {
-    onUnresolvedPositionsChange(unresolvedPaper || unresolvedLive);
-  }, [onUnresolvedPositionsChange, unresolvedPaper, unresolvedLive]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 5_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  const loadRanking = async (): Promise<FnoScanResponse | null> => {
-    if (!sessionToken) {
-      setScanError('Connect an authenticated MStock Type B session before scanning F&O stocks.');
-      return null;
-    }
-    setScanLoading(true);
-    setScanError(null);
-    setFeedError(null);
-    try {
-      const response = await fetch('/api/mstock/fno-opening-gap-scan', {
-        headers: { Authorization: `Bearer ${sessionToken}` }
-      });
-      const data = await response.json();
-      if (!response.ok || !data?.ok) throw new Error(data?.error || `F&O opening-gap scan failed (HTTP ${response.status}).`);
-      if (data.marketDate !== getIstDateString() || !Array.isArray(data.ranked)) {
-        throw new Error('The F&O ranking is not for today’s IST session; no entries are allowed.');
-      }
-      const freshScan = data as FnoScanResponse;
-      setScan(freshScan);
-      if (!freshScan.completeUniverse) {
-        setScanError('The F&O universe is incomplete. Automatic paper and live entries are blocked; refresh when MStock data is available.');
-      } else if (freshScan.ranked.length === 0) {
-        setFeedError('No F&O stock opened below its previous close today; there is no opening-gap loser to trade.');
-      }
-      return freshScan;
-    } catch (error: any) {
-      setScanError(error?.message || 'Could not load the F&O opening-gap ranking.');
-      return null;
-    } finally {
-      setScanLoading(false);
-    }
-  };
-
-  const refreshLiveTrades = async () => {
-    if (!sessionToken) return;
-    try {
-      const response = await fetch('/api/mstock/live-pe-trades', {
-        headers: { Authorization: `Bearer ${sessionToken}` }
-      });
-      const data = await response.json();
-      if (response.ok && data?.ok) {
-        const strategyTrades = (Array.isArray(data.trades) ? data.trades : [])
-          .filter((trade: FnoLiveTrade) => trade.strategyType === 'FNO_OPENING_BREAK');
-        setLiveTrades(strategyTrades);
-      }
-    } catch {
-      // The next monitor poll retries the broker trade-status request.
-    }
-  };
-
-  const pollTopLoser = async () => {
-    if (!sessionToken || !scan || !topLoser || !scan.completeUniverse || scan.marketDate !== getIstDateString() || pollInFlightRef.current) return;
-    pollInFlightRef.current = true;
-    try {
-      const params = new URLSearchParams({ symbol: topLoser.symbol, spotToken: topLoser.instrumentToken });
-      const response = await fetch(`/api/mstock/live-candles?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${sessionToken}` }
-      });
-      const data = await response.json();
-      if (!response.ok || !data?.ok) throw new Error(data?.error || `Could not load ${topLoser.symbol} candles.`);
-
-      const expectedDate = getIstDateString();
-      const spotCandles = (Array.isArray(data.spotCandles) ? data.spotCandles : []) as FnoCandle[];
-      const rawPeCandles = (Array.isArray(data.peCandles) ? data.peCandles : []) as FnoCandle[];
-      const contract = data.peContract as FnoPeContract | null;
-      const latestSpot = spotCandles[spotCandles.length - 1];
-      const latestPe = rawPeCandles[rawPeCandles.length - 1];
-      const serverNow = Date.parse(String(data.dataReceivedAt || ''));
-      const freshnessNow = Number.isFinite(serverNow) ? Math.max(Date.now(), serverNow) : Date.now();
-      if (
-        data.marketDate !== expectedDate ||
-        !latestSpot ||
-        !isFreshMStockCandleSeries(spotCandles, freshnessNow) ||
-        !contract ||
-        contract.marketDate !== expectedDate ||
-        !latestPe ||
-        rawPeCandles.some(candle => String(candle.time).slice(0, 10) !== expectedDate) ||
-        !isFreshMStockCandleSeries(rawPeCandles, freshnessNow)
-      ) {
-        throw new Error('The selected stock or ATM PE candles are missing, stale, or not from today; no automatic entry is allowed.');
-      }
-
-      const openingCandle = spotCandles.find(candle => String(candle.time).slice(11, 16) === '09:15') ||
-        (data.openingCandle && String(data.openingCandle.time || '').slice(11, 16) === '09:15' ? data.openingCandle : null);
-      if (!openingCandle || Math.abs(Number(openingCandle.open) - topLoser.open) > Math.max(0.05, topLoser.open * 0.0001)) {
-        throw new Error('The exact 09:15 candle is missing or does not match the cached opening-gap ranking. Refresh the ranking before entry.');
-      }
-
-      const passed = hasFnoOpeningBreak(
-        Number(openingCandle.open),
-        spotCandles,
-        expectedDate,
-        freshnessNow
-      );
-      const latestPePrice = Number(latestPe.close);
-      const peTimestamp = Number(latestPe.timestamp);
-      const currentTime = getIstTime();
-      const insideWindow = isWithinEntryTimeWindow(currentTime, '09:16', hardExitTime);
-      const canEnter = passed && insideWindow && Number.isFinite(latestPePrice) && latestPePrice > 0 &&
-        Number.isFinite(peTimestamp) && isFreshMStockCandle(expectedDate, peTimestamp, freshnessNow) &&
-        Number.isInteger(contract.lotSize) && contract.lotSize > 0;
-
-      setCurrentSpot(Number(latestSpot.close));
-      setOpeningPrice(Number(openingCandle.open));
-      setBreakConfirmed(passed);
-      setPeContract(contract);
-      setPePrice(latestPePrice);
-      setUpdatedAt(getIstTime());
-      setFeedError(null);
-
-      if (Number.isFinite(latestPePrice) && latestPePrice > 0 && Number.isFinite(peTimestamp)) {
-        setPaperTrades(previous => previous.map(trade => {
-          if (trade.status !== 'OPEN_PAPER' || trade.date !== expectedDate || trade.symbol !== topLoser.symbol) return trade;
-          const exitAtMs = Number.isFinite(trade.exitAtMs)
-            ? trade.exitAtMs
-            : getEntryExitDeadlineMs(trade.entryAtMs, trade.waitMinutes, hardExitAtMs);
-          const exitReason = getLivePeExitReason(trade.entryPrice, latestPePrice, exitAtMs, freshnessNow, LIVE_PE_PROFIT_TARGET_PCT);
-          const pnl = (latestPePrice - trade.entryPrice) * trade.lotSize;
-          if (exitReason) {
-            return {
-              ...trade,
-              currentPrice: latestPePrice,
-              priceAsOfMs: peTimestamp,
-              exitPrice: latestPePrice,
-              exitAt: getIstTime(),
-              exitReason,
-              pnl,
-              status: 'CLOSED_PAPER'
-            };
-          }
-          return { ...trade, currentPrice: latestPePrice, priceAsOfMs: peTimestamp, pnl };
-        }));
-      }
-
-      const paperId = `FNO_PAPER_${expectedDate}_${topLoser.symbol}`;
-      if (
-        monitoring && autoPaperTrade && canEnter &&
-        !paperEntryAttemptsRef.current.has(paperId) &&
-        !paperTrades.some(trade => trade.id === paperId)
-      ) {
-        paperEntryAttemptsRef.current.add(paperId);
-        const exitAtMs = getEntryExitDeadlineMs(freshnessNow, holdMinutes, hardExitAtMs);
-        const newTrade: FnoPaperTrade = {
-          id: paperId,
-          date: expectedDate,
-          symbol: topLoser.symbol,
-          peSymbol: contract.symbol,
-          lotSize: contract.lotSize,
-          entryAtMs: freshnessNow,
-          entryPrice: latestPePrice,
-          currentPrice: latestPePrice,
-          priceAsOfMs: peTimestamp,
-          exitAtMs,
-          exitPrice: null,
-          exitAt: null,
-          exitReason: null,
-          waitMinutes: holdMinutes,
-          pnl: 0,
-          status: 'OPEN_PAPER'
-        };
-        setPaperTrades(previous => previous.some(trade => trade.id === paperId) ? previous : [newTrade, ...previous]);
-        logAppAction('PAPER_TRADE', 'FNO_OPEN_BREAK_PAPER_ENTRY', {
-          symbol: topLoser.symbol,
-          openingGapPct: topLoser.gapPct,
-          openingPrice: Number(openingCandle.open),
-          latestCompletedClose: Number(spotCandles[spotCandles.length - 1]?.close),
-          peSymbol: contract.symbol,
-          entryPrice: latestPePrice,
-          lotSize: contract.lotSize,
-          waitMinutes: holdMinutes,
-          hardExitTime
-        });
-      }
-
-      const liveEntryKey = `${expectedDate}:${topLoser.symbol}`;
-      if (
-        monitoring && autoLiveTrade && isLiveEnabled && canEnter &&
-        !liveEntryAttemptsRef.current.has(liveEntryKey) &&
-        !liveTrades.some(trade => trade.tradeDate === expectedDate && trade.underlyingSymbol === topLoser.symbol)
-      ) {
-        liveEntryAttemptsRef.current.add(liveEntryKey);
-        const entryResponse = await fetch('/api/mstock/live-pe-trades/entry', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${sessionToken}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            strategyType: 'FNO_OPENING_BREAK',
-            symbol: topLoser.symbol,
-            rank: 1,
-            peToken: contract.token,
-            peSymbol: contract.symbol,
-            waitMinutes: holdMinutes,
-            entryStartTime: '09:16',
-            entryEndTime: hardExitTime
-          })
-        });
-        const entryData = await entryResponse.json();
-        if (!entryResponse.ok || !entryData?.ok) {
-          setFeedError(entryData?.error || 'Guarded F&O live PE entry was rejected.');
-          if (entryData?.retryable) liveEntryAttemptsRef.current.delete(liveEntryKey);
-        } else {
-          if (entryData.retryable) liveEntryAttemptsRef.current.delete(liveEntryKey);
-          setFeedError(entryData.warning || null);
-          logAppAction('LIVE_MONITOR', 'FNO_OPEN_BREAK_LIVE_ENTRY', {
-            symbol: topLoser.symbol,
-            openingGapPct: topLoser.gapPct,
-            peSymbol: contract.symbol,
-            waitMinutes: holdMinutes,
-            hardExitTime,
-            brokerStatus: entryData.trade?.status,
-            spreadPct: entryData.spreadPct
-          });
-          await refreshLiveTrades();
-          await onLiveTradesRefresh();
-        }
-      }
-      await refreshLiveTrades();
-    } catch (error: any) {
-      setFeedError(error?.message || 'The F&O live monitor could not refresh its verified market data.');
-      setCurrentSpot(null);
-      setPePrice(null);
-      setBreakConfirmed(false);
-    } finally {
-      pollInFlightRef.current = false;
-    }
-  };
-
-  const latestPollRef = useRef(pollTopLoser);
-  latestPollRef.current = pollTopLoser;
-
-  useEffect(() => {
-    if (!monitoring || !sessionToken || !topLoser || !scan?.completeUniverse) return;
-    latestPollRef.current();
-    const timer = window.setInterval(() => latestPollRef.current(), 15_000);
-    return () => window.clearInterval(timer);
-  }, [monitoring, sessionToken, topLoser?.symbol, scan?.completeUniverse]);
-
-  useEffect(() => {
-    if (!sessionToken) {
-      setLiveTrades([]);
-      return;
-    }
-    refreshLiveTrades();
-  }, [sessionToken]);
-
-  useEffect(() => {
-    if (monitoring && !scan && !scanRequestedRef.current) {
-      scanRequestedRef.current = true;
-      loadRanking().then(result => {
-        if (!result?.completeUniverse || !result.ranked.length) setMonitoring(false);
-      });
-    }
-  }, [monitoring, scan, sessionToken]);
-
-  const handleStart = async () => {
-    const currentScan = scan || await loadRanking();
-    if (!currentScan?.completeUniverse || !currentScan.ranked.length) return;
-    if (!isValidExitConfiguration()) {
-      setScanError('Choose a hard exit after the 09:16 entry start and no later than 15:30 IST.');
-      return;
-    }
-    setMonitoring(true);
-  };
-
-  const updateHoldMinutes = (value: number) => {
-    const next = Math.max(5, Math.min(45, Math.round(value)));
-    setHoldMinutes(next);
-    localStorage.setItem('mstock_fno_hold_minutes', String(next));
-  };
-
-  const updateHardExitTime = (value: string) => {
-    setHardExitTime(value);
-    localStorage.setItem('mstock_fno_hard_exit', value);
-  };
-
-  const runHistoricalBacktest = async () => {
-    if (!sessionToken) {
-      setBacktestError('Connect an authenticated MStock Type B session to run the historical backtest.');
-      return;
-    }
-    setBacktestLoading(true);
-    setBacktestError(null);
-    setBacktestResult(null);
-    try {
-      const response = await fetch('/api/mstock/fno-opening-break-backtest', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${sessionToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ startDate: backtestStartDate, endDate: backtestEndDate, holdMinutes, hardExitTime })
-      });
-      const data = await response.json();
-      if (!response.ok || !data?.ok) throw new Error(data?.error || `Historical backtest failed (HTTP ${response.status}).`);
-      setBacktestResult(data as FnoBacktestResponse);
-    } catch (error: any) {
-      setBacktestError(error?.message || 'Could not run the F&O historical backtest.');
-    } finally {
-      setBacktestLoading(false);
-    }
-  };
-
-  const downloadBacktestCsv = () => {
-    if (!backtestResult?.trades.length) return;
-    const columns = ['Date', 'Stock', 'Rank', 'Opening gap %', 'Previous close date', 'Previous close', '09:15 open', 'Signal time', 'PE contract', 'Expiry', 'Strike', 'Lot size', 'Entry time', 'Entry premium', 'Exit time', 'Exit premium', 'Exit reason', 'Gross P&L', 'Return %'];
-    const rows = backtestResult.trades.map(trade => [
-      trade.date, trade.symbol, trade.rank, trade.gapPct, trade.previousCloseDate, trade.previousClose,
-      trade.openingPrice, trade.signalTime, trade.peSymbol, trade.peExpiry, trade.peStrike, trade.lotSize,
-      trade.entryTime, trade.entryPrice, trade.exitTime, trade.exitPrice, trade.exitReason, trade.pnl, trade.returnPct
-    ]);
-    const csv = [columns, ...rows]
-      .map(row => row.map(value => `"${String(value ?? '').replace(/"/g, '""')}"`).join(','))
-      .join('\r\n');
-    const url = window.URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `fno-opening-break-backtest-${backtestResult.startDate}-${backtestResult.endDate}.csv`;
-    link.click();
-    window.URL.revokeObjectURL(url);
-  };
-
-  const closePaperTrade = (trade: FnoPaperTrade) => {
-    if (!isFreshMStockCandle(trade.date, trade.priceAsOfMs, now) || !Number.isFinite(trade.currentPrice) || trade.currentPrice <= 0) return;
-    setPaperTrades(previous => previous.map(item => item.id === trade.id && item.status === 'OPEN_PAPER'
-      ? {
-        ...item,
-        exitPrice: item.currentPrice,
-        exitAt: getIstTime(),
-        exitReason: 'MANUAL_PAPER_EXIT',
-        pnl: (item.currentPrice - item.entryPrice) * item.lotSize,
-        status: 'CLOSED_PAPER'
-      }
-      : item));
-  };
-
-  const clearPaperTrades = () => {
-    if (paperTrades.some(trade => trade.status === 'OPEN_PAPER')) {
-      setScanError('Close open F&O paper positions before clearing the paper log.');
-      return;
-    }
-    setPaperTrades([]);
-  };
-
-  const isValidExitConfiguration = () => isValidEntryTimeWindow('09:16', hardExitTime);
+  const {
+    scan,
+    setScan,
+    scanLoading,
+    setScanLoading,
+    scanError,
+    setScanError,
+    backtestEndDate,
+    setBacktestEndDate,
+    backtestStartDate,
+    setBacktestStartDate,
+    backtestLoading,
+    setBacktestLoading,
+    backtestError,
+    setBacktestError,
+    backtestResult,
+    setBacktestResult,
+    monitoring,
+    setMonitoring,
+    autoPaperTrade,
+    setAutoPaperTrade,
+    autoLiveTrade,
+    setAutoLiveTrade,
+    scanStartTime,
+    scanEndTime,
+    liveEntryEndTime,
+    windowMode,
+    stopLossPct,
+    pendingEntry,
+    updateScanStartTime,
+    updateScanEndTime,
+    updateStopLossPct,
+    selectWindowMode,
+    paperTrades,
+    setPaperTrades,
+    liveTrades,
+    setLiveTrades,
+    currentSpot,
+    setCurrentSpot,
+    openingPrice,
+    setOpeningPrice,
+    breakConfirmed,
+    setBreakConfirmed,
+    peContract,
+    setPeContract,
+    pePrice,
+    setPePrice,
+    candlesLoading,
+    setCandlesLoading,
+    updatedAt,
+    setUpdatedAt,
+    feedError,
+    setFeedError,
+    now,
+    topLoser,
+    isLiveEnabled,
+    scanMatchesWindow,
+    hardExitAtMs,
+    unresolvedPaper,
+    unresolvedLive,
+    loadRanking: runFnoRanking,
+    refreshLiveTrades: refreshFnoLiveTrades,
+    handleStart: startFnoMonitoring,
+    confirmPaperEntry,
+    confirmLiveEntry,
+    runHistoricalBacktest: runFnoBacktest,
+    downloadBacktestCsv: downloadFnoBacktestCsv,
+    closePaperTrade: closeFnoPaperTrade,
+    clearPaperTrades: clearFnoPaperTrades
+  } = monitor;
 
   const targetExitAt = paperTrades.find(trade => trade.status === 'OPEN_PAPER')?.exitAtMs;
   const liveGate = liveTradingEnabled && liveOrderSupported;
-  const candidateComplete = Boolean(scan?.completeUniverse && topLoser && scan.marketDate === getIstDateString());
+  const currentTime = getIstTime();
+  const beforeScanStart = currentTime < scanStartTime;
+  const scanStartMissed = !scanLoading && currentTime > scanStartTime && !scanMatchesWindow;
+  const scanWindowClosed = currentTime >= scanEndTime;
+  const pendingIsFresh = Boolean(pendingEntry && isFreshMStockCandle(pendingEntry.marketDate, pendingEntry.priceAsOfMs, now) && monitoring && currentTime < liveEntryEndTime);
+  const comparedStocks = scan?.compared || scan?.ranked.map(stock => ({
+    symbol: stock.symbol,
+    open: stock.open,
+    scanPrice: stock.scanPrice,
+    changePct: stock.changePct,
+    loserRank: stock.rank
+  })) || [];
+  const fnoScanStatus = !sessionToken
+    ? 'Connect MStock before requesting the NSE losers list.'
+    : beforeScanStart
+    ? `Waiting for ${scanStartTime} IST; the provider losers list is captured once at scan start.`
+    : scanLoading
+    ? 'Requesting MStock NSE All-stocks losers and matching returned symbols to active F&O instruments.'
+    : scanStartMissed && !scanWindowClosed
+    ? `The ${scanStartTime} snapshot minute was missed; no later ranking will be substituted.`
+    : scanWindowClosed && !scanMatchesWindow
+    ? `The ${scanStartTime} scan start was missed; no later price snapshot will be substituted.`
+    : scanError
+    ? 'The scan-start comparison did not complete; resolve the message below.'
+    : scan?.rankingReady
+    ? `Captured at ${scan.scanCapturedAt.slice(11, 16)} IST: ${scan.providerResultCount} provider results; ${scan.matchedFnoCount} matched active F&O stocks; ${scan.ranked.length} returned losers ranked.`
+    : scan
+    ? 'Missing active-F&O instrument mappings or invalid provider data block entries.'
+    : windowMode === 'CUSTOM'
+    ? `No snapshot yet. Schedule monitoring to capture the ranking at ${scanStartTime}; paper ends at ${scanEndTime} IST.`
+    : `No snapshot yet. Start monitoring before ${scanStartTime} IST to capture the ranking automatically.`;
+  const fnoRankStatus = !scan
+    ? 'Waiting for the provider’s NSE losers response.'
+    : !scan.rankingReady
+    ? 'Missing active-F&O mappings or invalid provider data block automatic entries.'
+    : topLoser
+    ? `Captured #1 returned F&O loser: ${topLoser.symbol} (${topLoser.changePct.toFixed(2)}% at ${scan.scanStartTime} IST).`
+    : `No active F&O stock matched a negative mover in the returned list at ${scan.scanStartTime} IST.`;
+  const fnoBreakStatus = !topLoser
+    ? 'A top loser must be available before a price-break check can run.'
+    : !scan?.rankingReady
+    ? 'Waiting for a usable provider ranking; trigger checks are blocked until then.'
+    : !monitoring
+    ? `Start monitoring to check closes from ${scanStartTime} onward against the selected stock’s 09:15 open.`
+    : candlesLoading
+    ? `Refreshing ${topLoser.symbol} spot and ATM PE candles.`
+    : openingPrice === null
+    ? `Monitoring ${topLoser.symbol}; waiting for fresh today-only spot and option candles.`
+    : breakConfirmed
+    ? `Break confirmed: a completed one-minute close is below ${topLoser.symbol}’s 09:15 open (${formatPrice(openingPrice)}).`
+    : `Waiting for a completed one-minute candle to close below ${topLoser.symbol}’s 09:15 open (${formatPrice(openingPrice)}); latest spot ${formatPrice(currentSpot)}.`;
+  const openFnoPaperTrade = paperTrades.find(trade => trade.status === 'OPEN_PAPER');
+  const openFnoLiveTrade = liveTrades.find(trade => !['CLOSED', 'ENTRY_REJECTED', 'ENTRY_CANCELLED'].includes(trade.status));
+  const fnoOptionStatus = openFnoPaperTrade
+    ? `Paper position open in ${openFnoPaperTrade.peSymbol}; exit on +${FNO_PE_PROFIT_TARGET_PCT}% target, −${stopLossPct}% stop or at ${scanEndTime} IST.`
+    : openFnoLiveTrade
+    ? `Live position ${openFnoLiveTrade.status} in ${openFnoLiveTrade.peSymbol}; server manages the +${FNO_PE_PROFIT_TARGET_PCT}% target, stop-loss or ${liveEntryEndTime} IST hard exit.`
+    : peContract
+    ? `ATM PE ${peContract.symbol} is selected; latest validated premium ${formatPrice(pePrice)}. Entry still depends on the break, monitoring, entry modes, and live safeguards.`
+    : breakConfirmed
+    ? 'Break confirmed; waiting for a fresh ATM PE contract and current-session option candle.'
+    : 'The ATM PE contract and current-session premium are validated during monitoring; no entry is allowed before the break.';
 
   return (
-    <section className="space-y-4 rounded-2xl border border-rose-500/25 bg-slate-900/80 p-5 shadow-lg">
-      <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+    <section className="space-y-3 rounded-2xl border border-rose-500/25 bg-slate-900/80 p-3 shadow-lg">
+      <div className="flex flex-col gap-2 md:flex-row md:items-start md:justify-between">
         <div>
           <h3 className="flex items-center gap-2 text-base font-bold text-white">
             <TrendingDown className="h-4 w-4 text-rose-300" />
-            F&amp;O Opening-Gap Loser → ATM PE
+            F&amp;O Scan-Start Loser → ATM PE
           </h3>
-          <p className="mt-1 text-xs text-slate-400">
-            Rank active NSE stock F&amp;O names once by 09:15 open versus previous close; enter the #1 loser’s ATM PE only after a completed one-minute close below its open.
+          <p className="mt-1 text-[11px] leading-snug text-slate-400">
+            Capture MStock’s returned NSE losers once at the configured scan start, filter to active F&amp;O stocks, and monitor the most negative match for a completed close below its 09:15 open. The provider may omit eligible F&amp;O stocks.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => loadRanking()}
-            disabled={!sessionToken || scanLoading || monitoring}
+            onClick={() => runFnoRanking()}
+            disabled={!sessionToken || windowMode === 'CUSTOM' || beforeScanStart || scanStartMissed || scanWindowClosed || scanLoading || monitoring || scanMatchesWindow}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${scanLoading ? 'animate-spin' : ''}`} />
-            {scanLoading ? 'Scanning F&O…' : scan ? 'Refresh ranking' : 'Load ranking'}
+            {scanLoading ? 'Capturing F&O…' : windowMode === 'CUSTOM' ? 'Custom · scheduled start' : beforeScanStart ? `Available at ${scanStartTime}` : scanWindowClosed ? 'Window closed' : scanMatchesWindow ? 'Ranking captured' : 'Capture ranking'}
           </button>
           <button
             type="button"
             onClick={monitoring ? () => {
               setMonitoring(false);
               setAutoLiveTrade(false);
-            } : handleStart}
-            disabled={!sessionToken || scanLoading || (!monitoring && (!candidateComplete || !isValidExitConfiguration()))}
+            } : startFnoMonitoring}
+            disabled={!sessionToken || scanLoading || (!monitoring && (scanWindowClosed || (scanStartMissed && !scanMatchesWindow)))}
             className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-50 ${monitoring ? 'bg-rose-500/20 text-rose-200 hover:bg-rose-500/30' : 'bg-emerald-500 text-white hover:bg-emerald-400'}`}
           >
             {monitoring ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-            {monitoring ? 'Pause monitor' : 'Start monitoring'}
+            {monitoring ? 'Pause monitor' : windowMode === 'CUSTOM' ? beforeScanStart ? `Schedule for ${scanStartTime}` : scanMatchesWindow ? 'Resume custom scan' : 'Start custom scan' : beforeScanStart ? `Start at ${scanStartTime}` : 'Start monitoring'}
           </button>
         </div>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-4">
-        <label className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-300">
-          <span className="mb-1 flex items-center justify-between">Maximum hold <strong className="font-mono text-cyan-300">{holdMinutes} min</strong></span>
-          <input
-            type="range"
-            min={5}
-            max={45}
-            value={holdMinutes}
-            disabled={unresolvedPaper || unresolvedLive}
-            onChange={event => updateHoldMinutes(Number(event.target.value))}
-            className="w-full accent-cyan-500"
-          />
+      <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-6">
+        <div className="rounded-xl border border-slate-800 bg-slate-950 p-2 text-[11px] text-slate-300">
+          <span className="mb-2 flex items-center justify-between">Scan window <Clock className="h-3.5 w-3.5 text-cyan-300" /></span>
+          <div className="flex gap-1">
+            {FNO_SCAN_WINDOW_PRESETS.map(preset => <button key={preset.mode} type="button" aria-pressed={windowMode === preset.mode} disabled={unresolvedPaper || unresolvedLive || monitoring || backtestLoading || scanLoading || Boolean(scanMatchesWindow)} onClick={() => selectWindowMode(preset.mode)} className={`rounded px-2 py-1.5 text-[10px] font-semibold disabled:opacity-45 ${windowMode === preset.mode ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}>{preset.label}</button>)}
+            <button type="button" aria-pressed={windowMode === 'CUSTOM'} disabled={unresolvedPaper || unresolvedLive || monitoring || backtestLoading || scanLoading || Boolean(scanMatchesWindow)} onClick={() => selectWindowMode('CUSTOM')} className={`rounded px-2 py-1.5 text-[10px] font-semibold disabled:opacity-45 ${windowMode === 'CUSTOM' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}>Custom</button>
+          </div>
+        </div>
+        <label className="rounded-xl border border-slate-800 bg-slate-950 p-2 text-[11px] text-slate-300">
+          <span className="mb-1 flex items-center justify-between">Scan start · IST <Clock className="h-3.5 w-3.5 text-cyan-300" /></span>
+          {windowMode === 'CUSTOM' ? <input type="time" min="09:15" max="15:29" value={scanStartTime} disabled={unresolvedPaper || unresolvedLive || monitoring || backtestLoading || scanLoading || Boolean(scanMatchesWindow)} onChange={event => updateScanStartTime(event.target.value)} className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-slate-100" /> : <strong className="block rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-slate-100">{scanStartTime} IST</strong>}
         </label>
-        <label className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-300">
-          <span className="mb-1 flex items-center justify-between">Hard exit <Clock className="h-3.5 w-3.5 text-cyan-300" /></span>
-          <input
-            type="time"
-            min="09:17"
-            max="15:30"
-            value={hardExitTime}
-            disabled={unresolvedPaper || unresolvedLive || monitoring}
-            onChange={event => updateHardExitTime(event.target.value)}
-            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-slate-100"
-          />
+        <label className="rounded-xl border border-slate-800 bg-slate-950 p-2 text-[11px] text-slate-300">
+          <span className="mb-1 flex items-center justify-between">Paper end / scan cutoff <Clock className="h-3.5 w-3.5 text-cyan-300" /></span>
+          {windowMode === 'CUSTOM' ? <input type="time" min={nextMinute(scanStartTime)} max={FNO_LATEST_PAPER_END_TIME} value={scanEndTime} disabled={unresolvedPaper || unresolvedLive || monitoring || backtestLoading || scanLoading || Boolean(scanMatchesWindow)} onChange={event => updateScanEndTime(event.target.value)} className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-slate-100" /> : <strong className="block rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-slate-100">{scanEndTime} IST</strong>}
+          <span className="mt-1 block text-[9px] text-slate-500">Live cutoff / hard exit: {liveEntryEndTime} IST</span>
         </label>
-        <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs text-slate-300">
+        <label className="rounded-xl border border-slate-800 bg-slate-950 p-2 text-[11px] text-slate-300">
+          <span className="mb-1 block">PE stop-loss (%)</span>
+          <input type="number" min="1" max="99" step="1" value={stopLossPct} disabled={unresolvedPaper || unresolvedLive || monitoring || backtestLoading || Boolean(scanMatchesWindow)} onChange={event => updateStopLossPct(Number(event.target.value))} className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-slate-100" />
+          <span className="mt-1 block text-[9px] text-slate-500">Default {FNO_PE_DEFAULT_STOP_LOSS_PCT}%</span>
+        </label>
+        <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-800 bg-slate-950 p-2 text-[11px] text-slate-300">
           <input
             type="checkbox"
             checked={autoPaperTrade}
-            onChange={event => {
-              setAutoPaperTrade(event.target.checked);
-              localStorage.setItem('mstock_fno_auto_paper', String(event.target.checked));
-            }}
+            onChange={event => setAutoPaperTrade(event.target.checked)}
             className="accent-emerald-500"
           />
-          <span><strong className="block text-slate-100">Auto paper trades</strong>Simulated only</span>
+          <span><strong className="block text-slate-100">Paper entries</strong>{windowMode === 'CUSTOM' ? 'Confirm each simulated trade' : 'Automatic simulation only'}</span>
         </label>
-        <label className={`flex items-center gap-2 rounded-xl border p-3 text-xs ${liveGate ? 'cursor-pointer border-amber-500/30 bg-amber-500/5 text-amber-100' : 'border-slate-800 bg-slate-950 text-slate-500'}`}>
+        <label className={`flex items-center gap-2 rounded-xl border p-2 text-[11px] ${liveGate ? 'cursor-pointer border-amber-500/30 bg-amber-500/5 text-amber-100' : 'border-slate-800 bg-slate-950 text-slate-500'}`}>
           <input
             type="checkbox"
             checked={autoLiveTrade}
@@ -694,16 +263,65 @@ export default function FnoOpeningBreakStrategy({
             }}
             className="accent-amber-500"
           />
-          <span className="flex items-center gap-1"><Lock className="h-3.5 w-3.5" /><strong>Auto live orders</strong></span>
+          <span className="flex items-center gap-1"><Lock className="h-3.5 w-3.5" /><strong>Live orders</strong> · {windowMode === 'CUSTOM' ? 'confirm each' : 'armed'}</span>
         </label>
+      </div>
+
+      {scanEndTime > FNO_MARKET_CLOSE_TIME && (
+        <p role="note" className="rounded-xl border border-cyan-500/25 bg-cyan-500/5 p-2 text-[10px] text-cyan-100">
+          Paper positions ending after market close use the last valid regular-session PE candle, with its time shown. Live entries and positions always stop at {FNO_MARKET_CLOSE_TIME} IST.
+        </p>
+      )}
+
+      {pendingEntry && (
+        <div role="status" aria-live="polite" className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-3 text-xs text-amber-50">
+          <strong>Confirm custom-window entry · {pendingEntry.symbol} ATM PE</strong>
+          <p className="mt-1">Premium {formatPrice(pendingEntry.entryPrice)} · +{FNO_PE_PROFIT_TARGET_PCT}% target · −{stopLossPct}% stop · paper {scanEndTime} IST / live {liveEntryEndTime} IST cutoff.</p>
+          {!pendingIsFresh && <p role="alert" className="mt-1 text-rose-200">The quote is stale or the scan has stopped; wait for a fresh signal.</p>}
+          <div className="mt-2 flex flex-wrap gap-2">
+            {autoPaperTrade && !pendingEntry.paperConfirmed && <button type="button" disabled={!pendingIsFresh} onClick={confirmPaperEntry} className="rounded-lg bg-emerald-400 px-3 py-1.5 font-bold text-slate-950 disabled:opacity-45">Confirm paper entry</button>}
+            {pendingEntry.paperConfirmed && <span className="rounded-lg border border-emerald-500/30 px-3 py-1.5 text-emerald-200">Paper confirmed</span>}
+            {autoLiveTrade && liveGate && !pendingEntry.liveConfirmed && <button type="button" disabled={!pendingIsFresh} onClick={() => void confirmLiveEntry()} className="rounded-lg bg-amber-300 px-3 py-1.5 font-bold text-slate-950 disabled:opacity-45">Confirm real order</button>}
+            {pendingEntry.liveConfirmed && <span className="rounded-lg border border-amber-400/30 px-3 py-1.5 text-amber-100">Live confirmed/submitted</span>}
+          </div>
+        </div>
+      )}
+
+      <div aria-label="F&O strategy progress" className="rounded-xl border border-rose-500/25 bg-rose-950/10 p-3">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="text-sm font-bold text-white">F&amp;O strategy progress</h4>
+            <p className="mt-1 text-[10px] text-slate-400">Missing or stale data blocks entry; no stale substitute is used.</p>
+          </div>
+          <span className={`rounded-full px-2.5 py-1 text-[10px] font-bold ${monitoring ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-300'}`}>
+            {monitoring ? 'MONITORING' : 'NOT MONITORING'}
+          </span>
+        </div>
+        <ol className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
+          {[
+            { title: '1 · Capture provider losers', detail: fnoScanStatus, done: Boolean(scan?.rankingReady && scanMatchesWindow), active: scanLoading || (!scan && !beforeScanStart && !scanWindowClosed && Boolean(sessionToken)), blocked: Boolean(scanError || (scan && !scan.rankingReady)) },
+            { title: '2 · Select the top returned loser', detail: fnoRankStatus, done: Boolean(scan?.rankingReady && scanMatchesWindow), active: Boolean(scan?.rankingReady && topLoser), blocked: Boolean(scan && !scan.rankingReady) },
+            { title: '3 · Wait for close below open', detail: fnoBreakStatus, done: breakConfirmed, active: Boolean(topLoser && monitoring && !breakConfirmed), blocked: Boolean(topLoser && !scan?.rankingReady) },
+            { title: '4 · Verify ATM PE and manage exit', detail: fnoOptionStatus, done: Boolean(openFnoPaperTrade || openFnoLiveTrade), active: Boolean(peContract && !openFnoPaperTrade && !openFnoLiveTrade), blocked: Boolean(scan && !scan.rankingReady) }
+          ].map(step => (
+            <li key={step.title} className={`rounded-lg border p-2 ${step.blocked ? 'border-rose-500/30 bg-rose-500/5' : step.done ? 'border-emerald-500/30 bg-emerald-500/5' : step.active ? 'border-amber-500/30 bg-amber-500/5' : 'border-slate-800 bg-slate-950/70'}`}>
+              <strong className={`block text-[11px] ${step.blocked ? 'text-rose-200' : step.done ? 'text-emerald-200' : step.active ? 'text-amber-200' : 'text-slate-300'}`}>
+                {step.blocked ? 'BLOCKED · ' : step.done ? 'DONE · ' : step.active ? 'ACTIVE · ' : 'WAITING · '}{step.title}
+              </strong>
+              <p className="mt-1 text-[10px] leading-snug text-slate-300">{step.detail}</p>
+            </li>
+          ))}
+        </ol>
       </div>
 
       <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-300">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-3">
-            <span>Universe: <strong>{scan?.universeTotal ?? '—'}</strong></span>
+            <span>Provider results: <strong>{scan?.providerResultCount ?? '—'}</strong></span>
+            <span>F&amp;O matches: <strong>{scan?.matchedFnoCount ?? '—'}</strong> / {scan?.universeTotal ?? '—'}</span>
             <span>Ranked losers: <strong className="text-rose-300">{scan?.ranked.length ?? '—'}</strong></span>
-            <span>Top loser: <strong className="text-white">{topLoser?.symbol || '—'}</strong>{topLoser ? ` (${topLoser.gapPct.toFixed(2)}%)` : ''}</span>
+            <span>Top loser: <strong className="text-white">{topLoser?.symbol || '—'}</strong>{topLoser ? ` (${topLoser.changePct.toFixed(2)}% at scan)` : ''}</span>
+            <span>Scan price: <strong>{formatPrice(topLoser?.scanPrice)}</strong></span>
             <span>Opening: <strong>{formatPrice(openingPrice ?? topLoser?.open)}</strong></span>
             <span>Latest spot: <strong>{formatPrice(currentSpot)}</strong></span>
             <span>Break: <strong className={breakConfirmed ? 'text-emerald-300' : 'text-amber-300'}>{breakConfirmed ? 'confirmed' : 'waiting'}</strong></span>
@@ -715,55 +333,70 @@ export default function FnoOpeningBreakStrategy({
         {scan?.dataNotice && <p className="mt-2 text-[11px] text-slate-400">{scan.dataNotice}</p>}
         {scanError && <p role="alert" className="mt-2 flex items-start gap-1.5 text-rose-300"><AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />{scanError}</p>}
         {feedError && <p role="status" className="mt-2 text-amber-200">{feedError}</p>}
-        {!sessionToken && <p className="mt-2 text-amber-200">Connect an authenticated MStock Type B session to load the F&amp;O universe and market candles.</p>}
-        {scan && !scan.completeUniverse && scan.omitted.length > 0 && (
+        {!sessionToken && <p className="mt-2 text-amber-200">Connect an authenticated MStock Type B session to request provider losers and load market candles.</p>}
+        {scan && !scan.rankingReady && scan.omitted.length > 0 && (
           <details className="mt-2 text-[11px] text-amber-200">
-            <summary className="cursor-pointer">Unavailable data ({scan.omittedCount} symbols)</summary>
+            <summary className="cursor-pointer">Ranking blockers ({scan.omittedCount} symbols)</summary>
             <ul className="mt-1 list-inside list-disc">{scan.omitted.slice(0, 12).map(item => <li key={item}>{item}</li>)}</ul>
           </details>
         )}
-        {targetExitAt && <p className="mt-2 text-[11px] text-slate-500">Paper exit deadline: {new Date(targetExitAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST or +{LIVE_PE_PROFIT_TARGET_PCT}% PE premium.</p>}
+        {targetExitAt && <p className="mt-2 text-[11px] text-slate-500">Paper exit deadline: {new Date(targetExitAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST, +{FNO_PE_PROFIT_TARGET_PCT}% target, or −{stopLossPct}% stop-loss.</p>}
       </div>
 
-      {scan?.ranked?.length ? (
-        <div className="overflow-x-auto rounded-xl border border-slate-800">
+      {scan && comparedStocks.length > 0 ? (
+        <div className="overflow-hidden rounded-xl border border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950 px-3 py-2.5">
+            <div>
+              <h4 className="text-xs font-bold text-white">F&amp;O snapshot at {scan.scanStartTime} IST</h4>
+              <p className="mt-0.5 text-[10px] text-slate-400">MStock’s returned NSE losers matched to active F&amp;O contracts; provider coverage may omit eligible stocks.</p>
+            </div>
+            <span className="text-[10px] text-slate-400">{comparedStocks.length} returned losers · {scan.omittedCount} blockers</span>
+          </div>
+          <div className="max-h-64 overflow-auto">
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-950 text-slate-400">
-              <tr><th className="p-2.5">Rank</th><th className="p-2.5">F&amp;O stock</th><th className="p-2.5 text-right">Prev close</th><th className="p-2.5 text-right">09:15 open</th><th className="p-2.5 text-right">Opening gap</th><th className="p-2.5">Close date</th></tr>
+              <tr><th className="sticky top-0 p-2.5">Loser rank</th><th className="sticky top-0 p-2.5">F&amp;O stock</th><th className="sticky top-0 p-2.5 text-right">09:15 open</th><th className="sticky top-0 p-2.5 text-right">Provider LTP</th><th className="sticky top-0 p-2.5 text-right">Provider change</th><th className="sticky top-0 p-2.5">Result</th></tr>
             </thead>
             <tbody className="divide-y divide-slate-800 bg-slate-900/50 font-mono">
-              {scan.ranked.slice(0, 12).map(stock => (
-                <tr key={stock.symbol} className={stock.rank === 1 ? 'bg-rose-500/10 text-white' : 'text-slate-300'}>
-                  <td className="p-2.5">#{stock.rank}</td><td className="p-2.5 font-sans font-semibold">{stock.symbol}</td>
-                  <td className="p-2.5 text-right">{formatPrice(stock.prevClose)}</td><td className="p-2.5 text-right">{formatPrice(stock.open)}</td>
-                  <td className="p-2.5 text-right text-rose-300">{stock.gapPct.toFixed(2)}%</td><td className="p-2.5">{stock.prevCloseDate}</td>
+              {comparedStocks.map(stock => (
+                <tr key={stock.symbol} className={stock.loserRank === 1 ? 'bg-rose-500/10 text-white' : 'text-slate-300'}>
+                  <td className="p-2.5">{stock.loserRank ? `#${stock.loserRank}` : '—'}</td><td className="p-2.5 font-sans font-semibold">{stock.symbol}</td>
+                  <td className="p-2.5 text-right">{formatPrice(stock.open)}</td>
+                  <td className="p-2.5 text-right">{formatPrice(stock.scanPrice)}</td>
+                  <td className="p-2.5 text-right text-rose-300">{stock.changePct.toFixed(2)}%</td>
+                  <td className="p-2.5">Returned loser #{stock.loserRank}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          </div>
         </div>
-      ) : scan?.completeUniverse ? (
-        <p className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs text-slate-400">No stocks opened below their previous close today.</p>
+      ) : scan?.rankingReady ? (
+        <p className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs text-slate-400">MStock returned {scan.providerResultCount} NSE losers, but none matched a negative mover to active F&amp;O instruments.</p>
       ) : null}
 
       {(paperTrades.length > 0 || liveTrades.length > 0) && (
-        <div className="overflow-x-auto rounded-xl border border-slate-800">
+        <details open={unresolvedPaper || unresolvedLive} className="rounded-xl border border-slate-800 bg-slate-950/60 p-2">
+          <summary className="cursor-pointer text-xs font-semibold text-slate-200">F&amp;O positions · {paperTrades.length} paper / {liveTrades.length} live</summary>
+        <div className="mt-2 overflow-x-auto rounded-xl border border-slate-800">
           <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950 px-3 py-2">
             <h4 className="flex items-center gap-1.5 text-xs font-bold text-slate-200"><Shield className="h-3.5 w-3.5 text-cyan-300" />F&amp;O strategy trades</h4>
-            <button type="button" onClick={clearPaperTrades} className="text-[11px] text-slate-400 hover:text-white">Clear closed paper log</button>
+            <button type="button" onClick={clearFnoPaperTrades} className="text-[11px] text-slate-400 hover:text-white">Clear closed paper log</button>
           </div>
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-950/80 text-slate-500"><tr><th className="p-2.5">Mode / Date</th><th className="p-2.5">Stock / PE</th><th className="p-2.5 text-right">Entry</th><th className="p-2.5 text-right">Latest / Exit</th><th className="p-2.5">Status</th><th className="p-2.5 text-right">P&amp;L</th><th className="p-2.5">Action</th></tr></thead>
             <tbody className="divide-y divide-slate-800 bg-slate-900/40 font-mono">
               {paperTrades.map(trade => {
                 const fresh = isFreshMStockCandle(trade.date, trade.priceAsOfMs, now);
+                const exitPriceTime = formatIstTimeAt(trade.exitPriceAsOfMs);
+                const afterCloseExit = trade.exitReason === 'TIME_LIMIT_LAST_MARKET_CANDLE';
                 return (
                   <tr key={trade.id}>
                     <td className="p-2.5 text-slate-400">Paper · {trade.date}</td><td className="p-2.5 font-sans text-slate-200">{trade.symbol} · {trade.peSymbol}</td>
-                    <td className="p-2.5 text-right">{formatPrice(trade.entryPrice)}</td><td className="p-2.5 text-right">{trade.status === 'CLOSED_PAPER' ? formatPrice(trade.exitPrice) : fresh ? formatPrice(trade.currentPrice) : 'Stale'}</td>
-                    <td className="p-2.5">{trade.status === 'OPEN_PAPER' ? 'Open paper' : `${trade.exitReason || 'Closed'} · ${trade.exitAt || ''}`}</td>
+                    <td className="p-2.5 text-right">{trade.status === 'CLOSED_PAPER' ? <>{formatPrice(trade.exitPrice)}{afterCloseExit && <span className="block text-[9px] text-slate-500">PE candle {exitPriceTime || 'time unavailable'} IST</span>}</> : fresh ? formatPrice(trade.currentPrice) : 'Stale'}</td>
+                    <td className="p-2.5">{trade.status === 'OPEN_PAPER' ? 'Open paper' : afterCloseExit ? `Paper end ${trade.exitAt} IST · last regular-session candle ${exitPriceTime || 'time unavailable'} IST` : `${trade.exitReason === 'TIME_LIMIT' ? 'Scan-end hard exit' : trade.exitReason === 'STOP_LOSS' ? `Stop-loss −${trade.stopLossPct ?? FNO_PE_DEFAULT_STOP_LOSS_PCT}%` : trade.exitReason === 'PROFIT_TARGET' ? `Target +${trade.targetProfitPct ?? FNO_PE_PROFIT_TARGET_PCT}%` : trade.exitReason || 'Closed'} · ${trade.exitAt || ''}`}</td>
                     <td className={`p-2.5 text-right ${trade.pnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>{fresh || trade.status === 'CLOSED_PAPER' ? `₹${trade.pnl.toFixed(2)}` : '—'}</td>
-                    <td className="p-2.5">{trade.status === 'OPEN_PAPER' ? <button type="button" disabled={!fresh} onClick={() => closePaperTrade(trade)} className="text-rose-300 disabled:opacity-40">Square off paper</button> : '—'}</td>
+                    <td className="p-2.5">{trade.status === 'OPEN_PAPER' ? <button type="button" disabled={!fresh} onClick={() => closeFnoPaperTrade(trade)} className="text-rose-300 disabled:opacity-40">Square off paper</button> : '—'}</td>
                   </tr>
                 );
               })}
@@ -771,24 +404,27 @@ export default function FnoOpeningBreakStrategy({
                 <tr key={trade.id}>
                   <td className="p-2.5 text-amber-200">Live · {trade.tradeDate}</td><td className="p-2.5 font-sans text-slate-200">{trade.underlyingSymbol} · {trade.peSymbol}</td>
                   <td className="p-2.5 text-right">{formatPrice(trade.entryAveragePrice)}</td><td className="p-2.5 text-right">{formatPrice(trade.currentPrice)}</td>
-                  <td className="p-2.5">{trade.status}{trade.exitReason ? ` · ${trade.exitReason}` : ''}</td><td className="p-2.5 text-right">Broker managed</td><td className="p-2.5 text-amber-300">{trade.error || 'Server exits active'}</td>
+                  <td className="p-2.5">{trade.status}{trade.exitReason ? ` · ${trade.exitReason === 'TIME_LIMIT' ? 'Scan-end hard exit' : trade.exitReason}` : ''}</td><td className="p-2.5 text-right">Broker managed</td><td className="p-2.5 text-amber-300">{trade.error || 'Server exits active'}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
+        </details>
       )}
 
-      <div className="space-y-3 rounded-xl border border-cyan-500/20 bg-slate-950/70 p-4">
+      <details className="rounded-xl border border-cyan-500/20 bg-slate-950/70 p-4">
+        <summary className="cursor-pointer text-sm font-bold text-white">Historical stock-direction test</summary>
+      <div className="mt-3 space-y-3">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
           <div>
-            <h4 className="text-sm font-bold text-white">Historical backtest · actual ATM PE</h4>
+            <h4 className="text-sm font-bold text-white">Backtest settings and results</h4>
             <p className="mt-1 max-w-3xl text-[11px] text-slate-400">
-              Replays the archived F&amp;O universe and historical PE candles. Requires complete date-stamped ScripMaster snapshots and persisted NSE/NFO data in OCI; missing sessions are reported, not estimated.
+              Replays the archived F&amp;O universe using stock candles only. It tests whether the top loser closes lower 15 minutes after the first completed close below the 09:15 open; it does not simulate PE premiums or P&amp;L.
             </p>
           </div>
-          {backtestResult?.trades.length ? (
-            <button type="button" onClick={downloadBacktestCsv} className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800">
+          {backtestResult?.results.length ? (
+            <button type="button" onClick={downloadFnoBacktestCsv} className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800">
               Download CSV
             </button>
           ) : null}
@@ -819,7 +455,7 @@ export default function FnoOpeningBreakStrategy({
           </label>
           <button
             type="button"
-            onClick={runHistoricalBacktest}
+            onClick={runFnoBacktest}
             disabled={!sessionToken || backtestLoading || !backtestStartDate || !backtestEndDate}
             className="inline-flex items-center justify-center gap-2 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-bold text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -828,38 +464,37 @@ export default function FnoOpeningBreakStrategy({
           </button>
         </div>
         <p className="text-[10px] text-slate-500">
-          Uses the current {holdMinutes}-minute hold limit, {hardExitTime} IST hard exit, and +{LIVE_PE_PROFIT_TARGET_PCT}% PE target. Maximum range: 31 calendar days; gross estimates exclude brokerage, taxes, spread, and slippage.
+          Uses the configured {scanStartTime}–{liveEntryEndTime} IST regular-session window. The 15-minute outcome may extend beyond it. Maximum range: 31 calendar days.
         </p>
-        {backtestLoading && <p role="status" className="text-xs text-cyan-200">Reading archived snapshots and candles for each session. This can take a little while.</p>}
+        {backtestLoading && <p role="status" className="text-xs text-cyan-200">Reading archived F&amp;O snapshots, previous closes, and stock candles for each session. This can take a little while.</p>}
         {backtestError && <p role="alert" className="flex items-start gap-1.5 text-xs text-rose-300"><AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />{backtestError}</p>}
 
         {backtestResult && (
           <div className="space-y-3 border-t border-slate-800 pt-3">
             <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
-              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Trades</div><strong className="text-sm text-white">{backtestResult.summary.trades}</strong></div>
-              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Wins / losses</div><strong className="text-sm text-white">{backtestResult.summary.wins} / {backtestResult.summary.losses}</strong></div>
-              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Win rate</div><strong className="text-sm text-white">{backtestResult.summary.winRatePct.toFixed(2)}%</strong></div>
-              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Gross one-lot P&amp;L</div><strong className={`text-sm ${backtestResult.summary.totalPnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>{formatBacktestPnl(backtestResult.summary.totalPnl)}</strong></div>
-              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Avg. PE return</div><strong className="text-sm text-white">{backtestResult.summary.averageReturnPct.toFixed(2)}%</strong></div>
-              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Untestable days</div><strong className="text-sm text-amber-200">{backtestResult.summary.untestableSessions} / {backtestResult.summary.sessionsRequested}</strong></div>
+              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Sessions</div><strong className="text-sm text-white">{backtestResult.summary.sessionsRequested}</strong></div>
+              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Signals tested</div><strong className="text-sm text-white">{backtestResult.summary.signals}</strong></div>
+              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Closed lower at +15m</div><strong className="text-sm text-white">{backtestResult.summary.followedThrough}</strong></div>
+              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Did not close lower</div><strong className="text-sm text-white">{backtestResult.summary.didNotFollowThrough}</strong></div>
+              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Downside follow-through</div><strong className="text-sm text-white">{backtestResult.summary.followThroughRatePct.toFixed(2)}%</strong></div>
+              <div className="rounded-lg bg-slate-900 p-2"><div className="text-[10px] text-slate-500">Untestable sessions</div><strong className="text-sm text-amber-200">{backtestResult.summary.untestableSessions} / {backtestResult.summary.sessionsRequested}</strong></div>
             </div>
 
             <p className="text-[10px] text-slate-400">{backtestResult.dataNotice}</p>
-            {backtestResult.trades.length > 0 && (
+            {backtestResult.results.length > 0 && (
               <div className="overflow-x-auto rounded-lg border border-slate-800">
                 <table className="w-full text-left text-[11px]">
-                  <thead className="bg-slate-900 text-slate-500"><tr><th className="p-2">Date</th><th className="p-2">Stock / PE</th><th className="p-2">Signal</th><th className="p-2 text-right">Entry</th><th className="p-2 text-right">Exit</th><th className="p-2">Reason</th><th className="p-2 text-right">P&amp;L</th><th className="p-2 text-right">Return</th></tr></thead>
+                  <thead className="bg-slate-900 text-slate-500"><tr><th className="p-2">Date</th><th className="p-2">Top loser</th><th className="p-2">Scan change</th><th className="p-2">Below-open signal</th><th className="p-2">Close +15m</th><th className="p-2 text-right">Stock move</th><th className="p-2">Result</th></tr></thead>
                   <tbody className="divide-y divide-slate-800 font-mono">
-                    {backtestResult.trades.map(trade => (
-                      <tr key={`${trade.date}-${trade.peSymbol}`}>
-                        <td className="p-2 text-slate-400">{trade.date}</td>
-                        <td className="p-2 font-sans text-slate-200">{trade.symbol} · {trade.peSymbol}</td>
-                        <td className="p-2">{trade.signalTime} · #{trade.rank} ({trade.gapPct.toFixed(2)}%)</td>
-                        <td className="p-2 text-right">{trade.entryTime} · {formatPrice(trade.entryPrice)}</td>
-                        <td className="p-2 text-right">{trade.exitTime} · {formatPrice(trade.exitPrice)}</td>
-                        <td className="p-2">{trade.exitReason === 'PROFIT_TARGET' ? '10% target' : 'Time exit'}</td>
-                        <td className={`p-2 text-right ${trade.pnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>{formatBacktestPnl(trade.pnl)}</td>
-                        <td className="p-2 text-right">{trade.returnPct.toFixed(2)}%</td>
+                    {backtestResult.results.map(result => (
+                      <tr key={`${result.date}-${result.symbol}`}>
+                        <td className="p-2 text-slate-400">{result.date}</td>
+                        <td className="p-2 font-sans text-slate-200">#{result.rank} {result.symbol}</td>
+                        <td className="p-2">{result.changePct.toFixed(2)}%</td>
+                        <td className="p-2">{result.signalTime} · {formatPrice(result.signalClose)}</td>
+                        <td className="p-2">{result.outcomeTime} · {formatPrice(result.outcomeClose)}</td>
+                        <td className={`p-2 text-right ${result.followThroughPct < 0 ? 'text-emerald-300' : 'text-rose-300'}`}>{result.followThroughPct.toFixed(2)}%</td>
+                        <td className="p-2">{result.followThroughPct < 0 ? 'Lower' : 'Not lower'}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -872,7 +507,7 @@ export default function FnoOpeningBreakStrategy({
               <div className="mt-2 max-h-72 overflow-auto">
                 {backtestResult.days.map(day => (
                   <div key={day.date} className="border-t border-slate-800 py-2 first:border-0">
-                    <strong className={day.status === 'UNTESTABLE' ? 'text-amber-200' : day.status === 'TRADE' ? 'text-emerald-300' : 'text-slate-200'}>{day.date} · {day.status}</strong>
+                    <strong className={day.status === 'UNTESTABLE' ? 'text-amber-200' : day.status === 'FOLLOW_THROUGH' ? 'text-emerald-300' : 'text-slate-200'}>{day.date} · {day.status}</strong>
                     <span className="ml-2 text-slate-400">{day.reason}</span>
                     {day.omittedSymbols?.length ? <div className="mt-1 text-slate-500">{day.omittedSymbols.slice(0, 8).join(' · ')}{day.omittedSymbols.length > 8 ? ` · +${day.omittedSymbols.length - 8} more` : ''}</div> : null}
                   </div>
@@ -882,9 +517,10 @@ export default function FnoOpeningBreakStrategy({
           </div>
         )}
       </div>
+      </details>
 
       <p className="text-[10px] text-slate-500">
-        Exit rule: PE premium +{LIVE_PE_PROFIT_TARGET_PCT}% or the earlier of the separate {holdMinutes}-minute hold limit and {hardExitTime} IST hard exit. Live orders are off by default and require explicit arming plus the existing server-side validation gates.
+        Exit rule: PE premium +{FNO_PE_PROFIT_TARGET_PCT}% target, −{stopLossPct}% stop-loss, or {scanEndTime} IST scan-end hard exit. Scan end also blocks new entries. Live orders are off by default and require explicit arming plus the existing server-side validation gates.
       </p>
     </section>
   );
