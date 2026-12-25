@@ -133,7 +133,15 @@ class MStockMarketDataReference:
 
     @staticmethod
     def sample_scrip_master_request() -> Dict[str, Any]:
-        """Downloads the full Instrument Master / ScripMaster."""
+        """
+        Downloads the full Instrument Master / ScripMaster.
+        
+        CRITICAL IMPORTANCE:
+        The ScripMaster is the master file for security identifiers across all exchanges (NSE, NFO, BSE, etc.).
+        Every quote request, candle request, order placement, or option chain lookup requires the exact
+        broker-assigned `instrument_token` (or `symboltoken`) and `tradingsymbol` obtained from this master.
+        Without parsing ScripMaster correctly, API requests will fail with invalid token errors.
+        """
         return {
             "url": f"{MSTOCK_BASE_URL}/openapi/typeb/instruments/OpenAPIScripMaster",
             "method": "GET",
@@ -143,6 +151,34 @@ class MStockMarketDataReference:
             },
             "description": "Returns CSV or JSON array of all exchange instruments with token, symbol, exchange, lot size, expiry, strike."
         }
+
+    @staticmethod
+    def parse_scrip_master_sample(csv_content: str) -> List[Dict[str, Any]]:
+        """
+        Reference Python logic to parse the ScripMaster CSV/JSON data into structured records.
+        Maps fields such as token, symbol, exchange, lot size, expiry, strike, and instrument type.
+        """
+        import csv
+        import io
+        
+        instruments = []
+        f = io.StringIO(csv_content.strip())
+        reader = csv.DictReader(f)
+        for row in reader:
+            # Standardizing fields across MStock ScripMaster formats
+            instrument = {
+                "token": row.get("token") or row.get("SymbolToken") or row.get("instrument_token"),
+                "symbol": row.get("symbol") or row.get("TradingSymbol") or row.get("tradingsymbol"),
+                "name": row.get("name") or row.get("Name"),
+                "exchange": row.get("exchange") or row.get("Exchange"),
+                "lot_size": int(row.get("lotsize") or row.get("LotSize") or 1),
+                "expiry": row.get("expiry") or row.get("Expiry"),
+                "strike": float(row.get("strike") or row.get("Strike") or 0.0),
+                "instrument_type": row.get("instrumenttype") or row.get("InstrumentType") or "EQ"
+            }
+            if instrument["token"] and instrument["symbol"]:
+                instruments.append(instrument)
+        return instruments
 
     @staticmethod
     def sample_quote_request(exchange: str = "NSE", symbol_tokens: List[str] = ["2885"], mode: str = "OHLC") -> Dict[str, Any]:
